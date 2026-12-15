@@ -1,0 +1,352 @@
+//! Ogg Vorbis sources and, from phase 3, the mixer.
+//!
+//! Every recorded audio entry is an Ogg Vorbis stream (§6 of the spec), so the
+//! only codec registered here is Vorbis inside Ogg. A [`Track`] borrows nothing
+//! from the package: entry bytes are copied or handed over as an owned source,
+//! and the decoder is driven by the caller's iteration.
+
+use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::Arc;
+
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{Decoder, DecoderOptions};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::{FormatOptions, FormatReader};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+
+use crate::error::LucaError;
+
+pub mod mixer;
+pub mod output;
+
+/// One decoded Ogg Vorbis stream.
+///
+/// Iterating yields interleaved `i16` samples per packet, so a chunk holds
+/// `samples.len() / channels` frames. A packet that fails to decode is skipped,
+/// matching what the reference player does with a damaged page.
+pub struct Track {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    track_id: u32,
+    sample_rate: u32,
+    channels: u32,
+    total_frames: Option<u64>,
+}
+
+impl Track {
+    /// Sample rate of the stream in Hz. Every recorded entry reports 48 kHz.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Interleaved channel count, one or two in the reference work.
+    pub fn channels(&self) -> u32 {
+        self.channels
+    }
+
+    /// Total frames when the container states them.
+    ///
+    /// Vorbis leaves the codec parameter unset, so this falls back to the
+    /// granule position of the last page for byte buffers; a forward-only
+    /// source cannot look ahead and reports `None`.
+    pub fn total_frames(&self) -> Option<u64> {
+        self.total_frames
+    }
+
+    fn next_chunk(&mut self) -> Option<Result<Vec<i16>, LucaError>> {
+        loop {
+            let packet = match self.format.next_packet() {
+                Ok(packet) => packet,
+                Err(SymphoniaError::IoError(error))
+                    if error.kind() == io::ErrorKind::UnexpectedEof =>
+                {
+                    return None;
+                }
+                Err(SymphoniaError::ResetRequired) => return None,
+                Err(error) => return Some(Err(map_error(error))),
+            };
+            if packet.track_id() != self.track_id {
+                continue;
+            }
+
+            match self.decoder.decode(&packet) {
+                Ok(buffer) => {
+                    let mut samples =
+                        SampleBuffer::<i16>::new(buffer.capacity() as u64, *buffer.spec());
+                    samples.copy_interleaved_ref(buffer);
+                    // The three Vorbis header packets decode to no frames; a
+                    // caller that asked for audio should not have to filter
+                    // them out.
+                    if samples.samples().is_empty() {
+                        continue;
+                    }
+                    return Some(Ok(samples.samples().to_vec()));
+                }
+                // A single damaged packet is not a reason to lose the rest.
+                Err(SymphoniaError::DecodeError(_)) => continue,
+                Err(SymphoniaError::IoError(error))
+                    if error.kind() == io::ErrorKind::UnexpectedEof =>
+                {
+                    return None;
+                }
+                Err(error) => return Some(Err(map_error(error))),
+            }
+        }
+    }
+}
+
+impl Iterator for Track {
+    type Item = Result<Vec<i16>, LucaError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_chunk()
+    }
+}
+
+/// Open an Ogg Vorbis stream from a complete entry.
+///
+/// The bytes are copied because the decoder keeps its source for the whole
+/// track, while the package hands out entry buffers that do not outlive the
+/// call. A single entry stays in the low megabytes, so the copy is bounded.
+pub fn open(bytes: &[u8]) -> Result<Track, LucaError> {
+    open_owned(bytes.to_vec())
+}
+
+/// Open a stream from bytes the caller already owns, without copying them
+/// again.
+pub fn open_owned(bytes: Vec<u8>) -> Result<Track, LucaError> {
+    open_shared(Arc::new(bytes))
+}
+
+/// Open a stream from shared bytes, so a looping track can rebuild its decoder
+/// without copying the entry again.
+pub fn open_shared(bytes: Arc<Vec<u8>>) -> Result<Track, LucaError> {
+    let total = ogg_total_frames(&bytes);
+    let source = SliceSource {
+        data: Arc::clone(&bytes),
+        pos: 0,
+    };
+    let mut track = open_source(Box::new(source))?;
+    track.total_frames = track.total_frames.or(total);
+    Ok(track)
+}
+
+/// Open a stream from an owned source.
+///
+/// A source that reports itself non-seekable is never seeked: the Ogg reader
+/// walks pages forward, and asking for a seek on such a source would fail the
+/// whole track instead of decoding it.
+pub fn open_source(source: Box<dyn MediaSource>) -> Result<Track, LucaError> {
+    let stream = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
+    let mut hint = Hint::new();
+    hint.with_extension("ogg");
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            stream,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(map_error)?;
+    let format = probed.format;
+
+    let track = format
+        .default_track()
+        .ok_or_else(|| LucaError::Invalid("Ogg stream has no audio track".to_string()))?;
+    let track_id = track.id;
+    let sample_rate = track
+        .codec_params
+        .sample_rate
+        .ok_or_else(|| LucaError::Invalid("Ogg track states no sample rate".to_string()))?;
+    let channels = track
+        .codec_params
+        .channels
+        .map(|channels| channels.count() as u32)
+        .ok_or_else(|| LucaError::Invalid("Ogg track states no channel layout".to_string()))?;
+    let total_frames = track.codec_params.n_frames;
+
+    let decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(map_error)?;
+
+    Ok(Track {
+        format,
+        decoder,
+        track_id,
+        sample_rate,
+        channels,
+        total_frames,
+    })
+}
+
+/// Total frames of an Ogg Vorbis stream, read from the granule position of the
+/// last page.
+///
+/// The position counts PCM frames for Vorbis and the decoder reports no frame
+/// count of its own, so this is the only place the length is available.
+fn ogg_total_frames(bytes: &[u8]) -> Option<u64> {
+    let last = find_last_page(bytes)?;
+    let granule = i64::from_le_bytes(bytes.get(last + 6..last + 14)?.try_into().ok()?);
+    // A negative granule marks a page that carries no complete packet.
+    u64::try_from(granule).ok()
+}
+
+/// Offset of the last `OggS` capture pattern.
+fn find_last_page(bytes: &[u8]) -> Option<usize> {
+    const CAPTURE: &[u8; 4] = b"OggS";
+    bytes
+        .windows(CAPTURE.len())
+        .rposition(|window| window == CAPTURE)
+}
+
+fn map_error(error: SymphoniaError) -> LucaError {
+    match error {
+        SymphoniaError::IoError(error) => LucaError::Io(error),
+        SymphoniaError::Unsupported(reason) => LucaError::Unsupported(reason.to_string()),
+        other => LucaError::Invalid(format!("Ogg stream rejected: {other}")),
+    }
+}
+
+/// Whole-buffer source. It reports itself seekable, which nothing in the read
+/// path uses today but precise seeking in phase 3 would need.
+struct SliceSource {
+    data: Arc<Vec<u8>>,
+    pos: usize,
+}
+
+impl Read for SliceSource {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let count = out.len().min(self.data.len() - self.pos);
+        out[..count].copy_from_slice(&self.data[self.pos..self.pos + count]);
+        self.pos += count;
+        Ok(count)
+    }
+}
+
+impl Seek for SliceSource {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let target = match from {
+            SeekFrom::Start(offset) => i64::try_from(offset)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset exceeds i64"))?,
+            SeekFrom::End(offset) => self.data.len() as i64 + offset,
+            SeekFrom::Current(offset) => self.pos as i64 + offset,
+        };
+        if target < 0 || target as usize > self.data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek outside the entry",
+            ));
+        }
+        self.pos = target as usize;
+        Ok(self.pos as u64)
+    }
+}
+
+impl MediaSource for SliceSource {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.data.len() as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A stream the package hands out forward-only must decode without a seek.
+    /// Seeking a non-seekable source fails the whole track, so a probe that
+    /// asked for one would turn every large entry into an error.
+    #[test]
+    fn ogg_stream_does_not_seek_a_forward_only_source() {
+        struct Forward {
+            data: Vec<u8>,
+            pos: usize,
+            seeks: Arc<AtomicUsize>,
+        }
+
+        impl Read for Forward {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let count = out.len().min(self.data.len() - self.pos);
+                out[..count].copy_from_slice(&self.data[self.pos..self.pos + count]);
+                self.pos += count;
+                Ok(count)
+            }
+        }
+
+        impl Seek for Forward {
+            fn seek(&mut self, _from: SeekFrom) -> io::Result<u64> {
+                self.seeks.fetch_add(1, Ordering::Relaxed);
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "source is forward-only",
+                ))
+            }
+        }
+
+        impl MediaSource for Forward {
+            fn is_seekable(&self) -> bool {
+                false
+            }
+
+            fn byte_len(&self) -> Option<u64> {
+                None
+            }
+        }
+
+        let seeks = Arc::new(AtomicUsize::new(0));
+        let source = Forward {
+            data: b"not an ogg stream, just text".to_vec(),
+            pos: 0,
+            seeks: Arc::clone(&seeks),
+        };
+
+        let error = open_source(Box::new(source))
+            .err()
+            .expect("text is not an Ogg Vorbis stream");
+        assert!(
+            matches!(error, LucaError::Unsupported(_)),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            seeks.load(Ordering::Relaxed),
+            0,
+            "a forward-only source must not be seeked"
+        );
+    }
+
+    #[test]
+    fn empty_entry_is_rejected() {
+        let error = open(&[]).err().expect("empty bytes are not a stream");
+        assert!(matches!(
+            error,
+            LucaError::Unsupported(_) | LucaError::Invalid(_)
+        ));
+    }
+
+    /// The length comes from the last page granule, the only place Vorbis
+    /// records it.
+    #[test]
+    fn total_frames_reads_the_last_granule() {
+        let mut page = Vec::new();
+        page.extend_from_slice(b"OggS");
+        page.push(0); // stream structure version
+        page.push(4); // header type: end of stream
+        page.extend_from_slice(&1_234u64.to_le_bytes());
+        page.extend_from_slice(&[0; 10]);
+
+        assert_eq!(ogg_total_frames(&page), Some(1_234));
+        assert_eq!(ogg_total_frames(b"no pages here"), None);
+        // A negative granule marks a page that holds no complete packet.
+        let mut negative = page.clone();
+        negative[6..14].copy_from_slice(&(-1i64).to_le_bytes());
+        assert_eq!(ogg_total_frames(&negative), None);
+    }
+}

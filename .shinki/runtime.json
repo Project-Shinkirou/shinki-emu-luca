@@ -1,0 +1,10 @@
+{
+  "display_name": "LUCA System",
+  "android_context": "optional",
+  "implementations": [
+    {
+      "plugin_id": "shinki.emu.luca",
+      "family_id": "luca"
+    }
+  ]
+}

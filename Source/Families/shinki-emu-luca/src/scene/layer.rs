@@ -1,0 +1,380 @@
+//! Scene layer state and the scene container.
+//!
+//! Every scene instruction in the reference scripts starts its operand body
+//! with a two-byte layer handle (`tasks/LUCA-SPEC.md` §4.12). The handle is
+//! kept here as the raw little-endian word; the low byte and the high byte are
+//! both preserved so a probe can reconstruct the original pair.
+//!
+//! The reference layout facts for the instructions that change a layer live in
+//! §4.12. Semantics are recorded where the samples support them: `PRIORITY`
+//! supplies a layer's draw priority (26 distinct values), `IMAGELOAD` and
+//! `IMAGEUPDATE` supply the referenced image word (the same numeric range for
+//! the same handles), and `IMAGELOAD` long forms supply a floating-point
+//! position. `DISP` carries zero in all six recorded samples; it is treated as
+//! "make the layer visible" and any other argument is left unrecorded. `BASE`
+//! has no record in the reference work, so its synthetic layout mirrors
+//! `PRIORITY` as a working hypothesis and is not used to parse reference
+//! scripts.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::scene::transition::Transition;
+use crate::scene::tween::{Tween, TweenValue};
+
+/// Two-byte layer handle.
+///
+/// The constructor takes the two bytes in file order; the value is their
+/// little-endian word so `LayerId::from_bytes(a, b)` and `LayerId::new(a | b << 8)`
+/// compare equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct LayerId(u16);
+
+impl LayerId {
+    pub fn new(raw: u16) -> Self {
+        Self(raw)
+    }
+
+    pub fn from_bytes(low: u8, high: u8) -> Self {
+        Self(u16::from_le_bytes([low, high]))
+    }
+
+    pub fn raw(self) -> u16 {
+        self.0
+    }
+
+    pub fn low(self) -> u8 {
+        self.0 as u8
+    }
+
+    pub fn high(self) -> u8 {
+        (self.0 >> 8) as u8
+    }
+}
+
+/// Compositing mode of a layer.
+///
+/// Only the normal mode is established for this task; the `BMODE` instruction
+/// is mapped in a later stage and will extend this enum.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+}
+
+/// One image texture the scene needs from the resource layer.
+///
+/// The reference word is the `u16` operand of `IMAGELOAD` or `IMAGEUPDATE`.
+/// Translating that word into a package entry is not established yet, so the
+/// scene only states the request and leaves resolution to [`crate::scene::canvas`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureRequest {
+    pub layer: LayerId,
+    pub image: u16,
+}
+
+/// One drawable layer of the scene.
+///
+/// Fields that no scene instruction in this task sets keep their neutral
+/// defaults: unit scale, zero rotation, full opacity, normal blending and no
+/// mask. The fields are owned values, not borrows, so a frame can be described
+/// by layer identity instead of a lifetime.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Layer {
+    pub id: LayerId,
+    pub visible: bool,
+    /// Draw priority from `PRIORITY`; higher values draw later.
+    pub priority: u16,
+    /// Image reference word from `IMAGELOAD` or `IMAGEUPDATE`.
+    pub image: Option<u16>,
+    /// Additional `IMAGELOAD` word at body offset 4; meaning is open.
+    pub image_tag: Option<u16>,
+    /// Optional `u16` trailing `IMAGELOAD` (16-byte form); meaning is open.
+    pub image_tail: Option<u16>,
+    /// Optional trailing byte of the 5-byte `IMAGELOAD`/`IMAGEUPDATE` forms.
+    pub image_trailer: Option<u8>,
+    /// `BASE` operand kept by the working hypothesis; not seen in the
+    /// reference scripts.
+    pub base: Option<u16>,
+    pub position: [f32; 2],
+    pub scale: [f32; 2],
+    pub rotation: f32,
+    pub opacity: f32,
+    pub blend: BlendMode,
+    pub mask: Option<LayerId>,
+}
+
+impl Layer {
+    pub fn new(id: LayerId) -> Self {
+        Self {
+            id,
+            visible: true,
+            priority: 0,
+            image: None,
+            image_tag: None,
+            image_tail: None,
+            image_trailer: None,
+            base: None,
+            position: [0.0, 0.0],
+            scale: [1.0, 1.0],
+            rotation: 0.0,
+            opacity: 1.0,
+            blend: BlendMode::Normal,
+            mask: None,
+        }
+    }
+}
+
+/// Persistent scene state: layers plus the values a scroll or shake tween left
+/// on the scene. Active tweens and transitions are transient effects and are
+/// not part of a save.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SceneSnapshot {
+    pub layers: Vec<Layer>,
+    pub scroll: f32,
+    pub displacement: [f32; 2],
+}
+
+/// Scene layers keyed by handle.
+///
+/// Layers are stored by identity so lookup and removal never depend on
+/// insertion order; draw order is derived from `priority` on request.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scene {
+    layers: BTreeMap<LayerId, Layer>,
+    tweens: Vec<Tween>,
+    transition: Option<Transition>,
+    scroll: f32,
+    displacement: [f32; 2],
+}
+
+impl Scene {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    pub fn layer(&self, id: LayerId) -> Option<&Layer> {
+        self.layers.get(&id)
+    }
+
+    pub fn layer_mut(&mut self, id: LayerId) -> Option<&mut Layer> {
+        self.layers.get_mut(&id)
+    }
+
+    /// Add or replace a layer, returning the previous one if any.
+    pub fn insert(&mut self, layer: Layer) -> Option<Layer> {
+        self.layers.insert(layer.id, layer)
+    }
+
+    pub fn remove(&mut self, id: LayerId) -> Option<Layer> {
+        self.layers.remove(&id)
+    }
+
+    pub fn clear(&mut self) {
+        self.layers.clear();
+    }
+
+    /// Snapshot the persistent layer state for a save file.
+    pub fn snapshot(&self) -> SceneSnapshot {
+        SceneSnapshot {
+            layers: self.layers.values().cloned().collect(),
+            scroll: self.scroll,
+            displacement: self.displacement,
+        }
+    }
+
+    /// Rebuild a scene from a snapshot; transient tweens and transitions start
+    /// empty.
+    pub fn from_snapshot(snapshot: SceneSnapshot) -> Self {
+        Self {
+            layers: snapshot
+                .layers
+                .into_iter()
+                .map(|layer| (layer.id, layer))
+                .collect(),
+            tweens: Vec::new(),
+            transition: None,
+            scroll: snapshot.scroll,
+            displacement: snapshot.displacement,
+        }
+    }
+
+    /// Layers in handle order.
+    pub fn layers(&self) -> impl Iterator<Item = &Layer> + '_ {
+        self.layers.values()
+    }
+
+    /// Visible layers in draw order: ascending priority, then handle so the
+    /// order is deterministic when two layers share a priority.
+    pub fn render_order(&self) -> Vec<&Layer> {
+        let mut ordered: Vec<&Layer> = self.layers.values().filter(|layer| layer.visible).collect();
+        ordered.sort_by_key(|layer| (layer.priority, layer.id));
+        ordered
+    }
+
+    /// Image references needed by the visible layers, in draw order.
+    /// Layers without an image reference contribute no request.
+    pub fn texture_requests(&self) -> Vec<TextureRequest> {
+        self.render_order()
+            .into_iter()
+            .filter_map(|layer| {
+                layer.image.map(|image| TextureRequest {
+                    layer: layer.id,
+                    image,
+                })
+            })
+            .collect()
+    }
+
+    /// Layer for `id`, creating a neutral one when absent.
+    pub(crate) fn entry(&mut self, id: LayerId) -> &mut Layer {
+        self.layers.entry(id).or_insert_with(|| Layer::new(id))
+    }
+
+    /// Remove the layer with `id`; returns whether it was present.
+    pub fn set_visible(&mut self, id: LayerId, visible: bool) -> bool {
+        match self.layers.get_mut(&id) {
+            Some(layer) => {
+                layer.visible = visible;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Remove every layer matching `predicate`.
+    pub(crate) fn remove_where(&mut self, predicate: impl Fn(&Layer) -> bool) {
+        self.layers.retain(|_, layer| !predicate(layer));
+    }
+
+    /// Active timed effects, in the order they were started.
+    pub fn tweens(&self) -> &[Tween] {
+        &self.tweens
+    }
+
+    /// Number of tweens still waiting for time to pass.
+    pub fn active_tweens(&self) -> usize {
+        self.tweens.len()
+    }
+
+    /// Current event-scroll offset last produced by a scroll tween.
+    pub fn scroll(&self) -> f32 {
+        self.scroll
+    }
+
+    /// Current scene-wide displacement from active shake and quake tweens.
+    pub fn displacement(&self) -> [f32; 2] {
+        self.displacement
+    }
+
+    /// Active screen transition, if any. A transition is cleared once sampled
+    /// at or after its end, and an immediate switch is cleared as soon as it is
+    /// applied.
+    pub fn transition(&self) -> Option<Transition> {
+        self.transition
+    }
+
+    /// Replace the active screen transition.
+    pub(crate) fn start_transition(&mut self, transition: Transition) {
+        self.transition = Some(transition);
+    }
+
+    /// Start `tween`, replacing an active tween of the same property on the
+    /// same target.
+    pub(crate) fn start_tween(&mut self, tween: Tween) {
+        let property = tween.property();
+        self.tweens
+            .retain(|existing| !(existing.layer == tween.layer && existing.property() == property));
+        self.tweens.push(tween);
+    }
+
+    /// Sample every active tween at the host timestamp `now_micros`, apply the
+    /// values to the addressed layers and drop tweens whose end was reached.
+    pub fn sample(&mut self, now_micros: u64) {
+        let mut displacement = [0.0f32; 2];
+        let mut scroll = self.scroll;
+        let mut index = 0usize;
+        while index < self.tweens.len() {
+            let tween = self.tweens[index];
+            let value = tween.sample(now_micros);
+            self.apply_tween_value(tween.layer, value, &mut displacement, &mut scroll);
+            if tween.finished(now_micros) {
+                self.tweens.swap_remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        if self
+            .transition
+            .is_some_and(|transition| transition.finished(now_micros))
+        {
+            self.transition = None;
+        }
+        self.displacement = displacement;
+        self.scroll = scroll;
+    }
+
+    /// Jump every active tween straight to its final value and clear the
+    /// active list and any screen transition, as required when the script hits
+    /// `FFSTOP`.
+    pub fn finish_tweens(&mut self) {
+        let tweens = std::mem::take(&mut self.tweens);
+        let mut displacement = [0.0f32; 2];
+        let mut scroll = self.scroll;
+        for tween in &tweens {
+            let value = tween.sample(tween.end_micros());
+            self.apply_tween_value(tween.layer, value, &mut displacement, &mut scroll);
+        }
+        self.displacement = displacement;
+        self.scroll = scroll;
+        self.transition = None;
+    }
+
+    fn apply_tween_value(
+        &mut self,
+        layer_id: Option<LayerId>,
+        value: TweenValue,
+        displacement: &mut [f32; 2],
+        scroll: &mut f32,
+    ) {
+        match value {
+            TweenValue::Position(position) => {
+                if let Some(layer) = layer_id.and_then(|id| self.layers.get_mut(&id)) {
+                    layer.position = position;
+                }
+            }
+            TweenValue::Opacity(opacity) => {
+                if let Some(layer) = layer_id.and_then(|id| self.layers.get_mut(&id)) {
+                    layer.opacity = opacity;
+                }
+            }
+            TweenValue::Scale(scale) => {
+                if let Some(layer) = layer_id.and_then(|id| self.layers.get_mut(&id)) {
+                    layer.scale = scale;
+                }
+            }
+            TweenValue::Rotation(rotation) => {
+                if let Some(layer) = layer_id.and_then(|id| self.layers.get_mut(&id)) {
+                    layer.rotation = rotation;
+                }
+            }
+            TweenValue::Displacement(offset) => {
+                displacement[0] += offset[0];
+                displacement[1] += offset[1];
+            }
+            TweenValue::Scroll(offset) => {
+                *scroll = offset;
+            }
+            TweenValue::CustomMove(_) => {}
+        }
+    }
+}

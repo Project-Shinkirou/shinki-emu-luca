@@ -1,0 +1,10 @@
+repo = "https://github.com/Project-Shinkirou/shinki-emu-luca"
+plugin_id = "shinki.emu.luca"
+
+[ohos]
+producer = "shinki-emu-luca"
+library_package = "shinki-emu-core-shinki-emu-luca"
+
+[ohos.targets]
+aarch64-unknown-linux-ohos = { soname = "libshinki_emu_core_luca.so", workflow = true }
+x86_64-unknown-linux-ohos = { soname = "libshinki_emu_core_luca.so", workflow = false }

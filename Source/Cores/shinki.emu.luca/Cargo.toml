@@ -1,0 +1,15 @@
+[package]
+name = "shinki-emu-core-shinki-emu-luca"
+description = "Dynamic core package for the LUCA System engine core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "shinki_emu_core_luca"
+crate-type = ["cdylib"]
+
+[dependencies]
+shinki-emu-luca = { path = "../../Families/shinki-emu-luca", features = ["dynamic-plugin-export"] }

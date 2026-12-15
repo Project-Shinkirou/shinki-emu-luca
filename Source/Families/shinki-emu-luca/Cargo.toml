@@ -1,0 +1,43 @@
+[package]
+name = "shinki-emu-luca"
+description = "LUCA System engine core for ShinkiEMU"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+dynamic-plugin-export = []
+fixtures = []
+
+[dependencies]
+# Ogg Vorbis is the only codec the reference work stores; the rest of the
+# default feature set would pull decoders no entry uses.
+symphonia = { version = "0.5.5", default-features = false, features = ["ogg", "vorbis"] }
+# Save metadata and PNG thumbnails; both are listed as allowed in the plan.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Core ABI types and diagnostics bridge shared with ShinkiEMU host.
+shinki-emu-abi.workspace = true
+# Video decode for MOVIE and loose WebM files; runtime provides the shared
+# configuration/descriptor value types used by the family layer.
+shinki-emu-sdk = { workspace = true, features = ["video", "runtime", "device-audio"] }
+
+[build-dependencies]
+shinki-emu-build.workspace = true
+
+[lib]
+name = "shinki_emu_luca"
+path = "src/lib.rs"
+
+[[bin]]
+name = "luca_probe"
+path = "src/bin/luca_probe.rs"
+
+[[test]]
+name = "script_exec"
+path = "tests/script_exec.rs"
+required-features = ["fixtures"]
