@@ -28,6 +28,7 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use serde::{Deserialize, Serialize};
 
 use crate::error::LucaError;
+use crate::save::native::{NativeOrigin, NativeScriptPosition, NativeSlotImport};
 use crate::scene::{Canvas, Scene, SceneSnapshot};
 use crate::vm::state::{State, StateSnapshot};
 
@@ -46,6 +47,23 @@ struct Metadata {
     version: u32,
     state: StateSnapshot,
     scene: SceneSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native: Option<NativeOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script_position: Option<NativeScriptPosition>,
+}
+
+/// Core-owned snapshot stored next to a native slot so a core load restores
+/// the exact variable/scene state; the original container keeps only its
+/// verified fields and unknown opaque bytes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SlotCoreState {
+    pub state: StateSnapshot,
+    pub scene: SceneSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_position: Option<NativeScriptPosition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_name: Option<String>,
 }
 
 /// A decoded save: the variable state, the persistent scene state and the
@@ -55,15 +73,58 @@ pub struct SaveFile {
     pub state: StateSnapshot,
     pub scene: SceneSnapshot,
     pub thumbnail: Canvas,
+    /// Verified metadata of an imported original save, when this snapshot
+    /// was created from a native slot. The original body fields remain opaque.
+    pub native: Option<NativeOrigin>,
+    /// Verified script position carried into a native body when one can be
+    /// encoded from core state.
+    pub script_position: Option<NativeScriptPosition>,
 }
 
 impl SaveFile {
     /// Capture the current state and scene together with a rendered thumbnail.
     pub fn capture(state: &State, scene: &Scene, thumbnail: Canvas) -> Self {
+        Self::capture_with_position(state, scene, thumbnail, None)
+    }
+
+    /// Capture the current state and the verified script position when one
+    /// is known.
+    pub fn capture_with_position(
+        state: &State,
+        scene: &Scene,
+        thumbnail: Canvas,
+        script_position: Option<NativeScriptPosition>,
+    ) -> Self {
         Self {
             state: state.snapshot(),
             scene: scene.snapshot(),
             thumbnail,
+            native: None,
+            script_position,
+        }
+    }
+
+    /// Map an imported original save into a core snapshot. Only fields whose
+    /// layout is recorded in the format spec are mapped; the original body
+    /// travels verbatim in the metadata and its internal fields stay
+    /// uninterpreted. Core variable and scene state start empty.
+    pub fn import_native(import: &NativeSlotImport) -> Self {
+        let thumbnail = import
+            .thumbnail
+            .as_ref()
+            .map(|thumbnail| thumbnail.canvas.clone())
+            .unwrap_or_else(|| Canvas {
+                width: 1,
+                height: 1,
+                pixels: vec![0, 0, 0, 0],
+            });
+        let script_position = import.decode_body().ok().map(|state| state.script_position());
+        Self {
+            state: State::new().snapshot(),
+            scene: Scene::new().snapshot(),
+            thumbnail,
+            native: Some(import.origin()),
+            script_position,
         }
     }
 
@@ -85,6 +146,8 @@ impl SaveFile {
             version: FORMAT_VERSION,
             state: self.state.clone(),
             scene: self.scene.clone(),
+            native: self.native.clone(),
+            script_position: self.script_position,
         };
         let json = serde_json::to_vec(&metadata)
             .map_err(|error| LucaError::Invalid(format!("save metadata encode failed: {error}")))?;
@@ -188,6 +251,8 @@ impl SaveFile {
             state: metadata.state,
             scene: metadata.scene,
             thumbnail,
+            native: metadata.native,
+            script_position: metadata.script_position,
         })
     }
 
@@ -295,7 +360,7 @@ fn encode_png(canvas: &Canvas) -> Result<Vec<u8>, LucaError> {
     Ok(out)
 }
 
-fn decode_png(bytes: &[u8]) -> Result<Canvas, LucaError> {
+pub(crate) fn decode_png(bytes: &[u8]) -> Result<Canvas, LucaError> {
     if bytes.is_empty() {
         return Err(LucaError::Invalid("thumbnail is empty".to_string()));
     }

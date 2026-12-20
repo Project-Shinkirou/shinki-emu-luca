@@ -17,11 +17,28 @@ use shinki_emu_abi as abi;
 use shinki_emu_sdk::native::NativeFailure;
 use shinki_emu_sdk::runtime as runtime;
 
+use crate::config::GlobalConfig;
+use crate::discovery::{
+    BootConfig, BootFailure, discover_boot_script_with, discover_engine_image,
+    resolve_script_profile,
+};
 use crate::family;
-use crate::session::{MAX_INPUT_EVENTS, Session};
+use crate::profile::ResourceIndex;
+use crate::session::{MAX_INPUT_EVENTS, Session, resource_root};
 
 /// Longest UTF-8 path accepted from the host.
 const PATH_LIMIT: usize = 32_768;
+
+fn scan_relative_path(root: &Path, relative: &str) -> Option<PathBuf> {
+    let mut out = root.to_path_buf();
+    for segment in relative.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+        out.push(segment);
+    }
+    Some(out)
+}
 // Probe game IDs stay reachable until the next ordinary module call.
 thread_local! {
     static PROBE_GAME_ID: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
@@ -29,14 +46,11 @@ thread_local! {
 
 static API: abi::CoreApi = abi::CoreApi {
     header: abi::Header::of::<abi::CoreApi>(),
-    initialize: Some(initialize),
+    layout: abi::CORE_LAYOUT,
     describe: Some(describe),
-    probe: Some(probe),
     open: Some(open),
     input: Some(input),
-    control: Some(control),
     state: Some(state),
-    frame: Some(frame),
     cancel: Some(cancel),
     close: Some(close),
     extension: Some(extension),
@@ -350,16 +364,19 @@ struct HostDirectories {
     data: Option<PathBuf>,
 }
 
-/// Copy the optional host directories out of the borrowed request storage.
-fn host_directories(request: *const abi::OpenRequest) -> Result<HostDirectories, NativeFailure> {
-    let directories = unsafe { abi::OpenRequestDirectoriesV1::from_request(request) }
-        .map_err(|_| invalid("LUCA_REQUEST", "open request is malformed"))?;
+/// Copy the optional host directories out of the borrowed service storage.
+fn host_directories(request: &abi::OpenRequest) -> Result<HostDirectories, NativeFailure> {
+    let directories = unsafe {
+        request.service::<abi::HostDirectoriesV1>(abi::DIRECTORIES_SERVICE, 1)
+    }
+    .map_err(|_| invalid("LUCA_REQUEST", "open request is malformed"))?;
     let Some(directories) = directories else {
         return Ok(HostDirectories {
             cache: None,
             data: None,
         });
     };
+    let directories = unsafe { *directories };
     Ok(HostDirectories {
         cache: host_directory(directories.cache_directory)?,
         data: host_directory(directories.data_directory)?,
@@ -422,7 +439,7 @@ unsafe extern "C" fn open(
             return Err(invalid("LUCA_REQUEST", "open request is malformed"));
         }
         check_cancelled(request.host.cancellation, request.session_epoch)?;
-        let host = host_directories(ptr::from_ref(request))?;
+        let host = host_directories(request)?;
 
         let descriptor = descriptor_storage().descriptor;
         let entries = unsafe { shinki_emu_sdk::native::config_entries(descriptor, request) }
@@ -457,12 +474,86 @@ unsafe extern "C" fn open(
             host.data,
         )
         .map_err(|_| invalid("LUCA_DIRECTORY", "save directory is invalid"))?;
+        let script_root = config_string(&resolved, family::SCRIPT_ROOT).unwrap_or("");
+        let resource_root = resource_root(script_root, Path::new(game_path));
+        let engine_image = discover_engine_image(Path::new(game_path));
+        let executable_directory = engine_image
+            .as_ref()
+            .and_then(|(path, _)| path.parent().map(Path::to_path_buf));
+        let engine = engine_image
+            .as_ref()
+            .and_then(|(_, image)| crate::exe::EngineProfile::from_exe(image).ok());
+        let resources = match engine_image.as_ref() {
+            Some((_, image)) => ResourceIndex::open_with_exe(&resource_root, image).ok(),
+            None => ResourceIndex::open(&resource_root).ok(),
+        }
+        .map(|index| Arc::new(Mutex::new(index)));
+        let profile = resolve_script_profile(engine.as_ref(), &resource_root);
+        let discovery = discover_boot_script_with(
+            &resource_root,
+            &profile,
+            engine.as_ref(),
+            &BootConfig::default(),
+        );
         check_cancelled(request.host.cancellation, request.session_epoch)?;
 
-        let session = Arc::new(
-            Session::with_audio_device(request.session_epoch, audio_device)
-                .with_directories(directories),
-        );
+        let session = Arc::new({
+            let session = Session::with_audio_device(request.session_epoch, audio_device)
+                .with_directories(directories)
+                .with_game_root(PathBuf::from(game_path));
+            match executable_directory {
+                Some(directory) => session.with_executable_directory(directory),
+                None => session,
+            }
+        });
+        let system_scan = crate::param::scan_system_files(Path::new(game_path)).ok();
+        let config = resources.as_ref().map(|resources| {
+            let index = resources
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut config = GlobalConfig::engine_defaults(engine.as_ref(), &index);
+            if let Some(scan) = system_scan.as_ref() {
+                let _ = config.apply_system_scan(scan);
+            }
+            config
+        });
+        if let Some(scan) = system_scan.as_ref() {
+            let mut native_targets = Vec::new();
+            let mut text_target = None;
+            for file in &scan.files {
+                let Some(path) = scan_relative_path(Path::new(game_path), &file.relative) else {
+                    continue;
+                };
+                let lower = file.name.to_ascii_lowercase();
+                if matches!(lower.as_str(), "config.dat" | "config2.dat") {
+                    native_targets.push(path);
+                } else if lower == "system.cnf"
+                    && file.kind == crate::param::SystemFileKind::Text
+                {
+                    text_target = Some(path);
+                }
+            }
+            session.set_config_targets(native_targets, text_target);
+        }
+        match (discovery.script, resources) {
+            (Some(boot), Some(resources)) => {
+                session.attach_boot_script_with_config(
+                    resources,
+                    boot,
+                    profile,
+                    engine.as_ref(),
+                    config,
+                );
+            }
+            (Some(_), None) => {
+                session.record_boot_failure(BootFailure::ResourcesUnavailable);
+            }
+            (None, _) => {
+                if let Some(failure) = discovery.failure {
+                    session.record_boot_failure(failure);
+                }
+            }
+        }
         let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
         if id == 0 {
             return Err(NativeFailure::new(
@@ -579,12 +670,24 @@ unsafe extern "C" fn close(session: abi::Session, error: *mut abi::Error) -> abi
 }
 
 unsafe extern "C" fn extension(
-    _protocol: abi::Bytes,
-    _version: u32,
+    name: abi::Bytes,
+    version: u32,
     output: *mut *const c_void,
 ) -> abi::Status {
-    if !output.is_null() {
-        unsafe { output.write(ptr::null()) };
+    if output.is_null() {
+        return abi::INVALID_ARGUMENT;
+    }
+    unsafe { output.write(ptr::null()) };
+    const STANDARD: abi::StandardExtensions = abi::standard_extensions!(
+        Some(initialize),
+        Some(probe),
+        Some(control),
+        Some(frame)
+    );
+    let selector = unsafe { name.as_slice(128) }.unwrap_or_default();
+    if let Some(table) = STANDARD.resolve(selector, version) {
+        unsafe { output.write(table) };
+        return abi::OK;
     }
     abi::UNSUPPORTED
 }
@@ -678,6 +781,8 @@ mod tests {
             host: host_services(cancelled),
             module_owner: ptr::null_mut(),
             render_extent: abi::Extent::default(),
+            services: ptr::null(),
+            service_count: 0,
         }
     }
 
@@ -696,10 +801,16 @@ mod tests {
         (status, output, error)
     }
 
-    /// The core package re-exports this symbol, so the query itself must hand
-    /// out a complete ABI table and leave unknown versions with a null pointer.
+    /// The core package re-exports this symbol, so the query must hand out a
+    /// v4 layout table, advertise the standard extension tables, and reject
+    /// other ABI versions or unknown extensions without a stale pointer.
     #[test]
-    fn core_library_exports_query() {
+    fn core_reports_v4_abi_and_standard_extensions_validate() {
+        assert_eq!(abi::ABI_VERSION, 4);
+        assert_eq!(API.header.version, abi::ABI_VERSION);
+        assert_eq!(API.layout, abi::CORE_LAYOUT);
+        API.validate().expect("static ABI table validates");
+
         let mut table: *const abi::CoreApi = ptr::null();
         assert_eq!(
             unsafe { shinki_emu_query(abi::ABI_VERSION, &mut table) },
@@ -709,15 +820,113 @@ mod tests {
         let api = unsafe { &*table };
         api.validate().expect("query table must be complete");
         assert_eq!(api.header.version, abi::ABI_VERSION);
+        assert_eq!(api.layout, abi::CORE_LAYOUT);
+        let queried = unsafe { abi::query_core(shinki_emu_query) }.expect("v4 query validates");
+        assert_eq!(queried.layout, abi::CORE_LAYOUT);
 
-        let mut rejected: *const abi::CoreApi = ptr::dangling();
+        for version in [abi::ABI_VERSION - 1, abi::ABI_VERSION + 1] {
+            let mut rejected: *const abi::CoreApi = ptr::dangling();
+            assert_eq!(
+                unsafe { shinki_emu_query(version, &mut rejected) },
+                abi::UNSUPPORTED
+            );
+            assert!(rejected.is_null());
+        }
         assert_eq!(
-            unsafe { shinki_emu_query(abi::ABI_VERSION + 1, &mut rejected) },
+            unsafe { shinki_emu_query(abi::ABI_VERSION, ptr::null_mut()) },
+            abi::INVALID_ARGUMENT
+        );
+
+        let lookup = api.extension.expect("extension dispatch is exported");
+
+        let mut raw: *const c_void = ptr::dangling();
+        assert_eq!(
+            unsafe { lookup(abi::Bytes::new(abi::DIAGNOSTICS_EXTENSION), 1, &mut raw) },
+            abi::OK
+        );
+        assert!(!raw.is_null());
+        let diagnostics = unsafe { &*raw.cast::<abi::DiagnosticsSinkV1>() };
+        assert_eq!(diagnostics.header.version, 1);
+        assert_eq!(diagnostics.header.size, abi::DiagnosticsSinkV1::HEADER.size);
+        assert!(diagnostics.initialize.is_some());
+        assert!(
+            unsafe {
+                api.table::<abi::DiagnosticsSinkV1>(
+                    abi::DIAGNOSTICS_EXTENSION,
+                    abi::DiagnosticsSinkV1::HEADER,
+                )
+            }
+            .expect("diagnostics table validates")
+            .is_some()
+        );
+
+        let mut raw: *const c_void = ptr::dangling();
+        assert_eq!(
+            unsafe { lookup(abi::Bytes::new(abi::PROBE_EXTENSION), 1, &mut raw) },
+            abi::OK
+        );
+        assert!(!raw.is_null());
+        let probe = unsafe { &*raw.cast::<abi::ProbeV1>() };
+        assert_eq!(probe.header.version, 1);
+        assert_eq!(probe.header.size, abi::ProbeV1::HEADER.size);
+        assert!(probe.probe.is_some());
+        assert!(
+            unsafe { api.table::<abi::ProbeV1>(abi::PROBE_EXTENSION, abi::ProbeV1::HEADER) }
+                .expect("probe table validates")
+                .is_some()
+        );
+
+        let mut raw: *const c_void = ptr::dangling();
+        assert_eq!(
+            unsafe { lookup(abi::Bytes::new(abi::SESSION_CONTROL_EXTENSION), 1, &mut raw) },
+            abi::OK
+        );
+        assert!(!raw.is_null());
+        let control = unsafe { &*raw.cast::<abi::SessionControlV1>() };
+        assert_eq!(control.header.version, 1);
+        assert_eq!(control.header.size, abi::SessionControlV1::HEADER.size);
+        assert!(control.control.is_some());
+        assert!(
+            unsafe {
+                api.table::<abi::SessionControlV1>(
+                    abi::SESSION_CONTROL_EXTENSION,
+                    abi::SessionControlV1::HEADER,
+                )
+            }
+            .expect("control table validates")
+            .is_some()
+        );
+
+        let mut raw: *const c_void = ptr::dangling();
+        assert_eq!(
+            unsafe { lookup(abi::Bytes::new(abi::CPU_FRAME_EXTENSION), 1, &mut raw) },
+            abi::OK
+        );
+        assert!(!raw.is_null());
+        let frame = unsafe { &*raw.cast::<abi::CpuFrameV1>() };
+        assert_eq!(frame.header.version, 1);
+        assert_eq!(frame.header.size, abi::CpuFrameV1::HEADER.size);
+        assert!(frame.frame.is_some());
+        assert!(
+            unsafe { api.table::<abi::CpuFrameV1>(abi::CPU_FRAME_EXTENSION, abi::CpuFrameV1::HEADER) }
+                .expect("frame table validates")
+                .is_some()
+        );
+
+        let mut rejected: *const c_void = ptr::dangling();
+        assert_eq!(
+            unsafe { lookup(abi::Bytes::from_static(b"shinki.emu.unknown"), 1, &mut rejected) },
+            abi::UNSUPPORTED
+        );
+        assert!(rejected.is_null());
+        let mut rejected: *const c_void = ptr::dangling();
+        assert_eq!(
+            unsafe { lookup(abi::Bytes::new(abi::PROBE_EXTENSION), 2, &mut rejected) },
             abi::UNSUPPORTED
         );
         assert!(rejected.is_null());
         assert_eq!(
-            unsafe { shinki_emu_query(abi::ABI_VERSION, ptr::null_mut()) },
+            unsafe { lookup(abi::Bytes::new(abi::PROBE_EXTENSION), 1, ptr::null_mut()) },
             abi::INVALID_ARGUMENT
         );
     }
@@ -855,25 +1064,25 @@ mod tests {
             .expect("utf-8 data path")
             .as_bytes()
             .to_vec();
-        let with_directories = abi::OpenRequestDirectoriesV1 {
-            gpu: abi::OpenRequestGpuV1 {
-                text: abi::OpenRequestTextV1 {
-                    base: abi::OpenRequest {
-                        header: abi::Header::of::<abi::OpenRequestDirectoriesV1>(),
-                        ..base
-                    },
-                    text_async: ptr::null(),
-                },
-                gpu_scene: ptr::null(),
-            },
+        let directory_table = abi::HostDirectoriesV1 {
             cache_directory: abi::Bytes::new(cache_buffer.as_slice()),
             data_directory: abi::Bytes::new(data_buffer.as_slice()),
+        };
+        let service_entries = [abi::ServiceEntry::new(
+            abi::DIRECTORIES_SERVICE,
+            1,
+            &directory_table,
+        )];
+        let with_directories = abi::OpenRequest {
+            services: service_entries.as_ptr(),
+            service_count: service_entries.len(),
+            ..base
         };
         let mut output: abi::OpenResult = unsafe { std::mem::zeroed() };
         let mut error = abi::Error::default();
         let status = unsafe {
             open(
-                ptr::from_ref(&with_directories).cast::<abi::OpenRequest>(),
+                ptr::from_ref(&with_directories),
                 ptr::from_mut(&mut output),
                 &mut error,
             )
@@ -909,25 +1118,25 @@ mod tests {
 
         // A relative host directory is rejected instead of being resolved
         // against the process working directory.
-        let relative = abi::OpenRequestDirectoriesV1 {
-            gpu: abi::OpenRequestGpuV1 {
-                text: abi::OpenRequestTextV1 {
-                    base: abi::OpenRequest {
-                        header: abi::Header::of::<abi::OpenRequestDirectoriesV1>(),
-                        ..base
-                    },
-                    text_async: ptr::null(),
-                },
-                gpu_scene: ptr::null(),
-            },
+        let relative_table = abi::HostDirectoriesV1 {
             cache_directory: abi::Bytes::from_static(b"relative/cache"),
             data_directory: abi::Bytes::EMPTY,
+        };
+        let relative_entries = [abi::ServiceEntry::new(
+            abi::DIRECTORIES_SERVICE,
+            1,
+            &relative_table,
+        )];
+        let relative = abi::OpenRequest {
+            services: relative_entries.as_ptr(),
+            service_count: relative_entries.len(),
+            ..base
         };
         let mut rejected: abi::OpenResult = unsafe { std::mem::zeroed() };
         let mut rejected_error = abi::Error::default();
         let status = unsafe {
             open(
-                ptr::from_ref(&relative).cast::<abi::OpenRequest>(),
+                ptr::from_ref(&relative),
                 ptr::from_mut(&mut rejected),
                 &mut rejected_error,
             )

@@ -130,6 +130,10 @@ pub enum AudioCommand {
     },
     StopVoice,
     SetVoicePolicy(VoiceInterrupt),
+    SetMasterVolume(f32),
+    SetBgmVolume(f32),
+    SetSeVolume(f32),
+    SetVoiceVolume(f32),
     ApplyVolume(Volume),
 }
 
@@ -281,6 +285,26 @@ impl AudioOutput {
         self.send(AudioCommand::SetVoicePolicy(policy))
     }
 
+    /// Set the master gain (`0.0..=1.0`).
+    pub fn set_master_volume(&mut self, gain: f32) -> Result<(), LucaError> {
+        self.send(AudioCommand::SetMasterVolume(gain.clamp(0.0, 1.0)))
+    }
+
+    /// Set the background-music bus gain (`0.0..=1.0`).
+    pub fn set_bgm_volume(&mut self, gain: f32) -> Result<(), LucaError> {
+        self.send(AudioCommand::SetBgmVolume(gain.clamp(0.0, 1.0)))
+    }
+
+    /// Set every sound-effect channel gain (`0.0..=1.0`).
+    pub fn set_se_volume(&mut self, gain: f32) -> Result<(), LucaError> {
+        self.send(AudioCommand::SetSeVolume(gain.clamp(0.0, 1.0)))
+    }
+
+    /// Set the voice bus gain (`0.0..=1.0`).
+    pub fn set_voice_volume(&mut self, gain: f32) -> Result<(), LucaError> {
+        self.send(AudioCommand::SetVoiceVolume(gain.clamp(0.0, 1.0)))
+    }
+
     /// Apply a decoded `VOLUME` record to the mixer.
     pub fn apply_volume(&mut self, volume: Volume) -> Result<(), LucaError> {
         self.send(AudioCommand::ApplyVolume(volume))
@@ -374,6 +398,14 @@ fn apply(mixer: &mut Mixer, command: AudioCommand) {
         }
         AudioCommand::StopVoice => mixer.stop_voice(),
         AudioCommand::SetVoicePolicy(policy) => mixer.set_voice_policy(policy),
+        AudioCommand::SetMasterVolume(gain) => mixer.set_master_volume(gain, 0),
+        AudioCommand::SetBgmVolume(gain) => mixer.set_bgm_volume(gain, 0),
+        AudioCommand::SetSeVolume(gain) => {
+            for channel in 0..crate::audio::mixer::SE_CHANNELS {
+                let _ = mixer.set_se_volume(channel, gain, 0);
+            }
+        }
+        AudioCommand::SetVoiceVolume(gain) => mixer.set_voice_volume(gain, 0),
         AudioCommand::ApplyVolume(volume) => mixer.apply_volume(&volume),
     }
 }

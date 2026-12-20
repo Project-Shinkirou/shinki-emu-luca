@@ -5,9 +5,9 @@
 //! branches needed to skip trap records. Waits are driven through the injected
 //! host clock, so the test never reads wall time.
 
-use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use shinki_emu_luca::LucaError;
 use shinki_emu_luca::fixtures::{Instr, script as encode_script};
@@ -207,12 +207,12 @@ fn trace_pairs(vm: &Vm) -> Vec<(u32, usize)> {
 }
 
 struct FakeClock {
-    now: Rc<Cell<u64>>,
+    now: Arc<AtomicU64>,
 }
 
 impl Clock for FakeClock {
     fn now_micros(&self) -> u64 {
-        self.now.get()
+        self.now.load(Ordering::Relaxed)
     }
 }
 
@@ -288,10 +288,10 @@ fn fixture_scenario_reaches_expected_end() {
 
     let main = script::decode(&encode_script(&main_instrs)).expect("fixture script decodes");
 
-    let now = Rc::new(Cell::new(0u64));
-    let mut vm = Vm::with_seed(1);
+    let now = Arc::new(AtomicU64::new(0));
+    let mut vm = Vm::with_seed(2);
     vm.set_clock(FakeClock {
-        now: Rc::clone(&now),
+        now: Arc::clone(&now),
     });
     let callee_for_loader = callee_bytes.clone();
     vm.set_loader(move |name| match name {
@@ -339,6 +339,7 @@ fn fixture_scenario_reaches_expected_end() {
             id: Some(100001),
             duration: Some(60),
             flag: Some(1),
+            tail: Vec::new(),
         }))
     );
     assert_eq!(
@@ -375,13 +376,13 @@ fn fixture_scenario_reaches_expected_end() {
     for _ in 0..3 {
         assert_eq!(vm.step(64).expect("frozen clock keeps waiting"), waiting);
     }
-    now.set(deadline - 1);
+    now.store(deadline - 1, Ordering::Relaxed);
     assert_eq!(vm.step(64).expect("one microsecond short"), waiting);
     assert_eq!(vm.trace().len(), traced_before);
 
     // At the deadline execution resumes, falls through `IFN`, takes `GOTO`
     // over both traps and yields at `TASK`.
-    now.set(deadline);
+    now.store(deadline, Ordering::Relaxed);
     assert_eq!(
         vm.step(64).expect("wait resumes"),
         StepOutcome::Task { id: 43 }
@@ -439,10 +440,10 @@ fn ffstop_completes_tweens() {
     ];
     let script = script::decode(&encode_script(&instrs)).expect("fixture script decodes");
 
-    let now = Rc::new(Cell::new(0u64));
+    let now = Arc::new(AtomicU64::new(0));
     let mut vm = Vm::with_seed(1);
     vm.set_clock(FakeClock {
-        now: Rc::clone(&now),
+        now: Arc::clone(&now),
     });
     vm.begin("main", script);
 

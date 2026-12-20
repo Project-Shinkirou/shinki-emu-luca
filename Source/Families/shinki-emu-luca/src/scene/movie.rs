@@ -7,8 +7,9 @@
 //! [`Image`] through [`TextureSource`], so layers whose image reference equals
 //! the surface word composite the current frame with the rest of the scene.
 //!
-//! `MVT` containers (`BGMOVIE.PAK`) are recognised by their magic before any
-//! decoder is spawned and recorded as an unsupported diagnostic.
+//! `MVT` containers are parsed by [`crate::mvt`] and decoded through the same
+//! worker contract; malformed or unsupported variants are recorded as
+//! diagnostics and counted without breaking the session.
 
 use std::fs::File;
 use std::io::Read;
@@ -23,14 +24,18 @@ use shinki_emu_sdk::video::{
 
 use crate::cz::Image;
 use crate::error::LucaError;
+use crate::mvt::{self, MvtLoop, MvtNext};
 use crate::profile::MovieSource;
 use crate::scene::canvas::TextureSource;
+use crate::mvt::bgra_to_rgba;
 
 /// Largest single decoded packet the worker may hand back; matches the SDK
 /// default video frame bound.
 const FRAME_BUDGET: usize = 64 * 1024 * 1024;
 /// Copy chunk for staging a loose movie file on the worker thread.
 const COPY_CHUNK: usize = 64 * 1024;
+/// Largest loose `MVT` file read for decoding.
+const MAX_MVT_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// One decoded video frame with its presentation time.
 #[derive(Clone, Debug)]
@@ -62,75 +67,83 @@ pub struct MoviePlayer {
     frames_decoded: u64,
     finished: bool,
     error: Option<String>,
+    mvt_header: Option<mvt::MvtHeader>,
 }
 
 impl MoviePlayer {
     /// Open `source` with the SDK video decoder.
     ///
     /// A loose file is staged on the worker thread in bounded chunks; packed
-    /// entries are validated for the `MVT` magic before any decoder starts.
+    /// and loose entries starting with the `MVT` magic go through
+    /// [`mvt::MvtDecoder`] over their embedded WebM payload.
     pub fn open(
         name: &str,
         target_image: Option<u16>,
         source: MovieSource,
     ) -> Result<Self, LucaError> {
+        let mut mvt_header = None;
         let decoder: Box<dyn MovieDecoder> = match source {
             MovieSource::Packed(bytes) => {
                 if is_mvt(&bytes) {
-                    return Err(LucaError::Unsupported(
-                        "MVT movie containers are not supported".to_string(),
-                    ));
+                    let decoder = mvt::MvtDecoder::open(&bytes, MvtLoop::Once)?;
+                    mvt_header = Some(decoder.header());
+                    Box::new(MvtMovieDecoder { inner: decoder })
+                } else {
+                    if bytes.is_empty() {
+                        return Err(LucaError::Invalid("movie entry is empty".to_string()));
+                    }
+                    let worker = VideoDecoderWorker::open_preferred_bytes(
+                        &bytes,
+                        None,
+                        VideoLimits::default(),
+                        None,
+                    )
+                    .map_err(map_core)?;
+                    Box::new(SdkDecoder::new(worker))
                 }
-                if bytes.is_empty() {
-                    return Err(LucaError::Invalid("movie entry is empty".to_string()));
-                }
-                let worker = VideoDecoderWorker::open_preferred_bytes(
-                    &bytes,
-                    None,
-                    VideoLimits::default(),
-                    None,
-                )
-                .map_err(map_core)?;
-                Box::new(SdkDecoder::new(worker))
             }
             MovieSource::Loose(path) => {
                 if loose_is_mvt(&path)? {
-                    return Err(LucaError::Unsupported(
-                        "MVT movie containers are not supported".to_string(),
-                    ));
-                }
-                let worker = VideoDecoderWorker::open_preferred_file(
-                    move |stop| {
-                        use std::io::Write;
+                    let bytes = read_mvt_file(&path)?;
+                    let decoder = mvt::MvtDecoder::open(&bytes, MvtLoop::Once)?;
+                    mvt_header = Some(decoder.header());
+                    Box::new(MvtMovieDecoder { inner: decoder })
+                } else {
+                    let worker = VideoDecoderWorker::open_preferred_file(
+                        move |stop| {
+                            use std::io::Write;
 
-                        let mut input = File::open(&path).map_err(source_error)?;
-                        let mut staged = stage_movie_file(None, "shinki-luca-movie-")
-                            .map_err(source_error)?;
-                        let mut buffer = vec![0u8; COPY_CHUNK];
-                        loop {
-                            if stop.load(Ordering::Acquire) {
-                                return Err(CoreError::invalid(
-                                    "SHINKI_LUCA_MOVIE_CANCELLED",
-                                    "movie staging was cancelled",
-                                ));
+                            let mut input = File::open(&path).map_err(source_error)?;
+                            let mut staged = stage_movie_file(None, "shinki-luca-movie-")
+                                .map_err(source_error)?;
+                            let mut buffer = vec![0u8; COPY_CHUNK];
+                            loop {
+                                if stop.load(Ordering::Acquire) {
+                                    return Err(CoreError::invalid(
+                                        "SHINKI_LUCA_MOVIE_CANCELLED",
+                                        "movie staging was cancelled",
+                                    ));
+                                }
+                                let read = input.read(&mut buffer).map_err(source_error)?;
+                                if read == 0 {
+                                    break;
+                                }
+                                staged.write_all(&buffer[..read]).map_err(source_error)?;
                             }
-                            let read = input.read(&mut buffer).map_err(source_error)?;
-                            if read == 0 {
-                                break;
-                            }
-                            staged.write_all(&buffer[..read]).map_err(source_error)?;
-                        }
-                        Ok(staged)
-                    },
-                    None,
-                    VideoLimits::default(),
-                    None,
-                )
-                .map_err(map_core)?;
-                Box::new(SdkDecoder::new(worker))
+                            Ok(staged)
+                        },
+                        None,
+                        VideoLimits::default(),
+                        None,
+                    )
+                    .map_err(map_core)?;
+                    Box::new(SdkDecoder::new(worker))
+                }
             }
         };
-        Ok(Self::with_decoder(name, target_image, decoder))
+        let mut player = Self::with_decoder(name, target_image, decoder);
+        player.mvt_header = mvt_header;
+        Ok(player)
     }
 
     /// Build a player around an injected decoder.
@@ -147,11 +160,17 @@ impl MoviePlayer {
             frames_decoded: 0,
             finished: false,
             error: None,
+            mvt_header: None,
         }
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Header metadata when this player decodes an `MVT` container.
+    pub fn mvt_header(&self) -> Option<mvt::MvtHeader> {
+        self.mvt_header
     }
 
     pub fn target_image(&self) -> Option<u16> {
@@ -223,8 +242,10 @@ pub struct MovieDiagnostic {
 #[derive(Default)]
 pub struct MovieStage {
     player: Option<MoviePlayer>,
+    mvt_opened: usize,
     mvt_unsupported: usize,
     diagnostics: Vec<MovieDiagnostic>,
+    last_error: Option<String>,
 }
 
 impl MovieStage {
@@ -240,7 +261,12 @@ impl MovieStage {
         self.player.as_mut()
     }
 
-    /// Number of `MVT` containers rejected with an unsupported diagnostic.
+    /// Number of `MVT` containers opened for decoding.
+    pub fn mvt_opened(&self) -> usize {
+        self.mvt_opened
+    }
+
+    /// Number of `MVT` variants rejected with an unsupported diagnostic.
     pub fn mvt_unsupported(&self) -> usize {
         self.mvt_unsupported
     }
@@ -250,18 +276,11 @@ impl MovieStage {
     }
 
     /// Start one movie from a resolved source. Opening failures are recorded
-    /// as diagnostics instead of aborting the script.
+    /// as diagnostics instead of aborting the script; malformed or unsupported
+    /// `MVT` variants are counted without breaking later commands.
     pub fn open(&mut self, name: &str, target_image: Option<u16>, source: MovieSource) {
-        match source_is_mvt(&source) {
-            Ok(true) => {
-                self.mvt_unsupported += 1;
-                self.diagnostics.push(MovieDiagnostic {
-                    name: name.to_owned(),
-                    reason: "MVT movie containers are not supported".to_string(),
-                });
-                return;
-            }
-            Ok(false) => {}
+        let is_mvt = match source_is_mvt(&source) {
+            Ok(value) => value,
             Err(error) => {
                 self.diagnostics.push(MovieDiagnostic {
                     name: name.to_owned(),
@@ -269,13 +288,23 @@ impl MovieStage {
                 });
                 return;
             }
-        }
+        };
         match MoviePlayer::open(name, target_image, source) {
-            Ok(player) => self.player = Some(player),
-            Err(error) => self.diagnostics.push(MovieDiagnostic {
-                name: name.to_owned(),
-                reason: error.to_string(),
-            }),
+            Ok(player) => {
+                if is_mvt {
+                    self.mvt_opened += 1;
+                }
+                self.player = Some(player);
+            }
+            Err(error) => {
+                if is_mvt {
+                    self.mvt_unsupported += 1;
+                }
+                self.diagnostics.push(MovieDiagnostic {
+                    name: name.to_owned(),
+                    reason: error.to_string(),
+                });
+            }
         }
     }
 
@@ -298,11 +327,34 @@ impl MovieStage {
     }
 
     /// Poll the active movie without waiting. Returns whether a new frame
-    /// became current.
+    /// became current. A decoder failure is recorded once as a diagnostic and
+    /// never aborts the stage.
     pub fn poll(&mut self) -> bool {
-        self.player
-            .as_mut()
-            .is_some_and(|player| player.poll())
+        let (changed, report) = match self.player.as_mut() {
+            Some(player) => {
+                let changed = player.poll();
+                let report = player
+                    .error()
+                    .filter(|error| self.last_error.as_deref() != Some(*error))
+                    .map(|error| {
+                        (
+                            player.name().to_owned(),
+                            error.to_owned(),
+                            player.mvt_header().is_some(),
+                        )
+                    });
+                (changed, report)
+            }
+            None => (false, None),
+        };
+        if let Some((name, reason, is_mvt)) = report {
+            self.last_error = Some(reason.clone());
+            if is_mvt {
+                self.mvt_unsupported += 1;
+            }
+            self.diagnostics.push(MovieDiagnostic { name, reason });
+        }
+        changed
     }
 }
 
@@ -315,6 +367,22 @@ impl TextureSource for MovieStage {
 /// Whether bytes start with the `MVT` container magic.
 pub fn is_mvt(bytes: &[u8]) -> bool {
     bytes.starts_with(b"MVT\0")
+}
+
+/// Read an `MVT` container's bytes from a resolved movie source, enforcing
+/// the loose-file byte limit.
+pub fn mvt_bytes(source: &MovieSource) -> Result<Vec<u8>, LucaError> {
+    match source {
+        MovieSource::Packed(bytes) => {
+            if bytes.len() as u64 > MAX_MVT_FILE_BYTES {
+                return Err(LucaError::Unsupported(
+                    "MVT file exceeds the decoder byte limit".to_string(),
+                ));
+            }
+            Ok(bytes.clone())
+        }
+        MovieSource::Loose(path) => read_mvt_file(path),
+    }
 }
 
 fn source_is_mvt(source: &MovieSource) -> Result<bool, LucaError> {
@@ -331,6 +399,49 @@ fn loose_is_mvt(path: &Path) -> Result<bool, LucaError> {
         Ok(()) => Ok(is_mvt(&head)),
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
         Err(error) => Err(error.into()),
+    }
+}
+
+fn read_mvt_file(path: &Path) -> Result<Vec<u8>, LucaError> {
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.len() > MAX_MVT_FILE_BYTES {
+        return Err(LucaError::Unsupported(
+            "MVT file exceeds the decoder byte limit".to_string(),
+        ));
+    }
+    let capacity = usize::try_from(metadata.len())
+        .map_err(|_| LucaError::Invalid("MVT file length does not fit this platform".to_string()))?;
+    let mut bytes = Vec::with_capacity(capacity);
+    let mut limited = file.take(MAX_MVT_FILE_BYTES + 1);
+    limited.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MVT_FILE_BYTES {
+        return Err(LucaError::Unsupported(
+            "MVT file exceeds the decoder byte limit".to_string(),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Adapter from [`mvt::MvtDecoder`] to the movie worker contract.
+struct MvtMovieDecoder {
+    inner: mvt::MvtDecoder,
+}
+
+impl MovieDecoder for MvtMovieDecoder {
+    fn poll(&mut self) -> Result<Option<MovieFrame>, LucaError> {
+        match self.inner.try_next()? {
+            MvtNext::Frame(frame) => Ok(Some(MovieFrame {
+                pts_us: frame.pts_us,
+                duration_us: frame.duration_us,
+                image: frame.image,
+            })),
+            MvtNext::Pending | MvtNext::End => Ok(None),
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.inner.finished()
     }
 }
 
@@ -409,36 +520,6 @@ impl MovieDecoder for SdkDecoder {
     }
 }
 
-/// Convert the SDK's BGRA8 raster to the scene's RGBA8 layout.
-fn bgra_to_rgba(width: u32, height: u32, bgra: &[u8]) -> Result<Image, LucaError> {
-    let expected = usize::try_from(width)
-        .ok()
-        .and_then(|w| {
-            usize::try_from(height)
-                .ok()
-                .and_then(|h| w.checked_mul(h))
-        })
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or_else(|| LucaError::Invalid("movie frame dimensions overflow".to_string()))?;
-    if bgra.len() != expected {
-        return Err(LucaError::Invalid(format!(
-            "movie frame has {} bytes, expected {expected}",
-            bgra.len()
-        )));
-    }
-    let mut pixels = Vec::with_capacity(expected);
-    for pixel in bgra.as_chunks::<4>().0 {
-        // The recorded movies carry no alpha channel and the Windows decoder
-        // leaves the alpha byte unset, so frames composite as opaque pixels.
-        pixels.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
-    }
-    Ok(Image {
-        width,
-        height,
-        pixels,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,7 +589,7 @@ mod tests {
     #[test]
     fn video_frames_feed_layer_without_blocking_vm() {
         let script = encode_script(&[
-            Instr::new(MOVIE, 3, movie_params("RB_OP00", 65000)),
+            Instr::new(MOVIE, 3, movie_params("clip_00", 65000)),
             Instr::new(IMAGELOAD, 0, imageload_params(0, 65000)),
             Instr::new(DISP, 0, words(&[0, 0])),
             Instr::new(END, 0, Vec::new()),
@@ -527,7 +608,7 @@ mod tests {
             .next()
             .expect("MOVIE emitted an event")
             .clone();
-        assert_eq!(command.name, "RB_OP00");
+        assert_eq!(command.name, "clip_00");
         assert_eq!(command.image, Some(65000));
 
         let ready = Arc::new(AtomicBool::new(false));
@@ -537,6 +618,8 @@ mod tests {
             width: 2,
             height: 2,
             pixels: [10, 20, 30, 255].repeat(4),
+            anchor: [0, 0],
+            canvas: None,
         });
         vm.movie_mut().start_decoder(
             &command.name,
@@ -569,8 +652,8 @@ mod tests {
         assert_eq!(canvas.pixel(0, 0), Some([10, 20, 30, 255]));
     }
 
-    /// `MVT` containers must not start a decoder; they are recorded as an
-    /// unsupported diagnostic.
+    /// Malformed or unsupported `MVT` variants are counted and recorded as
+    /// diagnostics without starting a decoder or aborting the stage.
     #[test]
     fn mvt_source_records_unsupported_diagnostic() {
         let mut stage = MovieStage::new();
@@ -581,9 +664,36 @@ mod tests {
         );
         assert!(stage.player().is_none());
         assert_eq!(stage.mvt_unsupported(), 1);
+        assert_eq!(stage.mvt_opened(), 0);
         assert_eq!(stage.diagnostics().len(), 1);
         assert_eq!(stage.diagnostics()[0].name, "bg_effect");
         assert!(stage.diagnostics()[0].reason.contains("MVT"));
+    }
+
+    #[test]
+    fn malformed_mvt_variants_do_not_break_later_stage_use() {
+        use crate::fixtures::mvt;
+
+        let alien = mvt(64, 32, 64, 32, 30, [0; 4], b"NOT-WEBM");
+        let mut truncated = mvt(64, 32, 64, 32, 30, [0; 4], b"\x1a\x45\xdf\xa3trimmed");
+        truncated.pop();
+
+        let mut stage = MovieStage::new();
+        stage.open("short", Some(1), MovieSource::Packed(b"MVT\0short".to_vec()));
+        stage.open("alien", Some(2), MovieSource::Packed(alien));
+        stage.open("truncated", Some(3), MovieSource::Packed(truncated));
+        assert!(stage.player().is_none());
+        assert_eq!(stage.mvt_unsupported(), 3);
+        assert_eq!(stage.mvt_opened(), 0);
+        assert_eq!(stage.diagnostics().len(), 3);
+        assert!(
+            stage
+                .diagnostics()
+                .iter()
+                .all(|diagnostic| diagnostic.reason.contains("MVT"))
+        );
+        stage.record_missing("later", &LucaError::NotFound);
+        assert_eq!(stage.diagnostics().len(), 4);
     }
 
     #[test]
@@ -608,6 +718,8 @@ mod tests {
                 width: 1,
                 height: 1,
                 pixels: vec![1, 2, 3, 4],
+                anchor: [0, 0],
+                canvas: None,
             }),
             finished,
         };

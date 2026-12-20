@@ -2,8 +2,10 @@
 
 Dynamic core package for the LUCA System engine family. This crate compiles
 to the library `shinki_emu_core_luca` and re-exports
-`shinki_emu_luca::shinki_emu_query` as its Core ABI v3 entry point. The plugin
-identifier is `shinki.emu.luca` and the engine family is `luca`.
+`shinki_emu_luca::shinki_emu_query` as its Core ABI v4 entry point. The plugin
+identifier is `shinki.emu.luca` and the engine family is `luca`. CoreKit v4
+hosts load it through the v4 layout, standard extension tables and host
+directory service.
 
 See the repository [README](../../../README.md) for the workspace layout and
 [../../Families/shinki-emu-luca/README.md](../../Families/shinki-emu-luca/README.md)
@@ -18,19 +20,30 @@ cargo build --locked -p shinki-emu-core-shinki-emu-luca
 The output is `shinki_emu_core_luca.dll` on Windows, `libshinki_emu_core_luca.so`
 on Linux and Android, or `libshinki_emu_core_luca.dylib` on macOS. Release
 packages are assembled by the repository CI workflow using the CoreKit
-closure and staging tools; a package contains `core.json`, the core library
-and the declared license files. The metadata in `.shinki/core.toml` and
-`.shinki/runtime.json` supplies the plugin id, OpenHarmony producer/library
-name, display name and implementation mapping used by the Manager.
+closure and staging tools. The v2 package manifest `core.json` declares the
+Core ABI v4 fingerprint `shinki.emu.native.c.v4`, the runtime descriptor from
+`.shinki/runtime.json` with the build target triple, the core library, the
+declared license evidence and `source-commit.txt` binding the producer commit.
+The metadata in `.shinki/core.toml` supplies the plugin id and OpenHarmony
+producer/library names; `install-receipt.json` records the package slot and
+binds `core.json` through its manifest SHA-256.
 
 ## Installing
 
 Manager installs the packaged core ZIP from the core catalog, or through
-**Install from file** for a locally built ZIP. Manager validates the package
-manifest and file hashes before loading the library; desktop builds stage
-installed cores and Android requires a Manager restart after installing,
+**Install from file** for a locally built ZIP. Manager validates the manifest
+schema, ABI fingerprint, runtime descriptor, exact file digests, library
+binary header and receipt digest before loading the library; desktop builds
+stage installed cores and Android requires a Manager restart after installing,
 updating or removing a core. The OpenHarmony library is bundled inside the
 Manager HAP.
+
+For local builds, `.shinki/install-local.py [--package <dir>]` mirrors those
+checks, replaces only the installed core library, updates the library digest
+and receipt `manifest_sha256`, upgrades a legacy ABI fingerprint in `core.json`
+to `shinki.emu.native.c.v4`, and re-verifies the package. Run
+`.shinki/install-local.py --self-test` for offline manifest, ABI and digest
+checks.
 
 Detection matches a game directory that contains a structurally valid `.pak`
 package, either directly or below `files/`. Recognition does not guarantee
@@ -42,8 +55,8 @@ The core descriptor exposes these startup fields to the Manager:
 
 | Field | Type | Default | Behavior |
 | --- | --- | --- | --- |
-| `script_root` | string, directory path | empty | Accepted and validated; an empty value selects automatic package discovery. No manual override is applied yet. |
-| `save_root` | string, directory path | empty | Explicit save directory. An absolute path is used as-is; a relative path must stay inside the game root. Empty selects the host data directory namespaced by `luca/<game_id>`, then `<game>/savedata`. |
+| `script_root` | string, directory path | empty | Resource root. An absolute path is used as-is; a relative path resolves below the game root. Empty selects `<game>/files` when present, otherwise the game root. |
+| `save_root` | string, directory path | empty | Explicit save directory, also readable as the global configuration `save_root` key. An absolute path is used as-is; a relative path must stay inside the game root; invalid configured values are counted. Empty selects the host data directory namespaced by `luca/<game_id>`, then `<game>/savedata`. `SHINKI_LUCA_NATIVE_SAVEDATA` has higher discovery priority and stays read-only unless configured as the writable root; without it, a bounded content scan of the per-user application data base accepts redirected save directories whose slots pass the original metadata/container validation and carry the runtime title (read-only, `appdata_scan` source). |
 | `font_fallback` | bool | `true` | Reserved for bundled CJK fallback selection; accepted but not applied by the current text pipeline. |
 | `skip_movie` | bool | `false` | Reserved for replacing movie playback with a placeholder; accepted but not applied by the current movie path. |
 | `headless_audio_device` | enum `native` or `nullaudiodevice` | `native` | Audio endpoint. `nullaudiodevice` uses the paced null output for headless runs; `native` opens the system default output lazily on the first playback command. |
@@ -55,18 +68,24 @@ handle behind.
 
 ## ABI lifecycle
 
-The exported table implements `initialize`, `describe`, `probe`, `open`,
-`cancel`, `close`, `input`, `control`, `state`, `frame`, `release_frame` and
-`release` for Core ABI v3. `describe` reports the `luca`/`shinki.emu.luca`
-identity, the `luca.pak` format, CPU frame and PCM audio capabilities, and the
-configuration fields above. Session frames are 1920×1080 RGBA8 top-down CPU
-surfaces published at 60 Hz from the host clock; input events are copied into
-an ordered session queue, and CPU leases stay readable and releasable after
-release or close.
+The exported table implements `describe`, `open`, `input`, `state`, `cancel`,
+`close` and `extension` for Core ABI v4, with the v4 header and layout. The
+standard extension tables expose diagnostics, probe, session control and CPU
+frame operations, and host directories are negotiated through the
+`shinki.emu.directories` service. `describe` reports the
+`luca`/`shinki.emu.luca` identity, the `luca.pak` format, CPU frame and PCM
+audio capabilities, and the configuration fields above. Queries for other ABI
+versions are rejected without initialising a session. Session frames are RGBA8
+top-down CPU surfaces at the configured base resolution (detected from the
+game's resources, falling back to 1920×1080) scaled to the host frame and
+published at 60 Hz from the host clock. Input events are copied into an ordered
+session queue, and CPU leases stay readable and releasable after release or
+close.
 
-The current session renders the scene and tween timeline with unresolved
-image layers left transparent; entry-script execution, image-word-to-texture
-resolution and text/select presentation are not yet connected to the ABI
-session. See
+The session runs the executable-profile-driven boot logos, title screen,
+scenario VM, message/choice/backlog presentation, HUD and reading modes,
+options, save/load, gallery, voice/music lists, system menus and host-task
+dispatch. Native save/config shapes are read and written with unknown fields
+preserved and writes bounded to declared directories. See
 [docs/en/cores/shinki-emu-luca.md](../../../docs/en/cores/shinki-emu-luca.md)
 for the implemented engine behavior and known limitations.

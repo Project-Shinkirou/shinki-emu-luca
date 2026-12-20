@@ -44,7 +44,7 @@ impl EntryFormat {
             Some(Self::Cz3)
         } else if head.starts_with(b"CZ4\0") {
             Some(Self::Cz4)
-        } else if head.starts_with(b"OggS") {
+        } else if head.starts_with(b"OggS") || head.starts_with(b"OGGP") {
             Some(Self::Ogg)
         } else if head.starts_with(b"MVT\0") {
             Some(Self::Mvt)
@@ -126,6 +126,12 @@ mod tests {
             EntryFormat::from_magic(b"OggS\x00\x02"),
             Some(EntryFormat::Ogg)
         );
+        // Both a bare stream and the wrapped container are audio entries; the
+        // wrapper magic alone is enough at the four-byte classification site.
+        for head in [b"OGGP".as_slice(), b"OGGPAK\0".as_slice()] {
+            assert_eq!(EntryFormat::from_magic(head), Some(EntryFormat::Ogg));
+            assert_eq!(EntryFormat::classify(head, 15), EntryFormat::Ogg);
+        }
         assert_eq!(EntryFormat::from_magic(b"MVT\0"), Some(EntryFormat::Mvt));
         assert_eq!(
             EntryFormat::from_magic(b"RIFF\x00\x00"),

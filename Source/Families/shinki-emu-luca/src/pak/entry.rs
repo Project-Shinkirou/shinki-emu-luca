@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::error::LucaError;
 
 use super::header::{HEADER_LEN, PakHeader};
-use super::index::{PakEntryMeta, PakIndex};
+use super::index::{PakEntryMeta, PakIndex, PakMetaField};
 
 /// An opened package.
 ///
@@ -80,6 +80,33 @@ impl<R: Read + Seek> Pak<R> {
     /// The `flags & 7` words between the header and the entry index.
     pub fn pre(&self) -> &[u32] {
         &self.index.pre
+    }
+
+    /// Metadata field descriptors parsed from the header pre-data area.
+    pub fn metadata_fields(&self) -> &[PakMetaField] {
+        &self.index.metadata
+    }
+
+    /// Read a metadata array from the pre-payload region.
+    ///
+    /// The range must stay inside both the package and the header's data
+    /// offset; anything else is a corrupt descriptor and returns
+    /// [`LucaError::Invalid`].
+    pub fn read_metadata_bytes(&self, offset: u32, buffer: &mut [u8]) -> Result<(), LucaError> {
+        let start = u64::from(offset);
+        let end = start
+            .checked_add(buffer.len() as u64)
+            .ok_or_else(|| LucaError::Invalid("metadata range overflows".to_string()))?;
+        let data_offset = u64::from(self.index.header.data_offset);
+        if start < HEADER_LEN as u64 || end > self.len || end > data_offset {
+            return Err(LucaError::Invalid(format!(
+                "metadata range {start}..{end} is outside the header region"
+            )));
+        }
+        let mut reader = self.reader.borrow_mut();
+        reader.seek(SeekFrom::Start(start))?;
+        reader.read_exact(buffer)?;
+        Ok(())
     }
 
     /// Byte after the last name.

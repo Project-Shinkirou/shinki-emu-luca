@@ -200,6 +200,8 @@ mod tests {
             width: pixels as u32,
             height: 1,
             pixels: vec![fill; pixels * 4],
+            anchor: [0, 0],
+            canvas: None,
         }
     }
 
@@ -256,6 +258,8 @@ mod tests {
                 width: 0,
                 height: 0,
                 pixels: Vec::new(),
+                anchor: [0, 0],
+                canvas: None,
             },
         );
         assert!(cache.is_empty());

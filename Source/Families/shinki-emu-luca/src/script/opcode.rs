@@ -319,6 +319,184 @@ pub fn entry(opcode: u8) -> Option<&'static OpcodeEntry> {
     DEFAULT.iter().find(|recorded| recorded.opcode == opcode)
 }
 
+/// Semantics this core gives to an instruction, independent of the number the
+/// active engine table assigns to its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Sem {
+    Eq,
+    Equn,
+    Equv,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    And,
+    Or,
+    Random,
+    VarStr,
+    VarStrSet,
+    VarStrAlloc,
+    Goto,
+    Ongoto,
+    Gosub,
+    Ify,
+    Ifn,
+    Return,
+    Jump,
+    Farcall,
+    Farrreturn,
+    End,
+    StartupBegin,
+    StartupEnd,
+    MessageWait,
+    MessageArSet,
+    FadeWindow,
+    WaitCount,
+    WaitTime,
+    WaitTextfeed,
+    CounterWait,
+    Ffstop,
+    Wait,
+    WaitBskip,
+    BgmWaitStart,
+    BgmWaitFade,
+    SeWait,
+    SeWaitCount,
+    SeWaitFade,
+    Task,
+    Message,
+    MessageClear,
+    Select,
+    CloseWindow,
+    LogBegin,
+    LogBreak,
+    LogEnd,
+    Voice,
+    VoiceStop,
+    Bgm,
+    BgmPush,
+    BgmPop,
+    BgmAsyncFadeStop,
+    Se,
+    SeStop,
+    Volume,
+    Arflagset,
+    Init,
+    Stop,
+    SkipScopeBegin,
+    SkipScopeEnd,
+    Setcgflag,
+    Setbgmflag,
+    ImageLoad,
+    ImageUpdate,
+    Move,
+    MoveSkip,
+    Rot,
+    Fade,
+    Scale,
+    Shake,
+    Base,
+    Disp,
+    CustomMove,
+    Wipe,
+    Delay,
+    Priority,
+    EvScroll,
+    Quake,
+    Movie,
+}
+
+/// Map an engine mnemonic to the semantic slot this core handles. Names that
+/// are not handled return `None`; the caller counts the record and advances.
+pub fn semantic_from_name(name: &str) -> Option<Sem> {
+    Some(match name {
+        "EQU" => Sem::Eq,
+        "EQUN" => Sem::Equn,
+        "EQUV" => Sem::Equv,
+        "ADD" => Sem::Add,
+        "SUB" => Sem::Sub,
+        "MUL" => Sem::Mul,
+        "DIV" => Sem::Div,
+        "MOD" => Sem::Mod,
+        "AND" => Sem::And,
+        "OR" => Sem::Or,
+        "RANDOM" => Sem::Random,
+        "VARSTR" => Sem::VarStr,
+        "VARSTR_SET" => Sem::VarStrSet,
+        "VARSTR_ALLOC" => Sem::VarStrAlloc,
+        "GOTO" => Sem::Goto,
+        "ONGOTO" => Sem::Ongoto,
+        "GOSUB" => Sem::Gosub,
+        "IFY" => Sem::Ify,
+        "IFN" => Sem::Ifn,
+        "RETURN" => Sem::Return,
+        "JUMP" => Sem::Jump,
+        "FARCALL" => Sem::Farcall,
+        "FARRETURN" => Sem::Farrreturn,
+        "END" => Sem::End,
+        "STARTUP_BETGIN" => Sem::StartupBegin,
+        "STARTUP_END" => Sem::StartupEnd,
+        "MESSAGE_WAIT" => Sem::MessageWait,
+        "MESSAGE_AR_SET" => Sem::MessageArSet,
+        "FADE_WINDOW" => Sem::FadeWindow,
+        "WAIT_COUNT" => Sem::WaitCount,
+        "WAIT_TIME" => Sem::WaitTime,
+        "WAIT_TEXTFEED" => Sem::WaitTextfeed,
+        "COUNTER_WAIT" => Sem::CounterWait,
+        "FFSTOP" => Sem::Ffstop,
+        "WAIT" => Sem::Wait,
+        "WAIT_BSKIP" => Sem::WaitBskip,
+        "BGM_WAIT_START" => Sem::BgmWaitStart,
+        "BGM_WAIT_FADE" => Sem::BgmWaitFade,
+        "SE_WAIT" => Sem::SeWait,
+        "SE_WAIT_COUNT" => Sem::SeWaitCount,
+        "SE_WAIT_FADE" => Sem::SeWaitFade,
+        "TASK" => Sem::Task,
+        "MESSAGE" => Sem::Message,
+        "MESSAGE_CLEAR" => Sem::MessageClear,
+        "SELECT" => Sem::Select,
+        "CLOSE_WINDOW" => Sem::CloseWindow,
+        "LOG_BEGIN" => Sem::LogBegin,
+        "LOG_BREAK" => Sem::LogBreak,
+        "LOG_END" => Sem::LogEnd,
+        "VOICE" => Sem::Voice,
+        "VOICE_STOP" => Sem::VoiceStop,
+        "BGM" => Sem::Bgm,
+        "BGM_PUSH" => Sem::BgmPush,
+        "BGM_POP" => Sem::BgmPop,
+        "BGM_ASYNC_FADE_STOP" => Sem::BgmAsyncFadeStop,
+        "SE" => Sem::Se,
+        "SE_STOP" => Sem::SeStop,
+        "VOLUME" => Sem::Volume,
+        "ARFLAGSET" => Sem::Arflagset,
+        "INIT" => Sem::Init,
+        "STOP" => Sem::Stop,
+        "SKIP_SCOPE_BEGIN" => Sem::SkipScopeBegin,
+        "SKIP_SCOPE_END" => Sem::SkipScopeEnd,
+        "SETCGFLAG" => Sem::Setcgflag,
+        "SETBGMFLAG" => Sem::Setbgmflag,
+        "IMAGELOAD" => Sem::ImageLoad,
+        "IMAGEUPDATE" => Sem::ImageUpdate,
+        "MOVE" => Sem::Move,
+        "MOVE_SKIP" => Sem::MoveSkip,
+        "ROT" => Sem::Rot,
+        "FADE" => Sem::Fade,
+        "SCALE" => Sem::Scale,
+        "SHAKE" => Sem::Shake,
+        "BASE" => Sem::Base,
+        "DISP" => Sem::Disp,
+        "CUSTOMMOVE" => Sem::CustomMove,
+        "WIPE" => Sem::Wipe,
+        "DELAY" => Sem::Delay,
+        "PRIORITY" => Sem::Priority,
+        "EVSCROLL" => Sem::EvScroll,
+        "QUAKE" => Sem::Quake,
+        "MOVIE" => Sem::Movie,
+        _ => return None,
+    })
+}
+
 /// Result of looking a number up in a [`Table`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lookup<'a> {
@@ -335,14 +513,15 @@ impl Lookup<'_> {
     }
 }
 
-/// A lookup table that an external opcode profile can overlay on [`DEFAULT`].
+/// A lookup table that an external engine profile can overlay on [`DEFAULT`].
 ///
 /// The default table covers the reference scripts; a title that renumbers or
-/// renames an opcode feeds its own entries through [`Table::overlay`] before
-/// the VM starts.
-#[derive(Clone, Debug)]
+/// renames an opcode feeds its own entries through [`Table::overlay`] or its
+/// engine name table through [`Table::from_names`] before the VM starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Table {
     entries: [Option<OpcodeEntry>; 256],
+    names: [Option<String>; 256],
 }
 
 impl Default for Table {
@@ -355,8 +534,26 @@ impl Table {
     pub fn from_entries(entries: impl IntoIterator<Item = OpcodeEntry>) -> Self {
         let mut table = Self {
             entries: [None; 256],
+            names: std::array::from_fn(|_| None),
         };
         table.overlay(entries);
+        table
+    }
+
+    /// Build a table from an engine's own ordered mnemonic list.
+    ///
+    /// Index in `names` is the opcode number; names past 255 are ignored by the
+    /// one-byte opcode space. Entries carry only the name, because flags, jump
+    /// layouts and blocking behaviour are inferred per semantic slot by the
+    /// layers that execute the instruction.
+    pub fn from_names(names: &[String]) -> Self {
+        let mut table = Self {
+            entries: [None; 256],
+            names: std::array::from_fn(|_| None),
+        };
+        for (opcode, name) in names.iter().take(256).enumerate() {
+            table.names[opcode] = Some(name.clone());
+        }
         table
     }
 
@@ -375,8 +572,16 @@ impl Table {
         }
     }
 
-    pub fn name(&self, opcode: u8) -> Option<&'static str> {
+    pub fn name(&self, opcode: u8) -> Option<&str> {
+        if let Some(name) = self.names[usize::from(opcode)].as_deref() {
+            return Some(name);
+        }
         self.get(opcode).name()
+    }
+
+    /// Semantic slot of `opcode` under this table's mnemonic list.
+    pub fn semantic(&self, opcode: u8) -> Option<Sem> {
+        self.name(opcode).and_then(semantic_from_name)
     }
 
     pub fn is_blocking(&self, opcode: u8) -> bool {

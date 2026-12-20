@@ -7,15 +7,9 @@
 
 use crate::error::LucaError;
 use crate::script::OwnedInstruction;
+use crate::script::opcode::Sem;
+use crate::script::profile::ScriptProfile;
 use crate::vm::state::{State, fixed_body, fixed_words};
-
-const ARFLAGSET: u8 = 31;
-const INIT: u8 = 53;
-const STOP: u8 = 54;
-const SKIP_SCOPE_BEGIN: u8 = 104;
-const SKIP_SCOPE_END: u8 = 105;
-const SETCGFLAG: u8 = 120;
-const SETBGMFLAG: u8 = 123;
 
 /// A control marker recorded by one of the lifecycle opcodes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,12 +36,29 @@ pub enum Decoded {
     NotHandled,
 }
 
-/// Apply one flag or lifecycle instruction.
+/// Apply one flag or lifecycle instruction with the default profile.
 pub fn apply(instruction: &OwnedInstruction, state: &mut State) -> Result<Decoded, LucaError> {
-    let opcode = instruction.opcode;
+    apply_with(instruction, state, &ScriptProfile::default())
+}
+
+/// Apply one flag or lifecycle instruction under the active engine profile.
+pub fn apply_with(
+    instruction: &OwnedInstruction,
+    state: &mut State,
+    profile: &ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    let Some(semantic) = profile.semantic(instruction.opcode) else {
+        return Ok(Decoded::NotHandled);
+    };
     if !matches!(
-        opcode,
-        ARFLAGSET | INIT | STOP | SKIP_SCOPE_BEGIN | SKIP_SCOPE_END | SETCGFLAG | SETBGMFLAG
+        semantic,
+        Sem::Arflagset
+            | Sem::Init
+            | Sem::Stop
+            | Sem::SkipScopeBegin
+            | Sem::SkipScopeEnd
+            | Sem::Setcgflag
+            | Sem::Setbgmflag
     ) {
         return Ok(Decoded::NotHandled);
     }
@@ -55,24 +66,24 @@ pub fn apply(instruction: &OwnedInstruction, state: &mut State) -> Result<Decode
         return Ok(Decoded::Unrecorded("flag above the recorded range"));
     }
     let body = fixed_body(instruction)?;
-    match opcode {
-        ARFLAGSET => apply_arflagset(body, state),
-        INIT => match body {
+    match semantic {
+        Sem::Arflagset => apply_arflagset(body, state),
+        Sem::Init => match body {
             [first, second] => Ok(Decoded::Control(ControlEvent::Init {
                 first: *first,
                 second: *second,
             })),
             _ => Ok(Decoded::Unrecorded("INIT operand length is not recorded")),
         },
-        STOP => match body {
+        Sem::Stop => match body {
             [low, high] => Ok(Decoded::Control(ControlEvent::Stop {
                 value: u16::from_le_bytes([*low, *high]),
             })),
             _ => Ok(Decoded::Unrecorded("STOP operand length is not recorded")),
         },
-        SKIP_SCOPE_BEGIN => marker(body, ControlEvent::SkipScopeBegin),
-        SKIP_SCOPE_END => marker(body, ControlEvent::SkipScopeEnd),
-        SETCGFLAG => {
+        Sem::SkipScopeBegin => marker(body, ControlEvent::SkipScopeBegin),
+        Sem::SkipScopeEnd => marker(body, ControlEvent::SkipScopeEnd),
+        Sem::Setcgflag => {
             let (id, recorded) = match body {
                 [low, high] => (u16::from_le_bytes([*low, *high]), true),
                 [low, high, 0] => (u16::from_le_bytes([*low, *high]), true),
@@ -86,16 +97,10 @@ pub fn apply(instruction: &OwnedInstruction, state: &mut State) -> Result<Decode
             state.set_cg_flag(id);
             Ok(Decoded::Applied)
         }
-        SETBGMFLAG => {
+        Sem::Setbgmflag => {
             let (id, recorded) = match body {
-                [a, b, c, d] => (
-                    u32::from_le_bytes([*a, *b, *c, *d]),
-                    true,
-                ),
-                [a, b, c, d, 0] => (
-                    u32::from_le_bytes([*a, *b, *c, *d]),
-                    true,
-                ),
+                [a, b, c, d] => (u32::from_le_bytes([*a, *b, *c, *d]), true),
+                [a, b, c, d, 0] => (u32::from_le_bytes([*a, *b, *c, *d]), true),
                 _ => (0, false),
             };
             if !recorded {
@@ -106,7 +111,7 @@ pub fn apply(instruction: &OwnedInstruction, state: &mut State) -> Result<Decode
             state.set_bgm_flag(id);
             Ok(Decoded::Applied)
         }
-        _ => unreachable!("the match above accepts only flag and lifecycle opcodes"),
+        _ => unreachable!("the match above accepts only flag and lifecycle semantics"),
     }
 }
 

@@ -6,6 +6,7 @@
 //! without padding. Jump operands are byte offsets inside the same entry.
 
 pub mod opcode;
+pub mod profile;
 pub mod report;
 pub mod stats;
 

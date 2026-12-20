@@ -80,13 +80,12 @@ impl Atlas {
         })?;
         let rows = needed.div_ceil(columns);
         let want_width = columns * cell;
-        // Recorded atlases are one pixel taller than their rows: the encoder
-        // pads the right edge by less than a cell and the bottom by exactly
-        // one pixel. The `ZCPATCH` atlases pad differently and their cell grid
-        // is not mapped yet, so a mismatched height is rejected rather than
-        // read at the wrong offsets.
-        let want_height = rows * cell + 1;
-        if image.width < want_width || image.height != want_height {
+        // Observed atlases pad the right edge by less than a cell and the
+        // bottom edge by either zero or one pixel. Other bottom paddings have
+        // no recorded grid mapping, so they are rejected rather than read at a
+        // guessed offset.
+        let want_height = rows * cell;
+        if image.width < want_width || (image.height != want_height && image.height != want_height + 1) {
             return Err(LucaError::Invalid(format!(
                 "atlas {}x{} does not match {count} glyphs in {columns}x{rows} cells of {cell}px",
                 image.width, image.height
@@ -213,6 +212,8 @@ mod tests {
             width: width as u32,
             height: height as u32,
             pixels,
+            anchor: [0, 0],
+            canvas: None,
         }
     }
 
@@ -281,6 +282,30 @@ mod tests {
         patch.pixels.resize(patch.width as usize * patch.height as usize * 4, 0);
         let error = Atlas::new(patch, metrics()).expect_err("the patch layout is not mapped");
         assert!(matches!(error, LucaError::Invalid(_)));
+    }
+
+    /// Both observed bottom paddings must resolve the same glyph cells: a
+    /// zero-pixel bottom edge and the one-pixel padded grid carry identical
+    /// rows, so only the image height differs.
+    #[test]
+    fn bottom_padding_zero_and_one_share_the_same_grid() {
+        for pad in [0u32, 1] {
+            let mut image = image();
+            image.height = 2 * 4 + pad;
+            image.pixels.resize(image.width as usize * image.height as usize * 4, 0);
+            let atlas = Atlas::new(image, metrics()).expect("recorded bottom padding");
+            assert_eq!((atlas.columns(), atlas.rows(), atlas.cell()), (2, 2, 4));
+            let current = atlas.glyph(0x42).expect("'B' maps to record 3");
+            assert!(
+                current
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel[0] == 3),
+                "padding {pad} must not shift the cell grid"
+            );
+        }
     }
 
     #[test]

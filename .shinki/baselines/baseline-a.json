@@ -1,0 +1,173 @@
+{
+  "signature": {
+    "packages": 43,
+    "script_packages": 2,
+    "metrics_tables": 46
+  },
+  "packages": 43,
+  "movies": 15,
+  "metrics_tables": 46,
+  "indexed_images": 1240,
+  "atlas_pairs": 28,
+  "control_flow_targets": 19137,
+  "control_flow_unresolved": 0,
+  "zero_length_entries": 2931,
+  "smoke_clean": 843,
+  "smoke_total": 843,
+  "smoke_failed": 0,
+  "smoke_packages": 2,
+  "smoke_undecodable": 12,
+  "smoke_stops": "{\"end\": 4, \"exhausted\": 8, \"message\": 732, \"return\": 99}",
+  "exe_embedded_packages": "count=2 134:lang=1041:size=288768:data_offset=6144:entry_count=118:id_start=1:block_size=2048:subdir=0:flags=080b0601 135:lang=1041:size=6277120:data_offset=2048:entry_count=14:id_start=64000:block_size=2048:subdir=156:flags=080a0601",
+  "resource_index_summary": "packages=45 disk=43 embedded=2 movies=15 skipped=0 entries=60139 named=56558 languages=1041:2 resolutions=none embedded_image_hits=14",
+  "param_summary": "packages=2 entries=12 tables=12 errors=0 unrecorded_fields=274738 opaque_bytes=7346 cg_gallery_tables=2 cg_mode_tables=0 cg_pages=20 cg_page_entries=236 cg_page_group_refs=198 cg_page_aux_words=236 cg_groups=198 cg_group_ids=1100 cg_domains=22 cg_domain_slots=21876 voice_tables=2 voice_names=108 voice_columns=6 voice_voices=87718 voice_adjust_nonzero=18410 voice_masks_distinct=70 voice_flags_nonzero=0 voice_extra_count=70 voice_extra_bytes=7346 char_volume_tables=2 char_words=4 se_used_tables=2 se_used_rows=632 se_used_ids=3294 se_adjust_tables=2 se_adjust_words=24 named_adjust_tables=2 named_adjust_rows=8 opaque_tables=0 profile_tables=8 unprofiled_tables=0",
+  "task_summary": "packages=2 scripts=843 undecodable=12 malformed=0 without_id=0 with_result_variable=4447 without_result_variable=20 hits=4467 distinct_ids=64 table_tasks=67 profile_tasks=111 unprofiled=0 unknown_ids=0",
+  "task_flow_summary": "summary packages=2 scripts=843 mainline_scripts=825 mainline_hits=3939 total_hits=4467 distinct_ids=64 table_tasks=67 implemented_ids=0 compat_ids=0 unsupported_ids=64 unclassified=0 malformed=0 without_id=0 flow_errors=0 unresolved_refs=0 root=found hash=10493f70c4383e10",
+  "mvt_summary": "width=1920 height=1080 display_width=1920 display_height=1080 fps=30 flags=0,0,2,0 frames=17 frame_hash=86463decd8ad979c sequence_hash=f7d40a7fb239e27d end_us=566000",
+  "engine_profile": "strings=5870 version_file=2.3.2.1 version_product=2.3.2.1 version_tables=3 version_strings=24 version_translations=3 opcodes=140 opcode_missing=0 opcode_added=0 opcode_shifted=0 tasks=111 boot=2 title=3 message=5 system=9 other=92 rtti_classes=140 templates=244 unrecorded=none",
+  "boot_entry_summary": "entry_index=5 instructions=1551 package_rank=1 script_packages=2 scripts_decoded=1 startup_candidates=1 references_resolved=215 references_unresolved=0 profile_opcodes=140 profile_references=7 profile_reference_packages=1 package_reason=exe_reference entry_reason=startup_resolved",
+  "title_hash": "13ddc72e0762dc53",
+  "title_summary": "entry_index=5 instructions=1551 boot_logos=3 boot_fallbacks=0 title_items=5 missing=0 font=true title_hash=13ddc72e0762dc53",
+  "title_assets_summary": "backgrounds=4 logo=1 logo_glow=1 menu_items=5 menu_background=0 menu_glow=1 arrow=1 bar=1 copyrights=0 effects=11 movies=2 missing=0 fallback=false layout_hash=db3b101f6d50c443",
+  "title_animation_summary": "frames=11 movie=1 menu_tasks=8 unrouted=0 audio_refs=3 audio_resolved=3 audio_missing=0 frame_ticks=60 timing_fallback=false transition_ticks=60",
+  "title_animation_runtime": "captured=6 unique=4 movie=1 movie_frames=7 animation_frames=7 unsupported=0 audio=bgm missing=0",
+  "display_summary": "language=1041 base=1920x1080 frame=1920x1080 scale=1.0000x1.0000 resolution_from_assets=true language_from_profile=true system_files=0 preserved_files=0 preserved_bytes=0 font_size=42 ruby_size=24 boot_logos=3 title_background=true band_top=798 text_x=399 audio=100,100,100,100 reveal_micros=32000",
+  "hud_buttons_summary": "skin=legacy_strip buttons=0 frames=4 scale=1.0000 bar=1740,837,180x240 actions=[] rects=[] label_bands=4 icon_assets=1 missing=false",
+  "select_style_summary": "style=sheet states=3 item=1482x97 gap=14 scale=1.0000 text_width=742 pair=219,436,1482x97,1482x97 normal_band=232,8,1456x96 focus_band=232,118,1455x97 pressed_band=219,230,1482x96",
+  "options_summary": "family=options background=1920x1080 tabs=2 parts=1024x416 preview=1712x239 check=72x48 profile_templates=6 pages=4 items=16 missing=false fallback=false layout_hash=689dd4ab86e4fa3b",
+  "message_log_summary": "style=backdrop bar=48x42 scale=1.0000 background=1920x1080 luminance=0.3180 text=f8f8fc track=1824,42,48x996 list=48,42,1764x996 profile_templates=2 log_voice_task=true log_task=true missing=false",
+  "boot_logo_summary": "count=3 sequence_hash=6b3793ba28092f1d hold_ticks=120 fade_ticks=60 skip_fade_ticks=8 background=000000ff skip=confirm_or_primary_click order_from_code=true hold_from_code=true hold_from_data=false",
+  "save_load_facts": "quick_save=true autosave=true literal_slots=0,201",
+  "save_load_summary": "save_bg=1920x1080 load_bg=1920x1080 save_blank=328x188 load_blank=344x196 save_cursor=328x188 load_cursor=344x196 save_arrows=2x2:60x60x4 load_arrows=2x2:60x60x4 save_pen=1488x94 load_pen=1488x94 save_overlay=1920x1080 load_overlay=1920x1080 page_bg=0x0 labels=72x697 cells=17 pages=17 manual_pages=15 grid=4x4 capacity=16 auto=200 quick=201 profile_templates=12 missing=false fallback=false layout_hash=0de79ab510d028f3",
+  "native_import_summary": "dirs=1 slots=7 rejected=0 ignored=2 skipped=0 digest=34968c740bcde820",
+  "native_body_import_summary": "dirs=1 slots=11 decoded=10 rejected=0 ignored=6 skipped=0 verified_fields=20 unknown_fields=2804 unknown_bytes=11804871 history_records=105 queue_records=2679 digest=51407984b9307885",
+  "native_write_summary": "dirs=1 slots=7 reimported=7 rejected=0 digest=34968c740bcde820",
+  "native_save_ui_roundtrip_summary": "variant=xxh64 slots=3 manual=1 quick=1 auto=1 info_len=3632 thumb=320x180 decoded_verified=6 decoded_unknown_fields=12 decoded_unknown_bytes=36852 state_digest=19b2526f86e8fad3 loaded=1 restored=1 files=af9b7184a415d75e source=4e007b5d652fc375",
+  "native_save_write_original_format_summary": "variant=xxh64 slots=3 info_len=3632 title_len=29 trailer_year=2026 thumb=320x180 info_hashes=c06c75a6dece1632 body_hashes=2c5b810ef00d1852 files=14 files_sha256=9b4ef771510b87f617b1bb4405384d4e2d3991142984174c15129c40c2d6e8a1 source=38 source_sha256=490b27d10e19a4718fc1fecb47ae12c90a96477273c6f2cba5420369f8a99d94",
+  "native_system_summary": "dirs=1 system=1 roundtripped=1 thumbnails=6 digest=053d05407090c2cd",
+  "native_session_summary": "phase=title native_slots=7 native_rejected=0 native_ignored=2 native_skipped=0 native_hash=34968c740bcde820 records=0 title_frames=0 frame_hash=2eccb38b063f5e77",
+  "native_body_session_summary": "phase=title native_slots=11 native_body_decoded=10 verified_fields=20 unknown_fields=2804 unknown_bytes=11804871 state_hash=19d3946a215ca191 import_hash=e345161cb6f5dd35 records=0 title_frames=1 frame_hash=2c758f6881156293",
+  "save_load_slots_summary": "dirs=1 visible=6 pages=17 manual_pages=15 capacity=12 thumbs=6 digest=05c20debaca68cf4",
+  "save_load_session_summary": "mode=load occupied=11 pages=17 loaded_slot=1 open_hash=d0690db466a49e10 frame_hash=8a93ee3dd7746ab9",
+  "in_game_save_ui_summary": "in_game=true title_ui_save=false reason=ready skin=legacy_strip buttons=0 display_only=true interactive=false hud_save=false system_save=true confirmed=true slot=1 saved=1 native=1 files=4 files_hash=19c946b45567201a open=b603a6ecc689bb56 saved_frame=7e2dcab769441625 closed=1c0c57c23c3fa877",
+  "save_ui_layout_summary": "slots=7 visible=6 thumbs=6 container_rejected=0 save_load_layout_summary mode=load pages=17 cells=182 occupied=6 thumbs=6 text_cells=5 text_lines=5 clipped=5 overlaps=0 font_size=42 digest=ea8e0caaad0c49d4 hud_skin=legacy_strip hud_interactive=false hud_routes=[save=absent,load=absent,menu=absent] menu_routes=[save=true,load=true,quick_save=true,quick_load=true] route_digest=04966d7d1a309843",
+  "save_ui_external_layout_summary": "dirs=1 files=38 digest=d9d365106b8c2330 dir=0 files=38 source_sha256=490b27d10e19a4718fc1fecb47ae12c90a96477273c6f2cba5420369f8a99d94 slots=11 visible=10 thumbs=10 container_rejected=0 save_load_layout_summary mode=load pages=17 cells=183 occupied=10 thumbs=10 text_cells=10 text_lines=10 clipped=10 overlaps=0 font_size=42 digest=9ba0e71105614379 hud_skin=indicator hud_interactive=false hud_routes=[save=absent,load=absent,menu=absent] menu_routes=[save=true,load=true,quick_save=true,quick_load=true] route_digest=d04657ed5fb65d60",
+  "gallery_summary": "source=gallery pages=10 items=118 groups=99 refs=99 standalone=19 members=569 unique_ids=569 indexed=569 collection=569 issues=0 previews=118 preview=384x216 bg=1920x1080 frame=0x0 closed=408x240 cursor=408x240 scroll_marks=8 scroll_pieces=2 labels=33 tabs=0 pointers=6 decorations=3 preview_template=true variant_template=true profile_templates=6 missing=false fallback=false grid=4x4 capacity=16 scrollable=0 layout_hash=dc229e3419f3b508",
+  "gallery_input_summary": "keys=6 end_mode=list page=1 focus=0 zoom=100 opened=1 closed_views=1 locked=0 switches=0 zooms=2 pages_changed=1 moves=0 scrolls=0 hash=d3dc47e55cadaebe",
+  "voice_music_params_summary": "tables=5 parsed=5 invalid=0 missing=1 char_volume_words=2 se_used_rows=316 se_used_ids=1647 se_adjust_words=12 movie_adjust_rows=4 music_adjust_rows=0 issues=0 voice_chars=18 voice_columns=3 declared_columns=true voice_names=54 voices=43859 extra_voices=35 extra_bytes=3673 masks_distinct=35 adjust_nonzero=9205 flags_nonzero=0 classified=41254 unclassified=2605 music_tracks=76 music_packages=1 music_first=100001 music_last=100076",
+  "voice_music_ui_summary": "voice_bg=1920x1080 voice_rows=2:1632x72 voice_numbers=2:304x72 voice_chars=2000x111:18 voice_cursor=0x0 music_bg=1920x1080 music_panel=0x0:0x0 music_pointer=0x0:0 music_buttons=0x0:0 music_icon=40x40 music_shadow=608x70 log_voice=360x60:6 tasks=false,true,true,true,true classes=true,true,true,true,true templates=2 missing=false fallback=false layout_hash=c63807d9d9469c72",
+  "voice_music_input_summary": "voice_keys=8 music_keys=10 voice_mode=browse voice_favorites=1 voice_plays=1 voice_stops=0 voice_saves=1 music_mode=all music_favorites=1 music_stops=1 music_switches=1 music_saves=1 hash=74cf39a91218fea9",
+  "system_menu_summary": "kind=grid bg=0x0 overlays=0 menu=1464x1168 selected=0x0 text=0x0 columns=5 groups=2 items=9 manual=64 profile_classes=17 profile_images=964 templates=3 tasks=true,true,true,true,true,true classes=true,true,true,true,true,true missing=false fallback=false layout_hash=260f8682b4c54760",
+  "system_menu_language_summary": "current=ja languages=3 tags=ja,en,zc indicator=true task_language_list=true task_language_indicator=true",
+  "system_menu_input_summary": "items=9 groups=2 columns=5 menu_steps=17 menu_hash=543cd38c0e223ba8 menu_frame=317f57704a13dbfc languages=3 language_steps=7 language_hash=f769000c3366b257 language_frame=28aad4c80e716efc",
+  "capture_hash": "db8cfcbc5af8f79c",
+  "headless_pixel_policy": "observed",
+  "headless_pixel_policy_note": "Human-approved criterion change: the 60-frame headless final_pixel_hash is recorded as an observation because the real host clock drives boot fade and title movie animation, so the landing frame drifts on slow headless runs. ABI, presented_samples, acquired_frames bounds, consumed_input_messages and exit code remain strict; fixed hashes remain enforced for baselines without this policy.",
+  "headless_pixel_hash_observed": "sha256:b368c1f5c1b8007645f15c514cf8e5fa0d66776ec1eef9c96b62a494a43b6ced",
+  "oracle_parity": {
+    "flows": "boot,title,menu,start,message,select,backlog,options,save_load,gallery,voice_music,system_menu",
+    "summary": "parity_report requests=173299 violations=0 categories= digest=cd275bcadba6abb1",
+    "digest": "cd275bcadba6abb1",
+    "requests": 173299,
+    "violations": 0,
+    "flow_summaries": {
+      "boot": {
+        "requests": 16,
+        "violations": 0,
+        "digest": "1f6a2c60cdb454b1",
+        "summary": "parity_report requests=16 violations=0 categories= digest=1f6a2c60cdb454b1"
+      },
+      "title": {
+        "requests": 956,
+        "violations": 0,
+        "digest": "219433cff5ad3d08",
+        "summary": "parity_report requests=956 violations=0 categories= digest=219433cff5ad3d08"
+      },
+      "menu": {
+        "requests": 22,
+        "violations": 0,
+        "digest": "a29873840a29ccb5",
+        "summary": "parity_report requests=22 violations=0 categories= digest=a29873840a29ccb5"
+      },
+      "start": {
+        "requests": 57775,
+        "violations": 0,
+        "digest": "f0d6239191890b6e",
+        "summary": "parity_report requests=57775 violations=0 categories= digest=f0d6239191890b6e"
+      },
+      "message": {
+        "requests": 57787,
+        "violations": 0,
+        "digest": "f933d00c44cfe56f",
+        "summary": "parity_report requests=57787 violations=0 categories= digest=f933d00c44cfe56f"
+      },
+      "select": {
+        "requests": 4,
+        "violations": 0,
+        "digest": "d49fa6eb1d829948",
+        "summary": "parity_report requests=4 violations=0 categories= digest=d49fa6eb1d829948"
+      },
+      "backlog": {
+        "requests": 8,
+        "violations": 0,
+        "digest": "a60c485842b2612f",
+        "summary": "parity_report requests=8 violations=0 categories= digest=a60c485842b2612f"
+      },
+      "options": {
+        "requests": 43,
+        "violations": 0,
+        "digest": "f93c7075784b8762",
+        "summary": "parity_report requests=43 violations=0 categories= digest=f93c7075784b8762"
+      },
+      "save_load": {
+        "requests": 40,
+        "violations": 0,
+        "digest": "ef9d201c9d53b9c2",
+        "summary": "parity_report requests=40 violations=0 categories= digest=ef9d201c9d53b9c2"
+      },
+      "gallery": {
+        "requests": 192,
+        "violations": 0,
+        "digest": "ab715d87626f7a17",
+        "summary": "parity_report requests=192 violations=0 categories= digest=ab715d87626f7a17"
+      },
+      "voice_music": {
+        "requests": 56152,
+        "violations": 0,
+        "digest": "1a3627fe80a8fa97",
+        "summary": "parity_report requests=56152 violations=0 categories= digest=1a3627fe80a8fa97"
+      },
+      "system_menu": {
+        "requests": 326,
+        "violations": 0,
+        "digest": "0d73ae03863b1379",
+        "summary": "parity_report requests=326 violations=0 categories= digest=0d73ae03863b1379"
+      }
+    }
+  },
+  "oracle_parity_diff": {
+    "flows": "boot,title,menu,start,message,select,backlog,options,save_load,gallery,voice_music,system_menu",
+    "summary": "parity_diff_summary oracle=319 core=56159 matched=315 not_requested=4 unexpected=55825 missing_in_index=0 wrong_variant=0 violations=0 digest=4bb2c8afdeeb656b",
+    "digest": "4bb2c8afdeeb656b",
+    "oracle": 319,
+    "core": 56159,
+    "matched": 315,
+    "not_requested": 4,
+    "unexpected": 55825,
+    "missing_in_index": 0,
+    "wrong_variant": 0,
+    "violations": 0,
+    "categories": {
+      "oracle_requested_core_not_requested": 4,
+      "core_requested_oracle_not_requested": 55825,
+      "oracle_requested_missing_in_index": 0,
+      "wrong_variant_or_package": 0,
+      "fallback_violations": 0
+    }
+  },
+  "image_composition_summary": "image_composition_summary images=10847 base_links=5753 second_level_links=0 multi_layer_groups=409 max_layers=3 layers=0:10438,2:6,3:403 digest=511bec665bf4a5d1",
+  "scene_frame_summary": "scene_frame_summary multi_layer_subs=3 expression_subs=2 two_level_subs=0 frames=4 digest=dd52f3b820f2b4a6",
+  "native_save_root_discovery_summary": "local_sources=[default:writable,exe_savedata:read_only,appdata_savedata:read_only,appdata_scan:read_only,appdata_scan:read_only] local_roots=5 local_scanned=2 local_slots=11 local_line=[save_load_root_summary roots=5 read_only=4 writable=1 invalid_config=0 invalid_environment=0 invalid_native=0 sources=[default:writable,exe_savedata:read_only,appdata_savedata:read_only,appdata_scan:read_only,appdata_scan:read_only] digest=dc734f4a609f74eb] local_summary=[save_load_external_summary roots=5 read_only_roots=4 invalid_config=0 invalid_environment=0 invalid_native=0 slots=26 visible=23 thumbs=23 decoded=23 verified_fields=46 unknown_fields=7215 unknown_bytes=30344976 rejected=0 ignored=14 skipped=0 digest=31984b499dbadbce] sample_sources=[env:read_only,default:writable,exe_savedata:read_only,appdata_savedata:read_only] sample_roots=4 sample_slots=11 sample_read_only_slots=11 sample_line=[save_load_root_summary roots=4 read_only=3 writable=1 invalid_config=0 invalid_environment=0 invalid_native=0 sources=[env:read_only,default:writable,exe_savedata:read_only,appdata_savedata:read_only] digest=7dbf847b114bc0b3] sample_summary=[save_load_external_summary roots=4 read_only_roots=3 invalid_config=0 invalid_environment=0 invalid_native=0 slots=18 visible=16 thumbs=16 decoded=16 verified_fields=32 unknown_fields=4972 unknown_bytes=20923864 rejected=0 ignored=9 skipped=0 digest=6bf1398dd5f46f5c] read_only_files=61 read_only_sha256=6babda5383557a4c27c30dd4148947a0ec94bfc8c3bae7fab977753ea8fe790a",
+  "native_save_load_background_summary": "variant=xxh64 slot=19 layers=2 strings=12 frames=10 progress_hash=decace6b0fe4d693 final=a8877128587c6d85 source_files=38 source_sha256=490b27d10e19a4718fc1fecb47ae12c90a96477273c6f2cba5420369f8a99d94",
+  "in_game_ui_display_summary": "message=frames=2 variants=0 masked=false texture=false cursor_frames=8 voice_frames=6 missing=false fallback=false scale=3.8710 rect=0,654,1920x426 visible=43,940,1862x139 text=399,949,1310 speaker_frame=Some(1) speaker_visible=43,662,1862x418 hud=skin=legacy_strip buttons=0 frames=4 scale=1.0000 bar=1740,837,180x240 actions=[] rects=[] label_bands=4 icon_assets=1 missing=false menu=kind=grid bg=0x0 overlays=0 menu=1464x1168 selected=0x0 text=0x0 columns=5 groups=2 items=9 manual=64 profile_classes=17 profile_images=964 templates=3 tasks=true,true,true,true,true,true classes=true,true,true,true,true,true missing=false fallback=false layout_hash=260f8682b4c54760 save=save_bg=1920x1080 load_bg=1920x1080 save_blank=328x188 load_blank=344x196 save_cursor=328x188 load_cursor=344x196 save_arrows=2x2:60x60x4 load_arrows=2x2:60x60x4 save_pen=1488x94 load_pen=1488x94 save_overlay=1920x1080 load_overlay=1920x1080 page_bg=0x0 labels=72x697 cells=17 pages=17 manual_pages=15 grid=4x4 capacity=16 auto=200 quick=201 profile_templates=12 missing=false fallback=false layout_hash=0de79ab510d028f3 ui_frame=85bf9ac3ea0195d0 menu_frame=c6adf4fae9dbbf61"
+}

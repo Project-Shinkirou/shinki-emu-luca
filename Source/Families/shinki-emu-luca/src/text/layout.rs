@@ -152,6 +152,21 @@ pub fn parse(raw: &str) -> Document {
             at += 1;
             continue;
         }
+        if ch == '['
+            && let Some(tag) = crate::text::markup::tag_at(&chars, at)
+        {
+            // Conditional tags are markup. When this parser is called without
+            // VM state the tag spelling is dropped and its body kept so the
+            // raw markup can never reach the screen.
+            for &body_ch in &chars[tag.body_start..tag.body_end] {
+                match body_ch {
+                    '\n' => document.tokens.push(Token::Break),
+                    _ => document.tokens.push(Token::Char { ch: body_ch, style }),
+                }
+            }
+            at = tag.end;
+            continue;
+        }
         if ch != '$' {
             document.tokens.push(Token::Char { ch, style });
             at += 1;
@@ -418,12 +433,25 @@ pub struct Placed {
     pub ruby: Option<PlacedRuby>,
 }
 
+/// One piece of a ruby annotation, positioned relative to its unit start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacedRubySegment {
+    pub text: String,
+    /// Offset from the start of the ruby unit, in pixels.
+    pub x: i32,
+    pub width: u16,
+}
+
 /// A ruby annotation laid over one base span.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlacedRuby {
     pub text: String,
     pub x: u16,
     pub width: u16,
+    /// Pieces to paint above the base. An annotation with one piece per base
+    /// character carries one segment per character; otherwise it has a single
+    /// segment centred over the whole base.
+    pub segments: Vec<PlacedRubySegment>,
 }
 
 /// One wrapped line.
@@ -470,10 +498,39 @@ pub fn wrap(document: &Document, metrics: &MetricsTable, width: u16) -> Layout {
 /// Breaking is greedy: a glyph moves to the next line when it would pass
 /// `width`, and a ruby unit is never split. The reference work carries no
 /// record of the engine's own rules for punctuation, so none are invented.
+/// Ruby annotations are measured at the base size here; callers that paint
+/// ruby with a smaller face should use [`wrap_with_ruby_at`].
 pub fn wrap_at(document: &Document, metrics: &MetricsTable, width: u16, size: u16) -> Layout {
+    wrap_with_ruby_at(document, metrics, width, size, Some(size))
+}
+
+/// Wrap a document while measuring ruby annotations at `ruby_size`.
+///
+/// `ruby_size` is `None` when no ruby face could be loaded: the annotation is
+/// then not painted, so it reserves no width either. An annotation whose
+/// underscore-separated pieces match the base character count is centred piece
+/// by piece over its base character; otherwise the whole annotation is centred
+/// over the base span. When ruby is present, the line pitch also includes the
+/// smaller ruby pitch so annotations on following lines stay clear of the
+/// line above.
+pub fn wrap_with_ruby_at(
+    document: &Document,
+    metrics: &MetricsTable,
+    width: u16,
+    size: u16,
+    ruby_size: Option<u16>,
+) -> Layout {
     let size = if size == 0 { metrics.size() } else { size };
+    let ruby_size = ruby_size.map(|value| if value == 0 { size } else { value });
+    let mut line_height = metrics.line_height_at(size);
+    if document.rubies > 0
+        && let Some(ruby_size) = ruby_size
+        && ruby_size < size
+    {
+        line_height = line_height.saturating_add(metrics.line_height_at(ruby_size));
+    }
     let mut layout = Layout {
-        line_height: metrics.line_height_at(size),
+        line_height,
         characters: document.characters(),
         pauses: document.pauses(),
         missing: 0,
@@ -510,14 +567,27 @@ pub fn wrap_at(document: &Document, metrics: &MetricsTable, width: u16, size: u1
                 index += 1;
             }
             Token::Ruby { base, ruby, style } => {
-                let base_width = base
-                    .chars()
-                    .map(|ch| advance(metrics, ch, size, &mut layout.missing))
-                    .fold(0u16, |sum, value| sum.saturating_add(value));
-                let ruby_width = ruby
-                    .chars()
-                    .map(|ch| advance(metrics, ch, size, &mut layout.missing))
-                    .fold(0u16, |sum, value| sum.saturating_add(value));
+                let base_chars: Vec<char> = base.chars().collect();
+                let base_advances: Vec<u16> = base_chars
+                    .iter()
+                    .map(|ch| advance(metrics, *ch, size, &mut layout.missing))
+                    .collect();
+                let base_width = base_advances
+                    .iter()
+                    .fold(0u16, |sum, value| sum.saturating_add(*value));
+                let pieces = ruby_segments(ruby, base_chars.len());
+                let piece_widths: Vec<u16> = pieces
+                    .iter()
+                    .map(|piece| match ruby_size {
+                        Some(ruby_size) => piece.chars().fold(0u16, |sum, ch| {
+                            sum.saturating_add(advance(metrics, ch, ruby_size, &mut layout.missing))
+                        }),
+                        None => 0,
+                    })
+                    .collect();
+                let ruby_width = piece_widths
+                    .iter()
+                    .fold(0u16, |sum, value| sum.saturating_add(*value));
                 // The annotation may be wider than its base; the unit takes the
                 // wider of the two so neither overhangs the next unit.
                 let unit = base_width.max(ruby_width);
@@ -528,18 +598,46 @@ pub fn wrap_at(document: &Document, metrics: &MetricsTable, width: u16, size: u1
                 }
 
                 let start = x;
+                let base_offset = unit.saturating_sub(base_width) / 2;
+                let mut segments = Vec::new();
+                if pieces.len() == base_chars.len() && pieces.len() > 1 {
+                    let mut cursor = base_offset;
+                    for (piece, piece_width) in pieces.iter().zip(piece_widths.iter()) {
+                        let slot = base_advances.get(segments.len()).copied().unwrap_or(0);
+                        let offset = i32::from(cursor)
+                            + (i32::from(slot) - i32::from(*piece_width)) / 2;
+                        segments.push(PlacedRubySegment {
+                            text: piece.clone(),
+                            x: offset,
+                            width: *piece_width,
+                        });
+                        cursor = cursor.saturating_add(slot);
+                    }
+                } else if let (Some(piece), Some(piece_width)) =
+                    (pieces.first(), piece_widths.first())
+                {
+                    let offset = i32::from(base_offset)
+                        + (i32::from(base_width) - i32::from(*piece_width)) / 2;
+                    segments.push(PlacedRubySegment {
+                        text: piece.clone(),
+                        x: offset,
+                        width: *piece_width,
+                    });
+                }
+
                 let mut inner = 0u16;
-                for (position, ch) in base.chars().enumerate() {
-                    let advance = advance(metrics, ch, size, &mut layout.missing);
+                for (position, ch) in base_chars.iter().enumerate() {
+                    let advance = base_advances[position];
                     let ruby = (position == 0).then(|| PlacedRuby {
                         text: ruby.clone(),
                         x: start,
                         width: unit,
+                        segments: segments.clone(),
                     });
                     line.glyphs.push(Placed {
                         index,
-                        ch,
-                        x: start.saturating_add(inner),
+                        ch: *ch,
+                        x: start.saturating_add(base_offset).saturating_add(inner),
                         width: advance,
                         style: *style,
                         ruby,
@@ -584,6 +682,23 @@ fn advance(metrics: &MetricsTable, ch: char, size: u16, missing: &mut usize) -> 
     }
 }
 
+/// Split a ruby annotation into pieces aligned with the base characters.
+///
+/// Underscores separate per-character readings in the recorded scripts: 46 of
+/// 47 underscore annotations have exactly one piece per base character. The
+/// delimiter is layout markup, so it is never shown as text; if the piece count
+/// does not match, the reading is kept whole without the delimiters.
+fn ruby_segments(ruby: &str, base_count: usize) -> Vec<String> {
+    if ruby.contains('_') {
+        let parts: Vec<&str> = ruby.split('_').collect();
+        if base_count > 1 && parts.len() == base_count {
+            return parts.into_iter().map(str::to_string).collect();
+        }
+        return vec![parts.concat()];
+    }
+    vec![ruby.to_string()]
+}
+
 /// Clock-driven character reveal.
 ///
 /// The feed never reads a clock: the host calls [`TextFeed::tick`] with its own
@@ -615,6 +730,11 @@ impl TextFeed {
             started: None,
             micros_per_character,
         }
+    }
+
+    /// Change the per-character interval without restarting the reveal.
+    pub fn set_micros_per_character(&mut self, micros: u64) {
+        self.micros_per_character = micros;
     }
 
     /// Start the clock at `now_micros`.
@@ -677,6 +797,16 @@ impl TextFeed {
         }
     }
 
+    /// Shift the reveal timeline forward by a paused interval.
+    ///
+    /// The next tick continues from the same revealed character instead of
+    /// catching up on time the feed was not allowed to advance.
+    pub fn delay(&mut self, micros: u64) {
+        if let Some(started) = self.started {
+            self.started = Some(started.saturating_add(micros));
+        }
+    }
+
     /// Reveal everything at once, as fast-forward does.
     pub fn finish(&mut self) {
         self.revealed = self.total;
@@ -698,7 +828,13 @@ mod tests {
         let bytes = metrics_table(
             16,
             &[[0, 8, 0], [0, 16, 0]],
-            &[(u32::from('A') as u16, 0), (0x3042, 1)],
+            &[
+                (u32::from('A') as u16, 0),
+                (0x3042, 1),
+                (0x3044, 1),
+                (0x3046, 1),
+                (0x3048, 1),
+            ],
             &[],
         );
         MetricsTable::parse(&bytes).expect("fixture follows the recorded layout")
@@ -753,6 +889,45 @@ mod tests {
         assert_eq!(first.ruby.as_ref().map(|ruby| ruby.width), Some(48));
         assert_eq!(layout.lines[0].glyphs.len(), 2, "the base keeps two glyphs");
         assert_eq!(layout.lines[0].width, 48);
+    }
+
+    #[test]
+    fn ruby_segments_align_with_base_characters() {
+        let table = metrics();
+        let document = parse("$[\u{3042}\u{3044}\u{3046}$/\u{3044}_\u{3046}_\u{3048}$]");
+        assert_eq!(document.rubies, 1);
+
+        let layout = wrap_with_ruby_at(&document, &table, 100, 16, Some(8));
+        assert_eq!(layout.lines.len(), 1);
+        let line = &layout.lines[0];
+        // Base is three 16 px glyphs; each ruby piece is one 8 px glyph centred
+        // in its base cell and the underscore delimiter is not shown.
+        assert_eq!(line.width, 48);
+        assert_eq!(line.glyphs.iter().map(|glyph| glyph.x).collect::<Vec<_>>(), vec![0, 16, 32]);
+        let ruby = line.glyphs[0].ruby.as_ref().expect("ruby on first glyph");
+        assert_eq!(ruby.text, "\u{3044}_\u{3046}_\u{3048}");
+        assert_eq!(ruby.width, 48);
+        assert_eq!(ruby.segments.len(), 3);
+        assert_eq!(
+            ruby.segments
+                .iter()
+                .map(|segment| (segment.text.as_str(), segment.x, segment.width))
+                .collect::<Vec<_>>(),
+            vec![("\u{3044}", 4, 8), ("\u{3046}", 20, 8), ("\u{3048}", 36, 8)]
+        );
+    }
+
+    #[test]
+    fn ruby_is_measured_at_its_own_size() {
+        let table = metrics();
+        let document = parse("$[\u{3042}\u{3044}$/\u{3044}\u{3046}\u{3048}$]");
+
+        let small = wrap_with_ruby_at(&document, &table, 100, 16, Some(8));
+        assert_eq!(small.lines[0].width, 32, "ruby at 8 px centres over the 32 px base");
+        let large = wrap_with_ruby_at(&document, &table, 100, 16, Some(16));
+        assert_eq!(large.lines[0].width, 48, "same-size ruby keeps the full width");
+        let absent = wrap_with_ruby_at(&document, &table, 100, 16, None);
+        assert_eq!(absent.lines[0].width, 32, "unpainted ruby reserves no gap");
     }
 
     #[test]
@@ -902,5 +1077,15 @@ mod tests {
         let layout = wrap(&document, &table, 100);
         assert_eq!(layout.lines.len(), 1);
         assert_eq!(layout.height(), u32::from(layout.line_height));
+    }
+
+    #[test]
+    fn conditional_tags_are_not_rendered_as_text() {
+        let document = parse("[(#6046),]\u{3042}[(#6047),]");
+        assert_eq!(text_of(&document), "\u{3042}");
+        assert!(
+            !text_of(&document).contains("[("),
+            "the tag spelling stays markup"
+        );
     }
 }

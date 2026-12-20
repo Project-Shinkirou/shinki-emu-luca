@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 
 use crate::error::LucaError;
 use crate::script;
+use crate::script::opcode::Sem;
+use crate::script::profile::ScriptProfile;
 use crate::vm::exec::{Clock, StepOutcome, Vm};
 use crate::vm::message::EventKind;
 use crate::vm::state::State;
@@ -22,8 +24,6 @@ const SEED: u64 = 1;
 pub const MAX_STEPS: usize = 200_000;
 /// Records executed per [`Vm::step`] call.
 const STEP_BUDGET: usize = 1_024;
-/// Opcode of `FARRETURN`, whose underflow marks a standalone subroutine entry.
-const FARRETURN_OPCODE: u8 = 23;
 
 struct Immediate;
 
@@ -143,7 +143,29 @@ pub fn run<F>(
     loader: F,
 ) -> ScriptReport
 where
-    F: FnMut(&str) -> Result<Vec<u8>, LucaError> + 'static,
+    F: FnMut(&str) -> Result<Vec<u8>, LucaError> + Send + 'static,
+{
+    run_with(
+        entry,
+        name,
+        bytes,
+        stop_at_message,
+        loader,
+        &ScriptProfile::default(),
+    )
+}
+
+/// Run one script entry under the active engine profile.
+pub fn run_with<F>(
+    entry: usize,
+    name: &str,
+    bytes: &[u8],
+    stop_at_message: bool,
+    loader: F,
+    profile: &ScriptProfile,
+) -> ScriptReport
+where
+    F: FnMut(&str) -> Result<Vec<u8>, LucaError> + Send + 'static,
 {
     let decoded = match script::decode(bytes) {
         Ok(decoded) => decoded,
@@ -160,6 +182,7 @@ where
     };
 
     let mut vm = Vm::with_clock(State::with_seed(SEED), Immediate);
+    vm.set_profile(profile.clone());
     vm.set_loader(loader);
     vm.begin(name, decoded);
 
@@ -184,7 +207,7 @@ where
             Err(error) => {
                 let tail_opcode = vm.trace().last().map(|step| step.opcode);
                 if matches!(&error, LucaError::Invalid(message) if message == "return stack underflow")
-                    && tail_opcode == Some(FARRETURN_OPCODE)
+                    && tail_opcode.and_then(|opcode| profile.semantic(opcode)) == Some(Sem::Farrreturn)
                 {
                     break Stop::Clean(Clean::Return);
                 }

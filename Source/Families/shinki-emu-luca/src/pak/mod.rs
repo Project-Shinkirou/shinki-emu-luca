@@ -11,4 +11,4 @@ pub use header::{
     FLAG_NAME_TABLE, FLAG_UNKNOWN_BLOCK, HEADER_LEN, INDEX_STRIDE, PakHeader, UNKNOWN_STRIDE,
     pre_count,
 };
-pub use index::{PakEntryMeta, PakIndex};
+pub use index::{PakEntryMeta, PakIndex, PakMetaField};

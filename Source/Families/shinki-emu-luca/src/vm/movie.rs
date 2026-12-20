@@ -9,8 +9,12 @@
 
 use crate::error::LucaError;
 use crate::script::OwnedInstruction;
+use crate::script::opcode::Sem;
+use crate::script::profile::ScriptProfile;
 use crate::vm::state::{fixed_body, fixed_words, split_expression};
 
+/// Recorded default opcode number used by the fixture tests.
+#[cfg(test)]
 const MOVIE: u8 = 119;
 
 /// One decoded `MOVIE` record.
@@ -36,9 +40,17 @@ pub enum Decoded {
     NotHandled,
 }
 
-/// Decode one `MOVIE` instruction.
+/// Decode one `MOVIE` instruction with the default profile.
 pub fn decode(instruction: &OwnedInstruction) -> Result<Decoded, LucaError> {
-    if instruction.opcode != MOVIE {
+    decode_with(instruction, &ScriptProfile::default())
+}
+
+/// Decode one `MOVIE` instruction under the active engine profile.
+pub fn decode_with(
+    instruction: &OwnedInstruction,
+    profile: &ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    if profile.semantic(instruction.opcode) != Some(Sem::Movie) {
         return Ok(Decoded::NotHandled);
     }
     if fixed_words(instruction.flag).is_none() {
@@ -93,31 +105,31 @@ mod tests {
 
     #[test]
     fn movie_name_and_surface_are_extracted() {
-        let params = body("RB_OP00", &[0x00, 0x03, 0xe8, 0xfd]);
+        let params = body("clip_00", &[0x00, 0x03, 0xe8, 0xfd]);
         let decoded = decode(&instruction(params, 3)).expect("decode succeeds");
         let Decoded::Command(command) = decoded else {
             panic!("expected a command, got {decoded:?}");
         };
-        assert_eq!(command.name, "RB_OP00");
+        assert_eq!(command.name, "clip_00");
         assert_eq!(command.image, Some(0xfde8));
         assert_eq!(command.tail, vec![0x00, 0x03, 0xe8, 0xfd]);
     }
 
     #[test]
     fn single_byte_tail_has_no_surface() {
-        let params = body("RB_ED02", &[0x01]);
+        let params = body("clip_01", &[0x01]);
         let decoded = decode(&instruction(params, 3)).expect("decode succeeds");
         let Decoded::Command(command) = decoded else {
             panic!("expected a command, got {decoded:?}");
         };
-        assert_eq!(command.name, "RB_ED02");
+        assert_eq!(command.name, "clip_01");
         assert_eq!(command.image, None);
         assert_eq!(command.tail, vec![0x01]);
     }
 
     #[test]
     fn unknown_tail_length_is_unrecorded() {
-        let params = body("RB_OP00", &[0x00, 0x01, 0x02]);
+        let params = body("clip_02", &[0x00, 0x01, 0x02]);
         assert!(matches!(
             decode(&instruction(params, 3)).expect("decode succeeds"),
             Decoded::Unrecorded(_)

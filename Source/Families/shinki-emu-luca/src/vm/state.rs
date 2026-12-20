@@ -331,8 +331,38 @@ impl State {
     /// Returns [`Applied::NotHandled`] for every other opcode, so the caller can
     /// hand the record to the next layer without this module knowing about it.
     pub fn apply(&mut self, instruction: &OwnedInstruction) -> Result<Applied, LucaError> {
+        self.apply_with(instruction, &crate::script::profile::ScriptProfile::default())
+    }
+
+    /// Apply one instruction using the active engine profile's mnemonic table.
+    pub fn apply_with(
+        &mut self,
+        instruction: &OwnedInstruction,
+        profile: &crate::script::profile::ScriptProfile,
+    ) -> Result<Applied, LucaError> {
+        use crate::script::opcode::Sem;
+
         let opcode = instruction.opcode;
-        if !matches!(opcode, 0..=11 | 29 | 30) {
+        let Some(semantic) = profile.semantic(opcode) else {
+            return Ok(Applied::NotHandled);
+        };
+        if !matches!(
+            semantic,
+            Sem::Eq
+                | Sem::Equn
+                | Sem::Equv
+                | Sem::Add
+                | Sem::Sub
+                | Sem::Mul
+                | Sem::Div
+                | Sem::Mod
+                | Sem::And
+                | Sem::Or
+                | Sem::Random
+                | Sem::VarStr
+                | Sem::VarStrSet
+                | Sem::VarStrAlloc
+        ) {
             return Ok(Applied::NotHandled);
         }
 
@@ -349,22 +379,22 @@ impl State {
         }
         let body = &instruction.params[fixed_bytes..];
 
-        match opcode {
+        match semantic {
             // EQU and EQUV read the same operand shape; for EQUV the shape is
             // assumed by name, not observed in the reference (§4.7.5).
-            0 | 2 => self.assign(body, Assignment::Set),
-            1 => self.equal_number(body),
-            3 => self.assign(body, Assignment::Add),
-            4 => self.assign(body, Assignment::Sub),
-            5 => self.assign(body, Assignment::Mul),
-            6 => self.assign(body, Assignment::Div),
-            7 => self.assign(body, Assignment::Mod),
-            8 => self.assign(body, Assignment::And),
-            9 => self.assign(body, Assignment::Or),
-            10 => self.random_instruction(body),
-            11 => self.varstr(body),
-            29 => self.varstr_set(body),
-            30 => self.varstr_alloc(body),
+            Sem::Eq | Sem::Equv => self.assign(body, Assignment::Set),
+            Sem::Equn => self.equal_number(body),
+            Sem::Add => self.assign(body, Assignment::Add),
+            Sem::Sub => self.assign(body, Assignment::Sub),
+            Sem::Mul => self.assign(body, Assignment::Mul),
+            Sem::Div => self.assign(body, Assignment::Div),
+            Sem::Mod => self.assign(body, Assignment::Mod),
+            Sem::And => self.assign(body, Assignment::And),
+            Sem::Or => self.assign(body, Assignment::Or),
+            Sem::Random => self.random_instruction(body),
+            Sem::VarStr => self.varstr(body),
+            Sem::VarStrSet => self.varstr_set(body),
+            Sem::VarStrAlloc => self.varstr_alloc(body),
             _ => Ok(Applied::NotHandled),
         }
     }

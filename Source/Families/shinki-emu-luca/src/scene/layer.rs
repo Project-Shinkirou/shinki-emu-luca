@@ -10,11 +10,13 @@
 //! supplies a layer's draw priority (26 distinct values), `IMAGELOAD` and
 //! `IMAGEUPDATE` supply the referenced image word (the same numeric range for
 //! the same handles), and `IMAGELOAD` long forms supply a floating-point
-//! position. `DISP` carries zero in all six recorded samples; it is treated as
-//! "make the layer visible" and any other argument is left unrecorded. `BASE`
-//! has no record in the reference work, so its synthetic layout mirrors
-//! `PRIORITY` as a working hypothesis and is not used to parse reference
-//! scripts.
+//! position. The position is the layer anchor point, which coincides with the
+//! image's top-left corner unless the image header carries placement fields
+//! (`tasks/LUCA-SPEC.md` §3.1). `DISP` carries zero in all six recorded
+//! samples; it is treated as "make the layer visible" and any other argument
+//! is left unrecorded. `BASE` has no record in the reference work, so its
+//! synthetic layout mirrors `PRIORITY` as a working hypothesis and is not used
+//! to parse reference scripts.
 
 use std::collections::BTreeMap;
 
@@ -86,8 +88,16 @@ pub struct Layer {
     pub visible: bool,
     /// Draw priority from `PRIORITY`; higher values draw later.
     pub priority: u16,
-    /// Image reference word from `IMAGELOAD` or `IMAGEUPDATE`.
+    /// Base image reference word from `IMAGELOAD` or a full-body `IMAGEUPDATE`.
     pub image: Option<u16>,
+    /// Expression/overlay image drawn over the base image (face patches and
+    /// other partial-canvas parts).
+    #[serde(default)]
+    pub update_image: Option<u16>,
+    /// Ordered image words that compose this layer, base first and overlays
+    /// after. Empty keeps the legacy `image`/`update_image` pair.
+    #[serde(default)]
+    pub sub_images: Vec<u16>,
     /// Additional `IMAGELOAD` word at body offset 4; meaning is open.
     pub image_tag: Option<u16>,
     /// Optional `u16` trailing `IMAGELOAD` (16-byte form); meaning is open.
@@ -97,6 +107,10 @@ pub struct Layer {
     /// `BASE` operand kept by the working hypothesis; not seen in the
     /// reference scripts.
     pub base: Option<u16>,
+    /// Screen position of the layer's anchor point. The image's own
+    /// [`crate::cz::Image::anchor`] decides which image pixel lands here: a
+    /// plain header puts the top-left corner at the position, a padded header
+    /// with placement fields puts its canvas anchor there.
     pub position: [f32; 2],
     pub scale: [f32; 2],
     pub rotation: f32,
@@ -112,6 +126,8 @@ impl Layer {
             visible: true,
             priority: 0,
             image: None,
+            update_image: None,
+            sub_images: Vec::new(),
             image_tag: None,
             image_tail: None,
             image_trailer: None,
@@ -176,10 +192,12 @@ impl Scene {
     }
 
     pub fn remove(&mut self, id: LayerId) -> Option<Layer> {
+        self.tweens.retain(|tween| tween.layer != Some(id));
         self.layers.remove(&id)
     }
 
     pub fn clear(&mut self) {
+        self.tweens.retain(|tween| tween.layer.is_none());
         self.layers.clear();
     }
 
@@ -221,16 +239,26 @@ impl Scene {
         ordered
     }
 
-    /// Image references needed by the visible layers, in draw order.
-    /// Layers without an image reference contribute no request.
+    /// Each layer contributes its ordered sub-images, or the legacy base image
+    /// and then its overlay when no metadata composition was recorded.
     pub fn texture_requests(&self) -> Vec<TextureRequest> {
         self.render_order()
             .into_iter()
-            .filter_map(|layer| {
-                layer.image.map(|image| TextureRequest {
-                    layer: layer.id,
-                    image,
-                })
+            .flat_map(|layer| {
+                let references: Vec<u16> = if layer.sub_images.is_empty() {
+                    [layer.image, layer.update_image]
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                } else {
+                    layer.sub_images.clone()
+                };
+                references
+                    .into_iter()
+                    .map(|image| TextureRequest {
+                        layer: layer.id,
+                        image,
+                    })
             })
             .collect()
     }
@@ -240,7 +268,36 @@ impl Scene {
         self.layers.entry(id).or_insert_with(|| Layer::new(id))
     }
 
-    /// Remove the layer with `id`; returns whether it was present.
+    /// Reset one layer the way `INIT` does: hide it, drop its overlay and
+    /// cancel its active tweens while keeping the base image for reuse.
+    pub(crate) fn init(&mut self, id: LayerId) {
+        if let Some(layer) = self.layers.get_mut(&id) {
+            layer.visible = false;
+            layer.update_image = None;
+            layer.sub_images.clear();
+            layer.opacity = 1.0;
+        }
+        self.tweens.retain(|tween| tween.layer != Some(id));
+    }
+
+    /// Reset every layer matching `predicate` (an `INIT` with the wildcard
+    /// high byte).
+    pub(crate) fn init_where(&mut self, predicate: impl Fn(&Layer) -> bool) {
+        let mut affected = Vec::new();
+        for layer in self.layers.values_mut() {
+            if predicate(layer) {
+                layer.visible = false;
+                layer.update_image = None;
+                layer.sub_images.clear();
+                layer.opacity = 1.0;
+                affected.push(layer.id);
+            }
+        }
+        self.tweens
+            .retain(|tween| tween.layer.is_none_or(|id| !affected.contains(&id)));
+    }
+
+    /// Show or hide the layer with `id`; returns whether it was present.
     pub fn set_visible(&mut self, id: LayerId, visible: bool) -> bool {
         match self.layers.get_mut(&id) {
             Some(layer) => {
@@ -251,9 +308,9 @@ impl Scene {
         }
     }
 
-    /// Remove every layer matching `predicate`.
-    pub(crate) fn remove_where(&mut self, predicate: impl Fn(&Layer) -> bool) {
-        self.layers.retain(|_, layer| !predicate(layer));
+    /// Drop active tweens matching `predicate`.
+    pub(crate) fn cancel_tweens(&mut self, predicate: impl Fn(&Tween) -> bool) {
+        self.tweens.retain(|tween| !predicate(tween));
     }
 
     /// Active timed effects, in the order they were started.

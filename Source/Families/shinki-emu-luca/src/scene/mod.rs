@@ -62,9 +62,83 @@ pub enum Decoded {
     NotHandled,
 }
 
+/// Whether an image word names a full sprite base or a partial overlay.
+///
+/// Production sessions classify images from their container canvas metadata;
+/// callers without a resource index (bulk probes, synthetic fixtures) treat
+/// every image as a base, matching single-image layer semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageRole {
+    Base,
+    Overlay,
+}
+
+/// Classification and composition of a script image word.
+///
+/// `canvas` is the `[canvas_w, canvas_h, anchor_x, anchor_y]` group of a
+/// padded container header. When `layers` is set, the package metadata drives
+/// composition: `base` and `second_base` are the two-level base chain and
+/// `layers` is the continuous accompanying layer count. Callers without
+/// metadata leave `layers` as `None` and keep the role/default-base path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageInfo {
+    pub role: ImageRole,
+    pub canvas: Option<[u16; 4]>,
+    pub default_base: Option<u16>,
+    pub base: Option<u16>,
+    pub second_base: Option<u16>,
+    pub layers: Option<u8>,
+}
+
+impl ImageInfo {
+    /// Classification without canvas metadata: a full image is a base and an
+    /// overlay never supplies a default figure.
+    pub fn from_role(role: ImageRole) -> Self {
+        Self {
+            role,
+            canvas: None,
+            default_base: None,
+            base: None,
+            second_base: None,
+            layers: None,
+        }
+    }
+
+    /// Metadata-driven composition for one image word.
+    pub fn from_metadata(base: Option<u16>, second_base: Option<u16>, layers: u8) -> Self {
+        Self {
+            role: if base.is_some() {
+                ImageRole::Overlay
+            } else {
+                ImageRole::Base
+            },
+            canvas: None,
+            default_base: None,
+            base,
+            second_base,
+            layers: Some(layers),
+        }
+    }
+}
+
 /// Apply one scene instruction to `scene` at host time zero.
 pub fn apply(instruction: &OwnedInstruction, scene: &mut Scene) -> Result<Decoded, LucaError> {
-    apply_at(instruction, scene, 0)
+    apply_with_profile(instruction, scene, &crate::script::profile::ScriptProfile::default())
+}
+
+/// Apply one scene instruction to `scene` at host time zero under `profile`.
+pub fn apply_with_profile(
+    instruction: &OwnedInstruction,
+    scene: &mut Scene,
+    profile: &crate::script::profile::ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    apply_at_with_info_and_profile(
+        instruction,
+        scene,
+        0,
+        &|_| ImageInfo::from_role(ImageRole::Base),
+        profile,
+    )
 }
 
 /// Apply one scene instruction to `scene`, starting timed effects at host time
@@ -74,25 +148,77 @@ pub fn apply_at(
     scene: &mut Scene,
     now_micros: u64,
 ) -> Result<Decoded, LucaError> {
-    let opcode = instruction.opcode;
+    apply_at_with_role(instruction, scene, now_micros, &|_| ImageRole::Base)
+}
+
+/// Apply one scene instruction with a caller-supplied classification for the
+/// image words it carries. `IMAGELOAD` and `IMAGEUPDATE` replace the base
+/// image for full figures and the overlay for partial canvas parts.
+pub fn apply_at_with_role(
+    instruction: &OwnedInstruction,
+    scene: &mut Scene,
+    now_micros: u64,
+    role: &dyn Fn(u16) -> ImageRole,
+) -> Result<Decoded, LucaError> {
+    apply_at_with_info_and_profile(
+        instruction,
+        scene,
+        now_micros,
+        &|image| ImageInfo::from_role(role(image)),
+        &crate::script::profile::ScriptProfile::default(),
+    )
+}
+
+/// Apply one scene instruction with a caller-supplied image resolver that also
+/// reports each image's canvas group and default figure base.
+pub fn apply_at_with_info(
+    instruction: &OwnedInstruction,
+    scene: &mut Scene,
+    now_micros: u64,
+    info: &dyn Fn(u16) -> ImageInfo,
+) -> Result<Decoded, LucaError> {
+    apply_at_with_info_and_profile(
+        instruction,
+        scene,
+        now_micros,
+        info,
+        &crate::script::profile::ScriptProfile::default(),
+    )
+}
+
+/// Apply one scene instruction with a caller-supplied image resolver and the
+/// active engine profile's mnemonic table.
+pub fn apply_at_with_info_and_profile(
+    instruction: &OwnedInstruction,
+    scene: &mut Scene,
+    now_micros: u64,
+    info: &dyn Fn(u16) -> ImageInfo,
+    profile: &crate::script::profile::ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    use crate::script::opcode::Sem;
+
+    let Some(semantic) = profile.semantic(instruction.opcode) else {
+        return Ok(Decoded::NotHandled);
+    };
     if !matches!(
-        opcode,
-        INIT | IMAGELOAD
-            | IMAGEUPDATE
-            | MOVE
-            | MOVE_SKIP
-            | ROT
-            | FADE
-            | SCALE
-            | SHAKE
-            | BASE
-            | DISP
-            | CUSTOMMOVE
-            | WIPE
-            | DELAY
-            | PRIORITY
-            | EVSCROLL
-            | QUAKE
+        semantic,
+        Sem::Init
+            | Sem::ImageLoad
+            | Sem::ImageUpdate
+            | Sem::Move
+            | Sem::MoveSkip
+            | Sem::Rot
+            | Sem::Fade
+            | Sem::Scale
+            | Sem::Shake
+            | Sem::Base
+            | Sem::Disp
+            | Sem::CustomMove
+            | Sem::Wipe
+            | Sem::Delay
+            | Sem::Priority
+            | Sem::EvScroll
+            | Sem::Quake
     ) {
         return Ok(Decoded::NotHandled);
     }
@@ -100,25 +226,25 @@ pub fn apply_at(
         return Ok(Decoded::Unrecorded("flag above the recorded range"));
     }
     let body = fixed_body(instruction)?;
-    match opcode {
-        INIT => apply_init(body, scene),
-        IMAGELOAD => apply_imageload(body, scene),
-        IMAGEUPDATE => apply_imageupdate(body, scene),
-        MOVE => apply_move(body, scene, now_micros, false),
-        MOVE_SKIP => apply_move(body, scene, now_micros, true),
-        ROT => apply_rot(body, scene, now_micros),
-        FADE => apply_fade(body, scene, now_micros),
-        SCALE => apply_scale(body, scene, now_micros),
-        SHAKE => apply_shake(body, scene, now_micros),
-        BASE => apply_base(body, scene),
-        DISP => apply_disp(body, scene),
-        CUSTOMMOVE => apply_custommove(body, scene, now_micros),
-        WIPE => apply_wipe(body, scene, now_micros),
-        DELAY => apply_delay(body, scene, now_micros),
-        PRIORITY => apply_priority(body, scene),
-        EVSCROLL => apply_evscroll(body, scene, now_micros),
-        QUAKE => apply_quake(body, scene, now_micros),
-        _ => unreachable!("the match above accepts only scene opcodes"),
+    match semantic {
+        Sem::Init => apply_init(body, scene),
+        Sem::ImageLoad => apply_imageload(body, scene, info),
+        Sem::ImageUpdate => apply_imageupdate(body, scene, info),
+        Sem::Move => apply_move(body, scene, now_micros, false),
+        Sem::MoveSkip => apply_move(body, scene, now_micros, true),
+        Sem::Rot => apply_rot(body, scene, now_micros),
+        Sem::Fade => apply_fade(body, scene, now_micros),
+        Sem::Scale => apply_scale(body, scene, now_micros),
+        Sem::Shake => apply_shake(body, scene, now_micros),
+        Sem::Base => apply_base(body, scene),
+        Sem::Disp => apply_disp(body, scene),
+        Sem::CustomMove => apply_custommove(body, scene, now_micros),
+        Sem::Wipe => apply_wipe(body, scene, now_micros),
+        Sem::Delay => apply_delay(body, scene, now_micros),
+        Sem::Priority => apply_priority(body, scene),
+        Sem::EvScroll => apply_evscroll(body, scene, now_micros),
+        Sem::Quake => apply_quake(body, scene, now_micros),
+        _ => unreachable!("the match above accepts only scene semantics"),
     }
 }
 
@@ -155,14 +281,115 @@ fn apply_init(body: &[u8], scene: &mut Scene) -> Result<Decoded, LucaError> {
     if id.high() == 0xff {
         // Observed handles `01 ff` and `00 ff`: reset every slot of one layer.
         let low = id.low();
-        scene.remove_where(|layer| layer.id.low() == low);
+        scene.init_where(|layer| layer.id.low() == low);
     } else {
-        scene.remove(id);
+        scene.init(id);
     }
     Ok(Decoded::Applied)
 }
 
-fn apply_imageload(body: &[u8], scene: &mut Scene) -> Result<Decoded, LucaError> {
+/// Store an image in the slot selected by its role. A new base replaces the
+/// previous figure and drops its expression overlay; a partial image replaces
+/// the overlay and, when the layer has no figure in the patch's canvas group,
+/// restores the group's default base so a scene that opens with a face patch
+/// still shows the whole character. Loading always makes the layer visible at
+/// full opacity.
+fn set_loaded_image(
+    layer: &mut crate::scene::layer::Layer,
+    image: u16,
+    info: &dyn Fn(u16) -> ImageInfo,
+    allow_base_fill: bool,
+) {
+    let class = info(image);
+    if let Some(count) = class.layers {
+        let mut images = Vec::with_capacity(8);
+        match (class.base, class.second_base) {
+            (Some(base), Some(second)) => {
+                // Two-level base chain draws the outer base, then the inner
+                // base, then the requested image; the layer count is unused.
+                images.push(second);
+                images.push(base);
+                images.push(image);
+            }
+            (Some(base), None) => {
+                images.push(base);
+                let main = usize::from(count).clamp(1, 6);
+                push_consecutive(&mut images, image, main);
+            }
+            (None, _) => {
+                let main = usize::from(count).clamp(1, 6);
+                push_consecutive(&mut images, image, main);
+            }
+        }
+        layer.sub_images = images;
+        layer.image = Some(image);
+        layer.update_image = None;
+    } else {
+        layer.sub_images.clear();
+        match class.role {
+            ImageRole::Base => {
+                layer.image = Some(image);
+                layer.update_image = None;
+            }
+            ImageRole::Overlay => {
+                if allow_base_fill {
+                    let keep_base = match (layer.image, class.canvas) {
+                        (None, _) => false,
+                        (Some(_), None) => true,
+                        (Some(current), Some(canvas)) => match info(current).canvas {
+                            Some(current_canvas) => current_canvas == canvas,
+                            None => true,
+                        },
+                    };
+                    if !keep_base && let Some(base) = class.default_base {
+                        layer.image = Some(base);
+                    }
+                }
+                layer.update_image = Some(image);
+            }
+        }
+    }
+    layer.visible = true;
+    layer.opacity = 1.0;
+}
+
+fn push_consecutive(images: &mut Vec<u16>, start: u16, count: usize) {
+    for offset in 0..count {
+        let Ok(offset) = u16::try_from(offset) else {
+            break;
+        };
+        let Some(value) = start.checked_add(offset) else {
+            break;
+        };
+        images.push(value);
+    }
+}
+
+/// Restore one active scene layer from a native save record. Image
+/// composition comes from the resource metadata, matching an `IMAGELOAD` of
+/// the same word; the saved geometry and opacity then replace the defaults.
+pub fn restore_layer(
+    scene: &mut Scene,
+    id: LayerId,
+    image: u16,
+    position: [f32; 2],
+    scale: [f32; 2],
+    opacity: f32,
+    info: &dyn Fn(u16) -> ImageInfo,
+) {
+    let layer = scene.entry(id);
+    set_loaded_image(layer, image, info, false);
+    layer.position = position;
+    layer.scale = scale;
+    layer.opacity = opacity;
+    layer.visible = true;
+}
+
+fn apply_imageload(
+    body: &[u8],
+    scene: &mut Scene,
+    info: &dyn Fn(u16) -> ImageInfo,
+) -> Result<Decoded, LucaError> {
     let Some(id) = take_id(body) else {
         return Ok(Decoded::Unrecorded(
             "IMAGELOAD body is shorter than the two-byte handle",
@@ -174,7 +401,7 @@ fn apply_imageload(body: &[u8], scene: &mut Scene) -> Result<Decoded, LucaError>
                 return Ok(Decoded::Unrecorded("IMAGELOAD image word is missing"));
             };
             let layer = scene.entry(id);
-            layer.image = Some(image);
+            set_loaded_image(layer, image, info, false);
             layer.image_tag = None;
             layer.image_tail = None;
             layer.image_trailer = None;
@@ -186,10 +413,30 @@ fn apply_imageload(body: &[u8], scene: &mut Scene) -> Result<Decoded, LucaError>
             };
             let trailer = body[4];
             let layer = scene.entry(id);
-            layer.image = Some(image);
+            set_loaded_image(layer, image, info, false);
             layer.image_tag = None;
             layer.image_tail = None;
             layer.image_trailer = Some(trailer);
+            Ok(Decoded::Applied)
+        }
+        10 => {
+            let (Some(image), Some(tag), Some(x)) = (
+                read_u16(body, 2),
+                read_u16(body, 4),
+                read_f32(body, 6).filter(|value| value.is_finite()),
+            ) else {
+                return Ok(Decoded::Unrecorded("IMAGELOAD short geometry is truncated"));
+            };
+            scene.cancel_tweens(|tween| {
+                tween.layer == Some(id) && tween.property() == crate::scene::tween::Property::Position
+            });
+            let y = scene.entry(id).position[1];
+            let layer = scene.entry(id);
+            set_loaded_image(layer, image, info, false);
+            layer.image_tag = Some(tag);
+            layer.image_tail = None;
+            layer.image_trailer = None;
+            layer.position = [x, y];
             Ok(Decoded::Applied)
         }
         14 | 16 => {
@@ -209,8 +456,17 @@ fn apply_imageload(body: &[u8], scene: &mut Scene) -> Result<Decoded, LucaError>
             } else {
                 None
             };
+            // An explicit position replaces the layer's anchor point, so a
+            // move tween still running on the layer must not pull the freshly
+            // positioned image back to its old path.
+            scene.cancel_tweens(|tween| {
+                tween.layer == Some(id) && tween.property() == crate::scene::tween::Property::Position
+            });
             let layer = scene.entry(id);
-            layer.image = Some(image);
+            // Only the form carrying a character tail identifies a sprite
+            // whose expression patch should bring back the group's default
+            // figure; bare geometry patches belong to effects or full layers.
+            set_loaded_image(layer, image, info, tail.is_some());
             layer.image_tag = Some(tag);
             layer.image_tail = tail;
             layer.image_trailer = None;
@@ -218,12 +474,16 @@ fn apply_imageload(body: &[u8], scene: &mut Scene) -> Result<Decoded, LucaError>
             Ok(Decoded::Applied)
         }
         _ => Ok(Decoded::Unrecorded(
-            "IMAGELOAD operand length is not one of 4, 5, 14, 16",
+            "IMAGELOAD operand length is not one of 4, 5, 10, 14, 16",
         )),
     }
 }
 
-fn apply_imageupdate(body: &[u8], scene: &mut Scene) -> Result<Decoded, LucaError> {
+fn apply_imageupdate(
+    body: &[u8],
+    scene: &mut Scene,
+    info: &dyn Fn(u16) -> ImageInfo,
+) -> Result<Decoded, LucaError> {
     let Some(id) = take_id(body) else {
         return Ok(Decoded::Unrecorded(
             "IMAGEUPDATE body is shorter than the two-byte handle",
@@ -239,7 +499,9 @@ fn apply_imageupdate(body: &[u8], scene: &mut Scene) -> Result<Decoded, LucaErro
     };
     let trailer = if body.len() == 5 { Some(body[4]) } else { None };
     let layer = scene.entry(id);
-    layer.image = Some(image);
+    // Updating the picture also brings the layer back on stage: scripts reuse
+    // a hidden or faded slot with only an IMAGEUPDATE after INIT/FADE.
+    set_loaded_image(layer, image, info, false);
     layer.image_trailer = trailer;
     Ok(Decoded::Applied)
 }
@@ -311,32 +573,61 @@ fn apply_move(
             "MOVE body is shorter than the two-byte handle",
         ));
     };
-    if !matches!(body.len(), 11 | 15) {
-        return Ok(Decoded::Unrecorded(
-            "MOVE operand length is not one of 11, 15",
-        ));
-    }
-    if body.get(2) != Some(&0) {
-        return Ok(Decoded::Unrecorded("MOVE byte 2 is not the recorded zero"));
-    }
-    let Some(_flags) = read_u16(body, 3) else {
-        return Ok(Decoded::Unrecorded("MOVE flags word is missing"));
-    };
-    let Some(ticks) = read_u16(body, 5) else {
-        return Ok(Decoded::Unrecorded("MOVE duration word is missing"));
-    };
-    let Some(x) = read_f32(body, 7).filter(|value| value.is_finite()) else {
-        return Ok(Decoded::Unrecorded("MOVE x is not a finite float"));
+    // Two operand generations are recorded: the spaced form carries a zero
+    // padding byte before the flags word (15/11 bytes), the compact form places
+    // the flags word right after the handle (14/10 bytes).
+    let (ticks, x, y) = match body.len() {
+        11 | 15 => {
+            if body.get(2) != Some(&0) {
+                return Ok(Decoded::Unrecorded("MOVE byte 2 is not the recorded zero"));
+            }
+            let Some(_flags) = read_u16(body, 3) else {
+                return Ok(Decoded::Unrecorded("MOVE flags word is missing"));
+            };
+            let Some(ticks) = read_u16(body, 5) else {
+                return Ok(Decoded::Unrecorded("MOVE duration word is missing"));
+            };
+            let Some(x) = read_f32(body, 7).filter(|value| value.is_finite()) else {
+                return Ok(Decoded::Unrecorded("MOVE x is not a finite float"));
+            };
+            let y = if body.len() == 15 {
+                let Some(y) = read_f32(body, 11).filter(|value| value.is_finite()) else {
+                    return Ok(Decoded::Unrecorded("MOVE y is not a finite float"));
+                };
+                Some(y)
+            } else {
+                None
+            };
+            (ticks, x, y)
+        }
+        10 | 14 => {
+            let Some(_flags) = read_u16(body, 2) else {
+                return Ok(Decoded::Unrecorded("MOVE flags word is missing"));
+            };
+            let Some(ticks) = read_u16(body, 4) else {
+                return Ok(Decoded::Unrecorded("MOVE duration word is missing"));
+            };
+            let Some(x) = read_f32(body, 6).filter(|value| value.is_finite()) else {
+                return Ok(Decoded::Unrecorded("MOVE x is not a finite float"));
+            };
+            let y = if body.len() == 14 {
+                let Some(y) = read_f32(body, 10).filter(|value| value.is_finite()) else {
+                    return Ok(Decoded::Unrecorded("MOVE y is not a finite float"));
+                };
+                Some(y)
+            } else {
+                None
+            };
+            (ticks, x, y)
+        }
+        _ => {
+            return Ok(Decoded::Unrecorded(
+                "MOVE operand length is not one of 10, 11, 14, 15",
+            ));
+        }
     };
     let from = scene.entry(id).position;
-    let to = if body.len() == 15 {
-        let Some(y) = read_f32(body, 11).filter(|value| value.is_finite()) else {
-            return Ok(Decoded::Unrecorded("MOVE y is not a finite float"));
-        };
-        [x, y]
-    } else {
-        [x, from[1]]
-    };
+    let to = [x, y.unwrap_or(from[1])];
     scene.start_tween(Tween::new(
         Some(id),
         TweenKind::Move { from, to },
@@ -510,7 +801,7 @@ fn apply_scale(body: &[u8], scene: &mut Scene, now_micros: u64) -> Result<Decode
             let scale = f32::from(value) / 1000.0;
             (0, [scale, scale])
         }
-        12 | 14 | 18 | 21 => {
+        12 | 14 | 16 | 18 | 21 => {
             let Some(ticks) = read_u16(body, 2) else {
                 return Ok(Decoded::Unrecorded("SCALE duration word is missing"));
             };
@@ -524,7 +815,7 @@ fn apply_scale(body: &[u8], scene: &mut Scene, now_micros: u64) -> Result<Decode
         }
         _ => {
             return Ok(Decoded::Unrecorded(
-                "SCALE operand length is not one of 2, 4, 12, 14, 18, 21",
+                "SCALE operand length is not one of 2, 4, 12, 14, 16, 18, 21",
             ));
         }
     };
@@ -668,6 +959,7 @@ mod tests {
     use super::*;
     use crate::fixtures::{Instr, script as encode_script};
     use crate::script;
+    use crate::vm::exec::{RunOutcome, Vm};
 
     fn words(values: &[u16]) -> Vec<u8> {
         values.iter().flat_map(|value| value.to_le_bytes()).collect()
@@ -763,18 +1055,136 @@ mod tests {
         let order: Vec<LayerId> = scene.render_order().iter().map(|layer| layer.id).collect();
         assert_eq!(order, vec![bg, a, b]);
 
-        // INIT removes one handle; INIT with high byte 0xff clears its group.
+        // INIT resets one handle: hidden, overlay dropped, base retained so a
+        // following patch load can re-show the same figure. INIT with high
+        // byte 0xff resets every slot of its group.
         assert_eq!(apply_one(&mut scene, INIT, &[0x01, 0x00]), Decoded::Applied);
-        assert!(scene.layer(a).is_none());
-        assert!(scene.layer(b).is_some());
+        let layer_a = scene.layer(a).expect("layer a survives INIT");
+        assert!(!layer_a.visible);
+        assert_eq!(layer_a.image, Some(12377));
+        assert_eq!(layer_a.update_image, None);
+        assert!(scene.layer(b).expect("layer b").visible);
         assert_eq!(apply_one(&mut scene, INIT, &[0x01, 0xff]), Decoded::Applied);
-        assert!(scene.layer(b).is_none());
-        assert!(scene.layer(bg).is_some());
+        assert!(!scene.layer(b).expect("layer b survives group INIT").visible);
+        assert!(scene.layer(bg).expect("background layer").visible);
 
         // BASE is a synthetic working hypothesis: handle plus one word.
         assert_eq!(apply_one(&mut scene, BASE, &words(&[0x0000, 7])), Decoded::Applied);
         assert_eq!(scene.layer(bg).expect("background layer").base, Some(7));
-        assert_eq!(scene.len(), 1);
+        assert_eq!(scene.len(), 3);
+    }
+
+    /// A face patch loaded on a layer that still shows another character's
+    /// figure (or has no figure) brings back the default base of its own
+    /// canvas group; once a base of that group is present, later patches keep
+    /// it.
+    #[test]
+    fn overlay_restores_default_base_when_layer_holds_a_foreign_figure() {
+        let id = LayerId::from_bytes(1, 0);
+        let canvas_a = Some([798, 1100, 394, 110]);
+        let canvas_b = Some([767, 1235, 509, 270]);
+        let info = |image: u16| match image {
+            100 => ImageInfo {
+                role: ImageRole::Base,
+                canvas: canvas_b,
+                default_base: None,
+                base: None,
+                second_base: None,
+                layers: None,
+            },
+            200 => ImageInfo {
+                role: ImageRole::Base,
+                canvas: canvas_a,
+                default_base: None,
+                base: None,
+                second_base: None,
+                layers: None,
+            },
+            555 | 777 => ImageInfo {
+                role: ImageRole::Overlay,
+                canvas: canvas_a,
+                default_base: Some(200),
+                base: None,
+                second_base: None,
+                layers: None,
+            },
+            _ => ImageInfo::from_role(ImageRole::Base),
+        };
+        let mut scene = Scene::new();
+        apply_at_with_info(
+            &instr(
+                IMAGELOAD,
+                &imageload_long(id.raw(), 100, 0, 960.0, 270.0, Some(129)),
+            ),
+            &mut scene,
+            0,
+            &info,
+        )
+        .expect("foreign base loads");
+        assert_eq!(scene.layer(id).expect("layer").image, Some(100));
+
+        apply_at_with_info(
+            &instr(
+                IMAGELOAD,
+                &imageload_long(id.raw(), 555, 0, 960.0, 270.0, Some(145)),
+            ),
+            &mut scene,
+            0,
+            &info,
+        )
+        .expect("overlay loads");
+        let layer = scene.layer(id).expect("layer");
+        assert_eq!(layer.image, Some(200), "default base replaces the foreign figure");
+        assert_eq!(layer.update_image, Some(555));
+
+        apply_at_with_info(
+            &instr(IMAGEUPDATE, &words(&[id.raw(), 777])),
+            &mut scene,
+            0,
+            &info,
+        )
+        .expect("overlay updates");
+        let layer = scene.layer(id).expect("layer");
+        assert_eq!(layer.image, Some(200), "compatible base is kept across patches");
+        assert_eq!(layer.update_image, Some(777));
+    }
+
+    /// With a resource-backed role classifier, full-body images replace the
+    /// layer base while partial face patches update the overlay; INIT keeps
+    /// the base so a later patch load restores the visible figure at full
+    /// opacity.
+    #[test]
+    fn base_and_overlay_survive_init_and_restore_visibility() {
+        let mut vm = Vm::with_seed(1);
+        vm.set_image_role(|image| image == 100);
+        let id = LayerId::from_bytes(1, 0);
+        let patch = 555u16;
+        let script_bytes = encode_script(&[
+            Instr::new(IMAGELOAD, 0, imageload_long(id.raw(), 100, 0, 960.0, 270.0, Some(129))),
+            Instr::new(IMAGEUPDATE, 0, words(&[id.raw(), patch])),
+            Instr::new(FADE, 0, [1, 0, 0, 15, 0]),
+            Instr::new(52, 0, vec![0]),
+            Instr::new(INIT, 0, id.raw().to_le_bytes().to_vec()),
+            Instr::new(IMAGELOAD, 0, imageload_long(id.raw(), patch, 0, 960.0, 270.0, Some(129))),
+            Instr::new(INIT, 0, id.raw().to_le_bytes().to_vec()),
+            Instr::new(IMAGEUPDATE, 0, words(&[id.raw(), 777])),
+            Instr::new(25, 0, Vec::new()),
+        ]);
+        let decoded = script::decode(&script_bytes).expect("fixture script decodes");
+        let mut no_loader = |_: &str| Err(LucaError::NotFound);
+        assert!(matches!(
+            vm.run("main", decoded, &mut no_loader).expect("script runs"),
+            RunOutcome::Ended
+        ));
+        let layer = vm.scene().layer(id).expect("character layer exists");
+        assert!(layer.visible);
+        assert_eq!(layer.image, Some(100), "base body retained across INIT");
+        assert_eq!(
+            layer.update_image,
+            Some(777),
+            "IMAGEUPDATE replaces the overlay and restores the hidden layer"
+        );
+        assert_eq!(layer.opacity, 1.0, "IMAGEUPDATE restores full opacity");
     }
 
     /// Operand forms outside the recording are reported, and they leave the
@@ -921,5 +1331,142 @@ mod tests {
         assert_eq!(transition.kind, TransitionKind::Delay);
         assert_eq!(transition.duration_micros, 1_000_000);
         assert_eq!(transition.start_micros, 500);
+    }
+
+    fn move_body(id: u16, ticks: u16, x: f32, y: f32) -> Vec<u8> {
+        let mut body = vec![id as u8, (id >> 8) as u8, 0, 1, 0];
+        body.extend_from_slice(&ticks.to_le_bytes());
+        body.extend_from_slice(&x.to_le_bytes());
+        body.extend_from_slice(&y.to_le_bytes());
+        body
+    }
+
+    /// A position written by a long `IMAGELOAD` replaces a running move tween,
+    /// and removing the layer drops its tweens so a reused handle is not
+    /// dragged along the old path.
+    #[test]
+    fn explicit_position_and_removal_cancel_tweens() {
+        let mut scene = Scene::new();
+        let id = LayerId::from_bytes(1, 0);
+        assert_eq!(
+            apply_at(&instr(MOVE, &move_body(id.raw(), 60, 200.0, 100.0)), &mut scene, 0)
+                .expect("move applies"),
+            Decoded::Applied
+        );
+        assert_eq!(scene.active_tweens(), 1);
+
+        let load = imageload_long(id.raw(), 5, 0, 100.0, 50.0, None);
+        assert_eq!(
+            apply_at(&instr(IMAGELOAD, &load), &mut scene, 0).expect("imageload applies"),
+            Decoded::Applied
+        );
+        scene.sample(500_000);
+        let layer = scene.layer(id).expect("layer exists");
+        assert_eq!(layer.position, [100.0, 50.0]);
+        assert_eq!(scene.active_tweens(), 0);
+
+        // A tween running on a layer must disappear together with the layer.
+        assert_eq!(
+            apply_at(&instr(MOVE, &move_body(id.raw(), 60, 300.0, 150.0)), &mut scene, 0)
+                .expect("move applies"),
+            Decoded::Applied
+        );
+        scene.remove(id);
+        assert_eq!(scene.active_tweens(), 0);
+        let replaced = Layer::new(id);
+        scene.insert(replaced);
+        scene.sample(500_000);
+        let layer = scene.layer(id).expect("layer exists");
+        assert_eq!(layer.position, [0.0, 0.0], "no stale tween touches a new layer");
+    }
+
+    fn compact_move_body(id: u16, ticks: u16, x: f32, y: Option<f32>) -> Vec<u8> {
+        let mut body = id.to_le_bytes().to_vec();
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&ticks.to_le_bytes());
+        body.extend_from_slice(&x.to_le_bytes());
+        if let Some(y) = y {
+            body.extend_from_slice(&y.to_le_bytes());
+        }
+        body
+    }
+
+    /// The compact tween generation omits the padding byte and places the
+    /// flags word right after the handle; both lengths must resolve to the same
+    /// destination as the spaced form.
+    #[test]
+    fn compact_move_shares_the_tween_destination() {
+        let id = LayerId::from_bytes(1, 0);
+        let mut compact_scene = Scene::new();
+        let compact = compact_move_body(id.raw(), 60, 200.0, Some(100.0));
+        assert_eq!(compact.len(), 14);
+        assert_eq!(
+            apply_at(&instr(MOVE, &compact), &mut compact_scene, 0)
+                .expect("compact move applies"),
+            Decoded::Applied
+        );
+        compact_scene.sample(500_000);
+        assert_eq!(compact_scene.layer(id).expect("layer").position, [100.0, 50.0]);
+        compact_scene.sample(1_000_000);
+        assert_eq!(compact_scene.layer(id).expect("layer").position, [200.0, 100.0]);
+
+        // The ten-byte form carries only x and keeps the current y.
+        let mut short_scene = Scene::new();
+        short_scene.entry(id).position = [0.0, 33.0];
+        let short = compact_move_body(id.raw(), 0, 150.0, None);
+        assert_eq!(short.len(), 10);
+        assert_eq!(
+            apply_at(&instr(MOVE, &short), &mut short_scene, 0)
+                .expect("short compact move applies"),
+            Decoded::Applied
+        );
+        short_scene.sample(1);
+        assert_eq!(short_scene.layer(id).expect("layer").position, [150.0, 33.0]);
+    }
+
+    /// A ten-byte long `IMAGELOAD` sets the horizontal anchor point and keeps
+    /// the current vertical one, matching the larger form that carries both.
+    #[test]
+    fn short_imageload_keeps_the_vertical_position() {
+        let mut scene = Scene::new();
+        let id = LayerId::from_bytes(1, 0);
+        let long = imageload_long(id.raw(), 5, 0, 960.0, 270.0, Some(129));
+        assert_eq!(
+            apply_at(&instr(IMAGELOAD, &long), &mut scene, 0).expect("long load applies"),
+            Decoded::Applied
+        );
+        let mut short = id.raw().to_le_bytes().to_vec();
+        short.extend_from_slice(&6u16.to_le_bytes());
+        short.extend_from_slice(&0u16.to_le_bytes());
+        short.extend_from_slice(&100.0f32.to_le_bytes());
+        assert_eq!(short.len(), 10);
+        assert_eq!(
+            apply_at(&instr(IMAGELOAD, &short), &mut scene, 0).expect("short load applies"),
+            Decoded::Applied
+        );
+        let layer = scene.layer(id).expect("layer exists");
+        assert_eq!(layer.position, [100.0, 270.0]);
+        assert_eq!(layer.image, Some(6));
+    }
+
+    /// The sixteen-byte `SCALE` form shares the recorded duration and two-axis
+    /// factors with the neighbouring sizes.
+    #[test]
+    fn sixteen_byte_scale_applies_both_axes() {
+        let mut scene = Scene::new();
+        let id = LayerId::from_bytes(5, 1);
+        let mut body = id.raw().to_le_bytes().to_vec();
+        body.extend_from_slice(&30u16.to_le_bytes());
+        body.extend_from_slice(&1.7f32.to_le_bytes());
+        body.extend_from_slice(&1.7f32.to_le_bytes());
+        body.extend_from_slice(&[0, 0, 0x80, 0x07]);
+        assert_eq!(body.len(), 16);
+        assert_eq!(
+            apply_at(&instr(SCALE, &body), &mut scene, 0).expect("scale applies"),
+            Decoded::Applied
+        );
+        scene.sample(500_000);
+        let scale = scene.layer(id).expect("layer").scale;
+        assert!((scale[0] - 1.7).abs() < 1e-5 && (scale[1] - 1.7).abs() < 1e-5);
     }
 }

@@ -18,8 +18,56 @@ use symphonia::core::probe::Hint;
 
 use crate::error::LucaError;
 
+pub mod catalog;
 pub mod mixer;
 pub mod output;
+
+/// Magic of the wrapped Ogg container: two raw words followed by an Ogg
+/// stream. The wrapper is fifteen bytes in the recorded entries.
+pub const OGGPAK_MAGIC: &[u8; 7] = b"OGGPAK\0";
+/// Bytes before the embedded Ogg stream: magic, rate word and opaque word.
+pub const OGGPAK_HEADER_LEN: usize = 15;
+
+/// Raw words of an `OGGPAK` wrapper.
+///
+/// The first word matches the stream sample rate in the recorded entries; the
+/// second word varies per entry and is kept uninterpreted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OggPakHeader {
+    pub rate_word: u32,
+    pub opaque: u32,
+}
+
+/// Split an audio entry into its optional wrapper header and Ogg stream bytes.
+///
+/// A bare stream is returned with `None`. A prefix that starts like the
+/// wrapper but does not carry the complete magic, length and `OggS` start is
+/// rejected instead of being handed to the decoder as garbage.
+pub fn split_container(bytes: &[u8]) -> Result<(Option<OggPakHeader>, &[u8]), LucaError> {
+    if !bytes.starts_with(OGGPAK_MAGIC) {
+        if bytes.starts_with(b"OGGP") {
+            return Err(LucaError::Invalid(
+                "OGGPAK wrapper magic is truncated".to_string(),
+            ));
+        }
+        return Ok((None, bytes));
+    }
+    if bytes.len() < OGGPAK_HEADER_LEN {
+        return Err(LucaError::Invalid(format!(
+            "OGGPAK wrapper needs {OGGPAK_HEADER_LEN} bytes, got {}",
+            bytes.len()
+        )));
+    }
+    let stream = &bytes[OGGPAK_HEADER_LEN..];
+    if !stream.starts_with(b"OggS") {
+        return Err(LucaError::Invalid(
+            "OGGPAK payload does not start with an Ogg page".to_string(),
+        ));
+    }
+    let rate_word = u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]);
+    let opaque = u32::from_le_bytes([bytes[11], bytes[12], bytes[13], bytes[14]]);
+    Ok((Some(OggPakHeader { rate_word, opaque }), stream))
+}
 
 /// One decoded Ogg Vorbis stream.
 ///
@@ -33,6 +81,7 @@ pub struct Track {
     sample_rate: u32,
     channels: u32,
     total_frames: Option<u64>,
+    container: Option<OggPakHeader>,
 }
 
 impl Track {
@@ -53,6 +102,11 @@ impl Track {
     /// source cannot look ahead and reports `None`.
     pub fn total_frames(&self) -> Option<u64> {
         self.total_frames
+    }
+
+    /// Wrapper header when the stream came from an `OGGPAK` container.
+    pub fn container(&self) -> Option<OggPakHeader> {
+        self.container
     }
 
     fn next_chunk(&mut self) -> Option<Result<Vec<i16>, LucaError>> {
@@ -123,13 +177,17 @@ pub fn open_owned(bytes: Vec<u8>) -> Result<Track, LucaError> {
 /// Open a stream from shared bytes, so a looping track can rebuild its decoder
 /// without copying the entry again.
 pub fn open_shared(bytes: Arc<Vec<u8>>) -> Result<Track, LucaError> {
-    let total = ogg_total_frames(&bytes);
+    let (container, stream) = split_container(&bytes)?;
+    let base = bytes.len() - stream.len();
+    let total = ogg_total_frames(stream);
     let source = SliceSource {
         data: Arc::clone(&bytes),
+        base,
         pos: 0,
     };
     let mut track = open_source(Box::new(source))?;
     track.total_frames = track.total_frames.or(total);
+    track.container = container;
     Ok(track)
 }
 
@@ -175,6 +233,7 @@ pub fn open_source(source: Box<dyn MediaSource>) -> Result<Track, LucaError> {
     Ok(Track {
         format,
         decoder,
+        container: None,
         track_id,
         sample_rate,
         channels,
@@ -211,16 +270,26 @@ fn map_error(error: SymphoniaError) -> LucaError {
 }
 
 /// Whole-buffer source. It reports itself seekable, which nothing in the read
-/// path uses today but precise seeking in phase 3 would need.
+/// path uses today but precise seeking in phase 3 would need. `base` skips a
+/// container prefix while keeping all positions relative to the stream start.
 struct SliceSource {
     data: Arc<Vec<u8>>,
+    base: usize,
     pos: usize,
+}
+
+impl SliceSource {
+    fn len(&self) -> usize {
+        self.data.len() - self.base
+    }
 }
 
 impl Read for SliceSource {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let count = out.len().min(self.data.len() - self.pos);
-        out[..count].copy_from_slice(&self.data[self.pos..self.pos + count]);
+        let available = self.len() - self.pos;
+        let count = out.len().min(available);
+        let start = self.base + self.pos;
+        out[..count].copy_from_slice(&self.data[start..start + count]);
         self.pos += count;
         Ok(count)
     }
@@ -231,10 +300,10 @@ impl Seek for SliceSource {
         let target = match from {
             SeekFrom::Start(offset) => i64::try_from(offset)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset exceeds i64"))?,
-            SeekFrom::End(offset) => self.data.len() as i64 + offset,
+            SeekFrom::End(offset) => self.len() as i64 + offset,
             SeekFrom::Current(offset) => self.pos as i64 + offset,
         };
-        if target < 0 || target as usize > self.data.len() {
+        if target < 0 || target as usize > self.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "seek outside the entry",
@@ -251,7 +320,7 @@ impl MediaSource for SliceSource {
     }
 
     fn byte_len(&self) -> Option<u64> {
-        Some(self.data.len() as u64)
+        Some(self.len() as u64)
     }
 }
 
@@ -260,6 +329,65 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The wrapper header keeps its raw words and moves only the stream start;
+    /// two configurations must produce their own preserved words while a bare
+    /// stream passes through unchanged.
+    #[test]
+    fn wrapped_ogg_container_preserves_words_and_offsets() {
+        use crate::fixtures::oggpak;
+
+        let payload = b"OggS\x00\x02payload";
+        for (rate_word, opaque) in [(44_100u32, 232_574u32), (48_000, 0)] {
+            let wrapped = oggpak(rate_word, opaque, payload);
+            let (header, stream) = split_container(&wrapped).expect("wrapper splits");
+            assert_eq!(
+                header,
+                Some(OggPakHeader {
+                    rate_word,
+                    opaque
+                })
+            );
+            assert_eq!(stream, payload);
+
+            let (bare_header, bare_stream) =
+                split_container(payload).expect("bare stream passes through");
+            assert_eq!(bare_header, None);
+            assert_eq!(bare_stream, payload);
+        }
+
+        assert!(matches!(
+            split_container(b"OGGP"),
+            Err(LucaError::Invalid(_))
+        ));
+        assert!(matches!(
+            split_container(b"OGGPAK\0\x01\x02"),
+            Err(LucaError::Invalid(_))
+        ));
+        let mut bad_payload = oggpak(44_100, 1, b"not-ogg");
+        bad_payload.truncate(OGGPAK_HEADER_LEN + 7);
+        assert!(matches!(
+            split_container(&bad_payload),
+            Err(LucaError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn slice_source_positions_are_relative_to_the_wrapper_prefix() {
+        let mut source = SliceSource {
+            data: Arc::new(b"prefix-OggS-body".to_vec()),
+            base: 7,
+            pos: 0,
+        };
+        assert_eq!(source.len(), 9);
+        let mut out = [0u8; 4];
+        source.read_exact(&mut out).expect("stream bytes");
+        assert_eq!(&out, b"OggS");
+        source.seek(SeekFrom::Start(0)).expect("rewind to stream");
+        let mut all = Vec::new();
+        source.read_to_end(&mut all).expect("whole stream");
+        assert_eq!(all, b"OggS-body");
+    }
 
     /// A stream the package hands out forward-only must decode without a seek.
     /// Seeking a non-seekable source fails the whole track, so a probe that

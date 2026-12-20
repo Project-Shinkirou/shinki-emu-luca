@@ -33,10 +33,15 @@ pub fn frame_micros(frame: u64) -> u64 {
 /// 64. The result does not depend on the standard library's randomly seeded
 /// hasher, the iteration order of any container or the host architecture.
 pub fn frame_hash(canvas: &Canvas) -> u64 {
+    pixels_hash(canvas.width, canvas.height, &canvas.pixels)
+}
+
+/// Same FNV-1a 64 checksum over explicit dimensions and RGBA8 pixels.
+pub fn pixels_hash(width: u32, height: u32, pixels: &[u8]) -> u64 {
     let mut hash = FNV_OFFSET;
-    hash = fnv1a(&canvas.width.to_le_bytes(), hash);
-    hash = fnv1a(&canvas.height.to_le_bytes(), hash);
-    fnv1a(&canvas.pixels, hash)
+    hash = fnv1a(&width.to_le_bytes(), hash);
+    hash = fnv1a(&height.to_le_bytes(), hash);
+    fnv1a(pixels, hash)
 }
 
 fn fnv1a(bytes: &[u8], mut hash: u64) -> u64 {
@@ -129,6 +134,8 @@ mod tests {
             width,
             height,
             pixels,
+            anchor: [0, 0],
+            canvas: None,
         })
     }
 

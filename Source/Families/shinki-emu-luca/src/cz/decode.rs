@@ -18,11 +18,56 @@ use super::palette;
 
 /// A decoded image: `pixels` is RGBA8, top row first, `width * height * 4`
 /// bytes.
+///
+/// `anchor` is the offset from a layer's anchor position to the image's
+/// top-left pixel. Headers that carry a 36-byte placement block
+/// (`tasks/LUCA-SPEC.md` §3.1) define the anchor inside a padded canvas, so
+/// the image hangs at `(left - anchor_x, top - anchor_y)` from the position.
+/// Images without that block use `[0, 0]`: their position is their top-left
+/// corner. The offset is an integer pixel delta; the canvas converts it to its
+/// float geometry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+    pub anchor: [i32; 2],
+    /// Canvas block of a 36-byte header as `[canvas_w, canvas_h]`. Character
+    /// sprites and their expression parts share one canvas; the part is
+    /// smaller than the canvas while the body fills most of its height.
+    pub canvas: Option<[u32; 2]>,
+}
+
+impl Image {
+    /// Whether this image is a full figure/base sprite instead of a patch.
+    ///
+    /// A part that covers less than half of its canvas height is an expression
+    /// overlay; images without a canvas block (backgrounds, CGs) are always
+    /// full images.
+    pub fn is_sprite_base(&self) -> bool {
+        match self.canvas {
+            Some([_, height]) if height > 0 => u64::from(self.height) * 2 >= u64::from(height),
+            _ => true,
+        }
+    }
+}
+
+/// Canvas size from a 36-byte placement block, if present.
+fn canvas_size(header: &CzHeader) -> Option<[u32; 2]> {
+    header
+        .placement
+        .map(|placement| [u32::from(placement.width), u32::from(placement.height)])
+}
+
+/// Offset from the layer anchor position to the image's top-left corner.
+fn anchor_offset(header: &CzHeader) -> [i32; 2] {
+    match header.placement {
+        Some(placement) => [
+            i32::from(placement.left) - i32::from(placement.anchor_x),
+            i32::from(placement.top) - i32::from(placement.anchor_y),
+        ],
+        None => [0, 0],
+    }
 }
 
 /// Largest pixel count a single image may declare.
@@ -149,6 +194,8 @@ fn decode_indexed(header: &CzHeader, body: &[u8], codec: Codec) -> Result<Image,
         width: u32::from(header.width),
         height: u32::from(header.height),
         pixels,
+        anchor: anchor_offset(header),
+        canvas: canvas_size(header),
     })
 }
 
@@ -181,6 +228,8 @@ fn decode_cz0(header: &CzHeader, body: &[u8]) -> Result<Image, LucaError> {
         width: u32::from(header.width),
         height: u32::from(header.height),
         pixels,
+        anchor: anchor_offset(header),
+        canvas: canvas_size(header),
     })
 }
 
@@ -204,6 +253,8 @@ fn decode_cz3(header: &CzHeader, body: &[u8]) -> Result<Image, LucaError> {
         width: u32::from(header.width),
         height: u32::from(header.height),
         pixels: raw,
+        anchor: anchor_offset(header),
+        canvas: canvas_size(header),
     })
 }
 
@@ -232,6 +283,8 @@ fn decode_cz4(header: &CzHeader, body: &[u8]) -> Result<Image, LucaError> {
         width: u32::from(header.width),
         height: u32::from(header.height),
         pixels: out,
+        anchor: anchor_offset(header),
+        canvas: canvas_size(header),
     })
 }
 
