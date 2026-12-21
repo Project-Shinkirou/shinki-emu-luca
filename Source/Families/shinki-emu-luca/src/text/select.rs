@@ -262,216 +262,253 @@ impl SelectMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::select::{SelectItemLayout, SelectLayout, SelectState};
 
-    /// Record 0 advances 8 px (also the fallback), record 1 advances 16 px.
-    fn metrics() -> MetricsTable {
-        let bytes = crate::fixtures::metrics_table(
-            16,
-            &[[0, 8, 0], [0, 16, 0]],
-            &[(u32::from('A') as u16, 0), (0x3042, 1)],
-            &[],
-        );
-        MetricsTable::parse(&bytes).expect("fixture follows the recorded layout")
+    fn select_item(choice: usize, rect: Rect) -> SelectItem {
+        SelectItem {
+            text: format!("choice {choice}"),
+            choice,
+            layout: Layout::default(),
+            rect,
+        }
     }
 
-    fn select(japanese: &str) -> Select {
-        let choices = japanese.matches("$d").count() as u16 + 1;
-        Select {
-            variable: 6001,
-            texts: [japanese.to_string(), String::new(), String::new()],
-            choices,
+    fn stacked_menu(count: usize) -> SelectMenu {
+        SelectMenu {
+            variable: 7,
+            items: (0..count)
+                .map(|choice| {
+                    select_item(
+                        choice,
+                        Rect {
+                            x: 0,
+                            y: (choice as u32) * 20,
+                            width: 100,
+                            height: 20,
+                        },
+                    )
+                })
+                .collect(),
+            focus: 0,
+            chosen: None,
+        }
+    }
+
+    fn layout_item(rect: Rect) -> SelectItemLayout {
+        SelectItemLayout {
+            rect,
+            state: SelectState::Normal,
+            text_x: 0,
+            text_y: 0,
+            text_color: [0, 0, 0],
         }
     }
 
     #[test]
-    fn select_layout_and_hit_test() {
-        let table = metrics();
-        // `AAAA` needs two 8 px cells per line at 20 px, `あああ` one 16 px
-        // glyph per line, so the second item is three lines high.
-        let mut menu = SelectMenu::build(&select("AAAA$d\u{3042}\u{3042}\u{3042}"), &table, 20);
-        assert_eq!(menu.items.len(), 2);
-        assert_eq!(menu.items[0].layout.lines.len(), 2);
-        assert_eq!(menu.items[1].layout.lines.len(), 3);
-        assert_eq!(
-            menu.items[0].rect,
-            Rect::default(),
-            "text layout does not invent item geometry"
-        );
-        assert_eq!(menu.hit_test(5, 1), None);
-        place_rows(&mut menu, 20, 10, 0);
-        let pitch = u32::from(table.line_height());
-        assert_eq!(
-            menu.items[0].rect,
-            Rect { x: 10, y: 0, width: 20, height: 2 * pitch }
-        );
-        assert_eq!(
-            menu.items[1].rect,
-            Rect { x: 10, y: 2 * pitch, width: 20, height: 3 * pitch }
-        );
-        assert_eq!(menu.hit_test(15, 1), Some(0));
-        assert_eq!(menu.hit_test(15, 2 * pitch + 1), Some(1));
-        assert_eq!(menu.hit_test(5, 1), None, "left of the menu is outside");
-        assert_eq!(menu.hit_test(30, 1), None, "right of the menu is outside");
-        assert_eq!(menu.hit_test(15, 5 * pitch), None, "below the last item is outside");
-    }
+    fn rect_contains_uses_half_open_bounds() {
+        let rect = Rect {
+            x: 10,
+            y: 20,
+            width: 5,
+            height: 3,
+        };
+        assert!(rect.contains(10, 20));
+        assert!(rect.contains(14, 22));
+        assert!(!rect.contains(9, 20));
+        assert!(!rect.contains(10, 19));
+        assert!(!rect.contains(15, 20));
+        assert!(!rect.contains(10, 23));
 
-    /// Place test rows in a centred column so input tests exercise the hit
-    /// rectangles an asset-driven layout supplies at runtime.
-    fn place_rows(menu: &mut SelectMenu, width: u16, x: u32, gap: u32) {
-        let mut y = 0u32;
-        for item in &mut menu.items {
-            let height = item
-                .layout
-                .height()
-                .max(u32::from(item.layout.line_height))
-                .max(1);
-            item.rect = Rect {
-                x,
-                y,
-                width: u32::from(width),
-                height,
-            };
-            y = y.saturating_add(height).saturating_add(gap);
-        }
+        let zero_width = Rect {
+            x: 10,
+            y: 20,
+            width: 0,
+            height: 3,
+        };
+        assert!(!zero_width.contains(10, 20));
+        assert!(!zero_width.contains(11, 21));
+
+        let zero_height = Rect {
+            x: 10,
+            y: 20,
+            width: 5,
+            height: 0,
+        };
+        assert!(!zero_height.contains(10, 20));
+        assert!(!zero_height.contains(11, 21));
+        assert!(!Rect::default().contains(0, 0));
     }
 
     #[test]
-    fn select_inputs_converge() {
-        let table = metrics();
-        let source = select("AAAA$d\u{3042}\u{3042}$dAB");
-        // Down from the initial focus 0 and Up wrapping from 0 reach every
-        // item in this three-choice menu.
-        for target in 0..3usize {
-            let mut keyboard = SelectMenu::build(&source, &table, 40);
-            place_rows(&mut keyboard, 40, 10, 0);
-            let moves: Vec<SelectInput> = if target == 2 {
-                vec![SelectInput::Key(SelectKey::Up)]
-            } else {
-                std::iter::repeat_n(SelectInput::Key(SelectKey::Down), target).collect()
-            };
-            for input in moves {
-                let outcome = keyboard.handle(input);
-                assert!(matches!(outcome, SelectOutcome::Focus(_)));
-            }
-            let outcome = keyboard.handle(SelectInput::Key(SelectKey::Confirm));
-            assert_eq!(outcome, SelectOutcome::Chosen(target));
+    fn select_layout_hit_rounds_and_rejects_invalid_points() {
+        let layout = SelectLayout {
+            items: vec![
+                layout_item(Rect {
+                    x: 10,
+                    y: 20,
+                    width: 5,
+                    height: 5,
+                }),
+                layout_item(Rect {
+                    x: 12,
+                    y: 22,
+                    width: 10,
+                    height: 10,
+                }),
+            ],
+        };
 
-            let (x, y) = keyboard.items[target].rect.center();
-            let mut mouse = SelectMenu::build(&source, &table, 40);
-            place_rows(&mut mouse, 40, 10, 0);
-            assert_eq!(
-                mouse.handle(SelectInput::MouseClick { x, y }),
-                SelectOutcome::Chosen(target)
-            );
+        assert_eq!(layout.hit(10.0, 20.0), Some(0));
+        assert_eq!(layout.hit(9.5, 20.0), Some(0));
+        assert_eq!(layout.hit(9.4, 20.0), None);
+        assert_eq!(layout.hit(10.0, 19.5), Some(0));
+        assert_eq!(layout.hit(10.0, 19.4), None);
+        // Both rectangles match (12, 22); the first item in order wins.
+        assert_eq!(layout.hit(12.0, 22.0), Some(0));
+        assert_eq!(layout.hit(14.4, 24.0), Some(0));
+        // 14.5 rounds to 15, which is outside item 0 and inside item 1.
+        assert_eq!(layout.hit(14.5, 24.0), Some(1));
+        assert_eq!(layout.hit(14.5, 20.0), None);
+        assert_eq!(layout.hit(21.4, 31.4), Some(1));
+        assert_eq!(layout.hit(22.0, 31.0), None);
+        assert_eq!(layout.hit(21.0, 32.0), None);
+        assert_eq!(layout.hit(0.0, 0.0), None);
 
-            let mut touch = SelectMenu::build(&source, &table, 40);
-            place_rows(&mut touch, 40, 10, 0);
-            assert_eq!(
-                touch.handle(SelectInput::TouchTap { x, y }),
-                SelectOutcome::Chosen(target)
-            );
-
-            assert_eq!(mouse, keyboard, "mouse click leaves the same menu state");
-            assert_eq!(touch, keyboard, "touch tap leaves the same menu state");
-            assert_eq!(mouse.focus, target);
-            assert_eq!(mouse.chosen, Some(target));
-
-            let mut states: Vec<State> = Vec::new();
-            for menu in [&keyboard, &mouse, &touch] {
-                let mut state = State::default();
-                assert_eq!(menu.commit(&mut state), Some(target));
-                assert_eq!(state.int(source.variable), target as i32);
-                assert_eq!(menu.commit(&mut State::default()), Some(target));
-                states.push(state);
-            }
-            assert_eq!(states[0].ints().collect::<Vec<_>>(), states[1].ints().collect::<Vec<_>>());
-            assert_eq!(states[0].ints().collect::<Vec<_>>(), states[2].ints().collect::<Vec<_>>());
+        for (x, y) in [
+            (f64::NAN, 20.0),
+            (10.0, f64::NAN),
+            (f64::INFINITY, 20.0),
+            (10.0, f64::NEG_INFINITY),
+            (-0.1, 20.0),
+            (10.0, -0.1),
+            (f64::from(u32::MAX) + 1.0, 20.0),
+            (10.0, 5.0e9),
+        ] {
+            assert_eq!(layout.hit(x, y), None, "({x}, {y}) should miss");
         }
 
-        // Cancel keeps the menu open and the focus unchanged.
-        let mut cancel = SelectMenu::build(&source, &table, 40);
-        place_rows(&mut cancel, 40, 10, 0);
-        assert_eq!(
-            cancel.handle(SelectInput::Key(SelectKey::Cancel)),
-            SelectOutcome::Cancelled
-        );
-        assert_eq!(cancel.focus, 0);
-        assert_eq!(cancel.chosen, None);
+        assert_eq!(SelectLayout::default().hit(0.0, 0.0), None);
+    }
 
-        // Input after a choice and clicks outside every item do nothing.
-        let mut menu = SelectMenu::build(&source, &table, 40);
-        assert_eq!(
-            menu.handle(SelectInput::MouseClick { x: 0, y: 10_000 }),
-            SelectOutcome::Ignored
-        );
-        assert_eq!(
-            menu.handle(SelectInput::Key(SelectKey::Confirm)),
-            SelectOutcome::Chosen(0)
-        );
-        assert_eq!(
-            menu.handle(SelectInput::Key(SelectKey::Down)),
-            SelectOutcome::Ignored
-        );
-        assert_eq!(
-            menu.handle(SelectInput::TouchTap { x: 1, y: 1 }),
-            SelectOutcome::Ignored
-        );
-        assert_eq!(menu.chosen, Some(0));
+    #[test]
+    fn select_menu_keyboard_navigation_and_confirm_cancel() {
+        let mut menu = stacked_menu(3);
+
+        assert_eq!(menu.apply(SelectAction::MoveUp), SelectOutcome::Focus(2));
+        assert_eq!(menu.focus, 2);
+        assert_eq!(menu.apply(SelectAction::MoveDown), SelectOutcome::Focus(0));
         assert_eq!(menu.focus, 0);
+        assert_eq!(menu.apply(SelectAction::MoveDown), SelectOutcome::Focus(1));
+        assert_eq!(menu.focus, 1);
+        assert_eq!(menu.apply(SelectAction::MoveUp), SelectOutcome::Focus(0));
+        assert_eq!(menu.focus, 0);
+
+        menu.focus = 1;
+        assert_eq!(menu.apply(SelectAction::Cancel), SelectOutcome::Cancelled);
+        assert_eq!(menu.focus, 1);
+        assert_eq!(menu.chosen, None);
+
+        assert_eq!(menu.apply(SelectAction::Confirm), SelectOutcome::Chosen(1));
+        assert_eq!(menu.focus, 1);
+        assert_eq!(menu.chosen, Some(1));
+
+        let mut clamped = stacked_menu(3);
+        clamped.focus = 99;
+        assert_eq!(clamped.apply(SelectAction::Confirm), SelectOutcome::Chosen(2));
+        assert_eq!(clamped.focus, 99);
+        assert_eq!(clamped.chosen, Some(2));
     }
 
     #[test]
-    fn conditional_choices_hide_and_keep_script_indices() {
-        let table = metrics();
-        let source = select(
-            "\u{81ea}\u{5206}\u{7d39}\u{4ecb}$d[(#6046),]\u{602a}\u{3057}\u{3044}$d[(#6047),]\u{7b11}\u{9854}",
-        );
-        let mut state = State::default();
-        state.set_int(6046, 0);
-        state.set_int(6047, 1);
-
-        let mut menu = SelectMenu::build_with_state(&source, &state, &table, 80, None);
-        assert_eq!(menu.items.len(), 2, "the guarded choice is omitted");
-        assert_eq!(menu.items[0].text, "\u{81ea}\u{5206}\u{7d39}\u{4ecb}");
-        assert_eq!(menu.items[0].choice, 0);
-        assert_eq!(menu.items[1].text, "\u{7b11}\u{9854}");
-        assert_eq!(menu.items[1].choice, 2);
-        assert!(menu.items.iter().all(|item| !item.text.contains("[(")));
-
-        menu.handle(SelectInput::Key(SelectKey::Down));
+    fn select_menu_pointer_hits_first_matching_item_and_ignores_misses() {
+        let mut menu = stacked_menu(3);
+        menu.focus = 2;
         assert_eq!(
-            menu.handle(SelectInput::Key(SelectKey::Confirm)),
+            menu.apply(SelectAction::Pointer { x: 200, y: 25 }),
+            SelectOutcome::Ignored
+        );
+        assert_eq!(menu.focus, 2);
+        assert_eq!(menu.chosen, None);
+
+        assert_eq!(
+            menu.apply(SelectAction::Pointer { x: 100, y: 25 }),
+            SelectOutcome::Ignored
+        );
+        assert_eq!(menu.focus, 2);
+        assert_eq!(menu.chosen, None);
+
+        assert_eq!(
+            menu.apply(SelectAction::Pointer { x: 99, y: 39 }),
             SelectOutcome::Chosen(1)
         );
-        let mut written = State::default();
-        assert_eq!(menu.commit(&mut written), Some(2));
-        assert_eq!(
-            written.int(source.variable),
-            2,
-            "the script index of the remaining choice is written"
-        );
+        assert_eq!(menu.focus, 1);
+        assert_eq!(menu.chosen, Some(1));
 
-        // Hidden choices disappear as the flags are cleared; with every guard
-        // false the menu is empty and ignores input.
-        state.set_int(6046, 1);
-        state.set_int(6047, 0);
-        let menu = SelectMenu::build_with_state(&source, &state, &table, 80, None);
-        assert_eq!(menu.items.len(), 2);
-        assert_eq!(menu.items[1].choice, 1);
-        state.set_int(6046, 0);
-        let mut empty = SelectMenu::build_with_state(&source, &state, &table, 80, None);
-        assert_eq!(empty.items.len(), 1);
-        assert_eq!(empty.handle(SelectInput::Key(SelectKey::Confirm)), SelectOutcome::Chosen(0));
-        assert_eq!(empty.commit(&mut State::default()), Some(0));
+        let mut overlapping = SelectMenu {
+            variable: 7,
+            items: vec![
+                select_item(
+                    0,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: 50,
+                        height: 50,
+                    },
+                ),
+                select_item(
+                    1,
+                    Rect {
+                        x: 10,
+                        y: 10,
+                        width: 50,
+                        height: 50,
+                    },
+                ),
+            ],
+            focus: 0,
+            chosen: None,
+        };
+        assert_eq!(overlapping.hit_test(20, 20), Some(0));
+        assert_eq!(
+            overlapping.apply(SelectAction::Pointer { x: 20, y: 20 }),
+            SelectOutcome::Chosen(0)
+        );
+        assert_eq!(overlapping.focus, 0);
+        assert_eq!(overlapping.chosen, Some(0));
     }
 
     #[test]
-    fn unresolved_guard_keeps_the_choice_visible() {
-        let table = metrics();
-        let source = select("A$d[(@is_RB_example),]B");
-        let menu = SelectMenu::build_with_state(&source, &State::default(), &table, 80, None);
-        assert_eq!(menu.items.len(), 2);
-        assert_eq!(menu.items[1].text, "B");
-        assert_eq!(menu.items[1].choice, 1);
+    fn select_menu_ignores_empty_and_chosen_states() {
+        let actions = [
+            SelectAction::MoveUp,
+            SelectAction::MoveDown,
+            SelectAction::Confirm,
+            SelectAction::Cancel,
+            SelectAction::Pointer { x: 0, y: 0 },
+        ];
+        let mut empty = SelectMenu {
+            variable: 7,
+            items: Vec::new(),
+            focus: 0,
+            chosen: None,
+        };
+        for action in actions {
+            assert_eq!(empty.apply(action), SelectOutcome::Ignored, "{action:?}");
+        }
+        assert_eq!(empty.focus, 0);
+        assert_eq!(empty.chosen, None);
+
+        let mut chosen = stacked_menu(2);
+        chosen.focus = 1;
+        chosen.chosen = Some(0);
+        for action in actions {
+            assert_eq!(chosen.apply(action), SelectOutcome::Ignored, "{action:?}");
+        }
+        assert_eq!(chosen.focus, 1);
+        assert_eq!(chosen.chosen, Some(0));
     }
 }
+
+
+

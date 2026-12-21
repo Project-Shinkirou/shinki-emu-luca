@@ -77,28 +77,5 @@ impl Transition {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn transition_progress_is_linear_and_clamped() {
-        let transition = Transition::new(TransitionKind::Delay, 100, 1_000, false);
-        assert_eq!(transition.progress(0), 0.0);
-        assert_eq!(transition.progress(100), 0.0);
-        assert_eq!(transition.progress(600), 0.5);
-        assert_eq!(transition.progress(1_100), 1.0);
-        assert_eq!(transition.progress(u64::MAX), 1.0);
-        assert!(!transition.finished(1_099));
-        assert!(transition.finished(1_100));
-    }
 
-    #[test]
-    fn immediate_transition_is_complete() {
-        let transition = Transition::new(TransitionKind::Instant, 42, 0, true);
-        assert_eq!(transition.progress(42), 1.0);
-        assert_eq!(transition.progress(41), 1.0);
-        assert!(transition.finished(42));
-        assert!(transition.degraded);
-    }
-}

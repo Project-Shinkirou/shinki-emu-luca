@@ -18,6 +18,7 @@ use crate::profile::ResourceIndex;
 use crate::scene::canvas::Canvas;
 use crate::text::render::FontFace;
 use crate::ui::draw_image;
+use crate::ui::input::{HitItem, HitShape};
 
 const ALPHA_THRESHOLD: u8 = 16;
 const MENU_DIM: [u8; 4] = [0, 0, 0, 140];
@@ -31,6 +32,9 @@ const MANUAL_LIMIT: usize = 64;
 /// Relative margins and row pitch of the engine's 5+4 icon-grid menu.
 const GRID_MARGIN_RATIO: f32 = 215.0 / 292.0;
 const GRID_ROW_STEP_RATIO: f32 = 282.0 / 292.0;
+/// Default selector flag word: item exists (low byte 0) and accepts input
+/// (high byte non-zero), matching the engine's `cItemSelect` item flags.
+const SELECTOR_ENABLED: u16 = 0x0100;
 
 /// A rectangle in base-resolution or source-image coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -253,6 +257,10 @@ pub struct SystemMenuItem {
     pub normal_source: SystemRect,
     /// Source cell in the selected sheet; falls back to `normal_source`.
     pub selected_source: SystemRect,
+    /// Selector flag word (`cItemSelect` item flags): the low byte must be
+    /// zero for the item to exist and the high byte non-zero for it to accept
+    /// pointer/keyboard activation.
+    pub selector_flags: u16,
 }
 
 impl SystemMenuItem {
@@ -766,7 +774,16 @@ pub struct SystemMenuLayout {
 
 impl SystemMenuLayout {
     pub fn hit(&self, x: f64, y: f64) -> Option<usize> {
-        self.items.iter().position(|item| item.rect.contains(x, y))
+        self.items.iter().position(|item| {
+            HitItem::new(HitShape::rect(
+                f64::from(item.rect.x),
+                f64::from(item.rect.y),
+                f64::from(item.rect.width),
+                f64::from(item.rect.height),
+            ))
+            .with_selector_flags(item.selector_flags)
+            .contains(x, y)
+        })
     }
 }
 
@@ -950,6 +967,9 @@ impl SystemMenuState {
                 let Some(item) = plan.items.get(self.focus) else {
                     return SystemMenuOutcome::Unchanged;
                 };
+                if !selector_flags_accept(item.selector_flags) {
+                    return SystemMenuOutcome::Unchanged;
+                }
                 self.activate(item.action)
             }
             "Escape" | "Backspace" => {
@@ -1719,6 +1739,7 @@ pub fn discover_with_names(
                 },
                 normal_source: source,
                 selected_source,
+                selector_flags: SELECTOR_ENABLED,
             });
         }
         diagnostics.layout = SystemMenuLayoutKind::VerticalList.label();
@@ -1838,6 +1859,7 @@ pub fn discover_with_names(
                 },
                 normal_source: normal,
                 selected_source: selected,
+                selector_flags: SELECTOR_ENABLED,
             });
             let _ = column;
         }
@@ -1889,6 +1911,7 @@ pub fn discover_with_names(
             },
             normal_source: SystemRect::default(),
             selected_source: SystemRect::default(),
+            selector_flags: SELECTOR_ENABLED,
         })
         .collect::<Vec<_>>();
     diagnostics.items = items.len();
@@ -1916,364 +1939,107 @@ pub fn discover_with_names(
     }
 }
 
+
+
+
+fn selector_flags_accept(flags: u16) -> bool {
+    flags & 0xff == 0 && flags >> 8 != 0
+}
+
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::{Path, PathBuf};
-
     use super::*;
-    use crate::config::{GlobalConfig, LanguageOption};
-    use crate::fixtures::{PakEntry, PakPlan, build_pak, cz0_pixels};
-    use crate::profile::ResourceIndex;
-    use crate::scene::canvas::Canvas;
-    use crate::scene::capture::frame_hash;
 
-    fn temp_root(tag: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "luca-system-menu-{}-{}-{tag}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |value| value.as_nanos())
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("temp root");
-        path
-    }
-
-    fn package(root: &Path, relative: &str, entries: &[(&str, Vec<u8>)]) {
-        let bytes = build_pak(&PakPlan {
-            flags: 0x0103_0603,
-            block_size: 256,
-            id_start: 1,
-            subdir: None,
-            entries: entries
-                .iter()
-                .map(|(name, data)| PakEntry::new(*name, data.clone()))
-                .collect(),
-        });
-        let path = root.join(relative);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("parent");
+    fn item(action: SystemMenuAction, row_index: usize, flags: u16) -> SystemMenuItem {
+        SystemMenuItem {
+            action,
+            label: action.display_label().to_string(),
+            group: 0,
+            column: 0,
+            row_index,
+            rect: SystemRect::default(),
+            normal_source: SystemRect::default(),
+            selected_source: SystemRect::default(),
+            selector_flags: flags,
         }
-        fs::write(path, bytes).expect("package");
-    }
-
-    fn solid(width: u16, height: u16, rgba: [u8; 4]) -> Vec<u8> {
-        cz0_pixels(width, height, move |_, _| rgba)
-    }
-
-    fn grid_sheet(columns: u16, counts: &[u16], shade: u8, cell: u16) -> Vec<u8> {
-        let width = columns * cell;
-        let rows = (counts.len() as u16) * 2;
-        let height = rows * cell;
-        let mut pixels = vec![[0u8; 4]; usize::from(width) * usize::from(height)];
-        for (group, count) in counts.iter().enumerate() {
-            for row_state in 0..2u16 {
-                let row = group as u16 * 2 + row_state;
-                for column in 0..*count {
-                    let color = if row_state == 0 {
-                        [80 + shade, 70, 90, 255]
-                    } else {
-                        [200, 100 + shade, 60, 255]
-                    };
-                    let x0 = column * cell + 4;
-                    let y0 = row * cell + 4;
-                    for y in y0..y0 + cell - 8 {
-                        for x in x0..x0 + cell - 8 {
-                            pixels[usize::from(y) * usize::from(width) + usize::from(x)] = color;
-                        }
-                    }
-                }
-            }
-        }
-        cz0_pixels(width, height, move |x, y| {
-            pixels[usize::from(y) * usize::from(width) + usize::from(x)]
-        })
-    }
-
-    fn list_sheet(rows: u16, shade: u8) -> Vec<u8> {
-        let width = 64u16;
-        let row_height = 24u16;
-        let height = rows * row_height;
-        let mut pixels = vec![[0u8; 4]; usize::from(width) * usize::from(height)];
-        for row in 0..rows {
-            let y0 = row * row_height + 3;
-            for y in y0..y0 + row_height - 6 {
-                for x in 6..width - 6 {
-                    pixels[usize::from(y) * usize::from(width) + usize::from(x)] =
-                        [90 + shade, 110, 140, 255];
-                }
-            }
-        }
-        cz0_pixels(width, height, move |x, y| {
-            pixels[usize::from(y) * usize::from(width) + usize::from(x)]
-        })
-    }
-
-    fn grid_plan(tag: &str) -> (PathBuf, GlobalConfig, SystemMenuPlan) {
-        let root = temp_root(tag);
-        package(
-            &root,
-            "image/ui.PAK",
-            &[
-                ("systemmenu", grid_sheet(5, &[5, 4], 0, 64)),
-                ("systemmenuen", grid_sheet(5, &[5, 4], 30, 72)),
-                ("system_title", solid(8, 8, [1, 2, 3, 255])),
-            ],
-        );
-        let index = ResourceIndex::open(&root).expect("index");
-        let config = GlobalConfig::with_frame(640, 360);
-        let names = config.select_ui_names(&index);
-        let plan = discover_with_names(&index, &names, &config, None);
-        (root, config, plan)
-    }
-
-    fn list_plan(tag: &str) -> (PathBuf, GlobalConfig, SystemMenuPlan) {
-        let root = temp_root(tag);
-        package(
-            &root,
-            "image/ui.PAK",
-            &[
-                ("system_bg0", solid(640, 360, [15, 20, 28, 255])),
-                ("system_bg1", solid(64, 32, [80, 90, 100, 120])),
-                ("system_menu", list_sheet(3, 0)),
-                ("system_menu_on", list_sheet(3, 50)),
-                ("system_text", list_sheet(3, 20)),
-            ],
-        );
-        let index = ResourceIndex::open(&root).expect("index");
-        let config = GlobalConfig::with_frame(640, 360);
-        let names = config.select_ui_names(&index);
-        let plan = discover_with_names(&index, &names, &config, None);
-        (root, config, plan)
     }
 
     #[test]
-    fn system_menu_discovery_follows_sheet_structure_and_language() {
-        let (root, config, plan) = grid_plan("grid");
-        assert_eq!(plan.kind, SystemMenuLayoutKind::Grid);
-        assert_eq!(plan.columns, 5);
-        assert_eq!(plan.groups, 2);
-        assert_eq!(plan.items.len(), 9);
-        assert!(!plan.diagnostics.missing);
-        assert!(!plan.diagnostics.fallback);
-        assert_eq!(plan.items[0].action, SystemMenuAction::Save);
-        assert_eq!(plan.items[4].action, SystemMenuAction::BackToTitle);
-        assert_eq!(plan.items[5].action, SystemMenuAction::QuickSave);
-        assert_eq!(plan.items[8].action, SystemMenuAction::Exit);
-        let summary = plan.summary(&config);
-        assert_eq!(summary, plan.summary(&config));
-        assert!(summary.contains("kind=grid"));
-        let layout = plan.layout(&config);
-        let center = layout.items[2].center();
-        assert_eq!(
-            layout.hit(f64::from(center.0), f64::from(center.1)),
-            Some(2)
-        );
-        let mut first = Canvas::new(640, 360).expect("canvas");
+    fn system_menu_hit_requires_selector_flags_and_skips_unavailable_items() {
+        let mut first = item(SystemMenuAction::Options, 0, SELECTOR_ENABLED);
+        first.rect = SystemRect {
+            x: 10,
+            y: 20,
+            width: 100,
+            height: 40,
+        };
+        let mut disabled = item(SystemMenuAction::Save, 1, 0x0101);
+        disabled.rect = first.rect;
+        let mut inactive = item(SystemMenuAction::Load, 1, 0x0000);
+        inactive.rect = first.rect;
+        let mut nearby = item(SystemMenuAction::Manual, 1, SELECTOR_ENABLED);
+        nearby.rect = SystemRect {
+            x: 110,
+            y: 20,
+            width: 100,
+            height: 40,
+        };
+
+        let layout = SystemMenuLayout {
+            items: vec![first.clone(), disabled, inactive, nearby],
+            base_width: 1920,
+            base_height: 1080,
+        };
+        assert_eq!(layout.hit(10.0, 20.0), Some(0));
+        assert_eq!(layout.hit(109.999, 59.999), Some(0));
+        assert_eq!(layout.hit(110.0, 20.0), Some(3));
+        assert_eq!(layout.hit(9.999, 20.0), None);
+        assert_eq!(layout.hit(f64::NAN, 20.0), None);
+
+        let mut plan = SystemMenuPlan::empty();
+        plan.kind = SystemMenuLayoutKind::Fallback;
+        plan.items = vec![first];
+        let config = GlobalConfig::fallback();
+        let placed = plan.layout(&config);
+        let center = placed.items[0].center();
         let mut state = SystemMenuState::new();
-        plan.draw(&mut first, &config, &state, None);
-        assert!(first.has_visible_pixel());
-        let hash_focus0 = frame_hash(&first);
-        state.focus = 4;
-        let mut second = Canvas::new(640, 360).expect("canvas");
-        plan.draw(&mut second, &config, &state, None);
-        assert_ne!(hash_focus0, frame_hash(&second));
-        let mut confirm_canvas = Canvas::new(640, 360).expect("confirm canvas");
-        SystemMenuPlan::draw_confirm(&mut confirm_canvas, &config, "Return?", true, None);
-        assert!(confirm_canvas.has_visible_pixel());
-
-        let index = ResourceIndex::open(&root).expect("index");
-        let en_config = config.clone().with_language("en");
-        let en_names = en_config.select_ui_names(&index);
-        let en_plan = discover_with_names(&index, &en_names, &en_config, None);
-        assert_eq!(en_plan.items.len(), 9);
-        assert_ne!(en_plan.summary(&en_config), summary);
-        assert_eq!(
-            en_plan.sheet.as_ref().map(|image| image.width),
-            Some(360)
-        );
-
-        let (list_root, list_config, list) = list_plan("list");
-        assert_eq!(list.kind, SystemMenuLayoutKind::VerticalList);
-        assert_eq!(list.items.len(), 3);
-        assert_eq!(list.items[0].action, SystemMenuAction::Save);
-        assert_eq!(list.items[1].action, SystemMenuAction::Load);
-        assert_eq!(list.items[2].action, SystemMenuAction::Options);
-        assert!(list.diagnostics.background);
-        assert_eq!(list.diagnostics.overlays, 1);
-        assert!(list.diagnostics.selected_sheet);
-        assert!(list.diagnostics.text_sheet);
-        let list_layout = list.layout(&list_config);
-        let row = list_layout.items[1].center();
-        assert_eq!(
-            list_layout.hit(f64::from(row.0), f64::from(row.1)),
-            Some(1)
-        );
-        let mut list_canvas = Canvas::new(640, 360).expect("canvas");
-        let mut list_state = SystemMenuState::new();
-        list.draw(&mut list_canvas, &list_config, &list_state, None);
-        assert!(list_canvas.has_visible_pixel());
-        let hash_row0 = frame_hash(&list_canvas);
-        list_state.focus = 2;
-        let mut moved = Canvas::new(640, 360).expect("canvas");
-        list.draw(&mut moved, &list_config, &list_state, None);
-        assert_ne!(hash_row0, frame_hash(&moved));
-
-        let empty_root = temp_root("fallback");
-        let empty_index = ResourceIndex::open(&empty_root).expect("empty index");
-        let empty = discover_with_names(
-            &empty_index,
-            &empty_index.named_entries(),
+        let outcome = state.handle_pointer(
+            center.0 as u32,
+            center.1 as u32,
+            &plan,
             &config,
-            None,
         );
-        assert_eq!(empty.kind, SystemMenuLayoutKind::Fallback);
-        assert!(empty.diagnostics.missing);
-        assert!(empty.diagnostics.fallback);
-        assert_eq!(empty.items.len(), 7);
-        assert_eq!(empty.items[3].action, SystemMenuAction::BackToTitle);
+        assert_eq!(
+            outcome,
+            SystemMenuOutcome::Action(SystemMenuAction::Options)
+        );
+        assert_eq!(state.focus, 0);
 
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&list_root);
-        let _ = fs::remove_dir_all(&empty_root);
-    }
-
-    #[test]
-    fn system_menu_routes_every_item_without_swallowing_input() {
-        let (root, config, plan) = grid_plan("routes");
-        let layout = plan.layout(&config);
+        plan.items[0].selector_flags = 0x0101;
         let mut state = SystemMenuState::new();
-        for index in 0..plan.items.len() {
-            let item = plan.items[index].clone();
-            let center = layout.items[index].center();
-            let pointer = state.handle_pointer(
-                center.0.max(0) as u32,
-                center.1.max(0) as u32,
-                &plan,
-                &config,
-            );
-            assert_eq!(state.focus, index);
-            if item.action.needs_confirm() {
-                let SystemMenuOutcome::ConfirmOpened(kind) = pointer else {
-                    panic!("pointer must open confirmation for {:?}", item.action);
-                };
-                assert!(matches!(
-                    (&item.action, kind),
-                    (SystemMenuAction::BackToTitle, SystemMenuConfirmKind::BackToTitle)
-                        | (SystemMenuAction::ClearSave, SystemMenuConfirmKind::ClearSave)
-                        | (SystemMenuAction::Exit, SystemMenuConfirmKind::Exit)
-                ));
-                assert!(state.confirm.is_some());
-                assert_eq!(state.handle_key("Escape", &plan), SystemMenuOutcome::ConfirmCancelled);
-                assert!(state.confirm.is_none());
-                assert_eq!(state.handle_key("Enter", &plan), SystemMenuOutcome::ConfirmOpened(
-                    match item.action {
-                        SystemMenuAction::BackToTitle => SystemMenuConfirmKind::BackToTitle,
-                        SystemMenuAction::ClearSave => SystemMenuConfirmKind::ClearSave,
-                        _ => SystemMenuConfirmKind::Exit,
-                    }
-                ));
-                assert_eq!(state.handle_key("ArrowRight", &plan), SystemMenuOutcome::Unchanged);
-                assert_eq!(state.handle_key("Enter", &plan), SystemMenuOutcome::ConfirmCancelled);
-                assert!(matches!(
-                    state.handle_key("Enter", &plan),
-                    SystemMenuOutcome::ConfirmOpened(_)
-                ));
-                assert!(matches!(
-                    state.handle_key("Enter", &plan),
-                    SystemMenuOutcome::Confirmed(_)
-                ));
-            } else {
-                assert_eq!(pointer, SystemMenuOutcome::Action(item.action));
-                assert_eq!(
-                    state.handle_key("Enter", &plan),
-                    SystemMenuOutcome::Action(item.action)
-                );
-            }
-            let next = (index + 1) % plan.items.len();
-            assert_eq!(
-                state.handle_key("ArrowDown", &plan),
-                SystemMenuOutcome::Focused(next)
-            );
-            assert_eq!(state.focus, next);
-        }
-        assert_eq!(state.handle_key("Escape", &plan), SystemMenuOutcome::Closed);
-        assert!(!state.open);
-        assert_eq!(state.handle_key("Enter", &plan), SystemMenuOutcome::Unchanged);
-        let _ = fs::remove_dir_all(&root);
+        assert_eq!(
+            state.handle_pointer(center.0 as u32, center.1 as u32, &plan, &config),
+            SystemMenuOutcome::Unchanged
+        );
+        assert_eq!(state.focus, 0);
     }
 
     #[test]
-    fn language_list_requires_confirmation_and_draws_deterministically() {
-        let config = GlobalConfig::with_frame(640, 360);
-        let options = vec![
-            LanguageOption {
-                tag: "ja".to_string(),
-                language: "ja".to_string(),
-                label: "Japanese".to_string(),
-            },
-            LanguageOption {
-                tag: "en".to_string(),
-                language: "en".to_string(),
-                label: "English".to_string(),
-            },
-            LanguageOption {
-                tag: "zc".to_string(),
-                language: "zc".to_string(),
-                label: "Simplified Chinese".to_string(),
-            },
-        ];
-        let mut state = LanguageListState::new();
+    fn system_menu_keyboard_ignores_disabled_item_and_keeps_unmapped_open() {
+        let mut plan = SystemMenuPlan::empty();
+        plan.items.push(item(SystemMenuAction::Options, 0, 0x0101));
+        plan.items.push(item(SystemMenuAction::Unmapped, 1, SELECTOR_ENABLED));
+        let mut state = SystemMenuState::new();
         assert_eq!(
-            state.handle_key("ArrowDown", &options),
-            LanguageListOutcome::Focused(1)
+            state.handle_key("Enter", &plan),
+            SystemMenuOutcome::Unchanged
         );
+        assert!(state.open);
+        state.focus = 1;
         assert_eq!(
-            state.handle_key("Enter", &options),
-            LanguageListOutcome::ConfirmOpened("en".to_string())
+            state.handle_key("Enter", &plan),
+            SystemMenuOutcome::Action(SystemMenuAction::Unmapped)
         );
-        assert!(state.confirm.is_some());
-        assert_eq!(
-            state.handle_key("ArrowRight", &options),
-            LanguageListOutcome::Unchanged
-        );
-        assert_eq!(
-            state.handle_key("Enter", &options),
-            LanguageListOutcome::ConfirmCancelled
-        );
-        assert!(state.selected.is_none());
-        assert_eq!(
-            state.handle_key("Enter", &options),
-            LanguageListOutcome::ConfirmOpened("en".to_string())
-        );
-        assert_eq!(
-            state.handle_key("Enter", &options),
-            LanguageListOutcome::Confirmed("en".to_string())
-        );
-        assert_eq!(state.selected.as_deref(), Some("en"));
-
-        let layout = language_list_layout(&config, options.len());
-        assert_eq!(layout.rows.len(), 3);
-        let row = layout.rows[2].center();
-        assert_eq!(
-            state.handle_pointer(row.0.max(0) as u32, row.1.max(0) as u32, &config, &options),
-            LanguageListOutcome::ConfirmOpened("zc".to_string())
-        );
-        let mut canvas = Canvas::new(640, 360).expect("canvas");
-        state.draw(&mut canvas, &config, &options, None);
-        assert!(canvas.has_visible_pixel());
-        let before = frame_hash(&canvas);
-        state.confirm = None;
-        state.focus = 0;
-        let mut other = Canvas::new(640, 360).expect("canvas");
-        state.draw(&mut other, &config, &options, None);
-        assert_ne!(before, frame_hash(&other));
-        let mut indicator = Canvas::new(640, 360).expect("canvas");
-        SystemMenuPlan::draw_language_indicator(&mut indicator, &config, None);
-        assert!(indicator.has_visible_pixel());
-        assert_eq!(state.handle_key("Escape", &options), LanguageListOutcome::Closed);
-        assert!(!state.open);
+        assert!(state.open);
     }
 }

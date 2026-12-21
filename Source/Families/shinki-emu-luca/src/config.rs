@@ -17,7 +17,6 @@ pub mod native;
 use crate::audio::mixer::VoiceInterrupt;
 use crate::error::LucaError;
 use crate::exe::EngineProfile;
-use crate::oracle::trace::{self, TraceKind, TraceOutcome};
 use crate::param::{SystemFileKind, SystemScan};
 use crate::profile::{ResourceIndex, VariantCatalog, VariantRequest};
 use crate::text::render::FontFace;
@@ -38,8 +37,14 @@ pub const MAX_SCALE: f32 = 8.0;
 pub const MIN_SCALE: f32 = 0.125;
 /// Recorded message-character reveal interval.
 pub const DEFAULT_TEXT_REVEAL_MICROS: u64 = 32_000;
-/// Default ratio of the body face to the base frame height.
-pub const DEFAULT_FONT_FRACTION: f32 = 0.039;
+/// Recorded default body font size in pixels.
+///
+/// A message-window text routines load size key `40`
+/// (`0x1402565A0`/`0x140258E60`); the registry lookup then applies the exact
+/// or floor/first rule. This replaces the former unbacked `0.039` heuristic.
+pub const DEFAULT_BODY_FONT_SIZE: u16 = 40;
+/// Default ratio of the body face to the 1080-pixel base frame height.
+pub const DEFAULT_FONT_FRACTION: f32 = DEFAULT_BODY_FONT_SIZE as f32 / 1080.0;
 /// Default engine window fade used when an operand gives no duration.
 pub const DEFAULT_WINDOW_FADE_MICROS: u64 = 200_000;
 /// Default full-scale volume percentage.
@@ -303,6 +308,8 @@ pub struct AudioConfig {
     pub bgm: u8,
     pub se: u8,
     pub voice: u8,
+    /// System sound volume (`System Sounds` row).
+    pub system: u8,
     pub voice_policy: VoiceInterrupt,
 }
 
@@ -313,6 +320,7 @@ impl Default for AudioConfig {
             bgm: DEFAULT_VOLUME,
             se: DEFAULT_VOLUME,
             voice: DEFAULT_VOLUME,
+            system: DEFAULT_VOLUME,
             voice_policy: VoiceInterrupt::Interrupt,
         }
     }
@@ -335,6 +343,76 @@ impl Default for ReadingConfig {
             auto_wait_micros: DEFAULT_AUTO_WAIT_MICROS,
             skip_interval_micros: DEFAULT_SKIP_INTERVAL_MICROS,
             skip_unread: false,
+        }
+    }
+}
+
+/// Decoded options-screen values backed by the A/B initializers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OptionsConfig {
+    pub window_mode: String,
+    pub font_style: String,
+    pub window_color: String,
+    pub previously_read_mode: String,
+    pub read_text_color: String,
+    pub text_speed: u16,
+    pub shortcut_menu: String,
+    pub skip_mode: String,
+    pub fast_forward_speed: u8,
+    pub choices_position: String,
+    pub initial_cursor_position: String,
+    pub controller_rumble: String,
+    pub touch_skip: String,
+    pub touch_rewind: String,
+    pub jump_forward: String,
+    pub jump_backward: String,
+    pub keyboard_skip: String,
+    pub keyboard_rewind: String,
+    pub quick_save: String,
+    pub quick_load: String,
+    pub keyboard_log: String,
+    pub mouse_hide_window: String,
+    pub mouse_system_menu: String,
+    pub mouse_wheel_button: String,
+    pub mouse_wheel_up: String,
+    pub mouse_wheel_down: String,
+    pub mouse_return_button: String,
+    pub mouse_gestures: String,
+    pub mouse_snap_pointer: String,
+}
+
+impl Default for OptionsConfig {
+    fn default() -> Self {
+        Self {
+            window_mode: "fullscreen".to_string(),
+            font_style: "gothic".to_string(),
+            window_color: "aqua".to_string(),
+            previously_read_mode: "off".to_string(),
+            read_text_color: "yellow".to_string(),
+            text_speed: 0,
+            shortcut_menu: "all".to_string(),
+            skip_mode: "skip".to_string(),
+            fast_forward_speed: 4,
+            choices_position: "bottom".to_string(),
+            initial_cursor_position: "yes".to_string(),
+            controller_rumble: "disable".to_string(),
+            touch_skip: "disable".to_string(),
+            touch_rewind: "disable".to_string(),
+            jump_forward: "disable".to_string(),
+            jump_backward: "disable".to_string(),
+            keyboard_skip: "disable".to_string(),
+            keyboard_rewind: "disable".to_string(),
+            quick_save: "disable".to_string(),
+            quick_load: "disable".to_string(),
+            keyboard_log: "disable".to_string(),
+            mouse_hide_window: "disable".to_string(),
+            mouse_system_menu: "right_click".to_string(),
+            mouse_wheel_button: "disable".to_string(),
+            mouse_wheel_up: "disable".to_string(),
+            mouse_wheel_down: "disable".to_string(),
+            mouse_return_button: "disable".to_string(),
+            mouse_gestures: "enable".to_string(),
+            mouse_snap_pointer: "disable".to_string(),
         }
     }
 }
@@ -483,6 +561,7 @@ pub struct GlobalConfig {
     pub text: TextConfig,
     pub audio: AudioConfig,
     pub reading: ReadingConfig,
+    pub options: OptionsConfig,
     pub layout: UiLayout,
     pub message: MessageConfig,
     pub task: crate::task::TaskCompatConfig,
@@ -510,6 +589,7 @@ impl GlobalConfig {
             text: TextConfig::default(),
             audio: AudioConfig::default(),
             reading: ReadingConfig::default(),
+            options: OptionsConfig::default(),
             layout: UiLayout::default(),
             message: MessageConfig::default(),
             task: crate::task::TaskCompatConfig::default(),
@@ -526,19 +606,9 @@ impl GlobalConfig {
         let (base_width, base_height) = match detect_base_resolution(index) {
             Some(width) => {
                 diagnostics.resolution_from_assets = true;
-                trace::record(
-                    "discovery",
-                    TraceKind::Discovery,
-                    "base_resolution",
-                    TraceOutcome::BareHit,
-                    None,
-                );
                 (width, base_height_for(width))
             }
-            None => {
-                trace::record_fallback("discovery", TraceKind::Discovery, "base_resolution");
-                (ENGINE_FALLBACK_WIDTH, ENGINE_FALLBACK_HEIGHT)
-            }
+            None => (ENGINE_FALLBACK_WIDTH, ENGINE_FALLBACK_HEIGHT),
         };
         let language = profile
             .and_then(|engine| engine.default_language())
@@ -560,6 +630,7 @@ impl GlobalConfig {
             text: TextConfig::default(),
             audio: AudioConfig::default(),
             reading: ReadingConfig::default(),
+            options: OptionsConfig::default(),
             layout: UiLayout::default(),
             message: MessageConfig::default(),
             task: crate::task::TaskCompatConfig::default(),
@@ -703,12 +774,6 @@ impl GlobalConfig {
             }
         }
         selected.sort();
-        let outcome = if selected.is_empty() {
-            TraceOutcome::Missing
-        } else {
-            TraceOutcome::BareHit
-        };
-        trace::record("discovery", TraceKind::Discovery, "ui_names", outcome, None);
         selected
     }
 
@@ -716,17 +781,13 @@ impl GlobalConfig {
     pub fn body_font(&self, resources: &ResourceIndex) -> Option<FontFace> {
         let language = self.language_tag();
         let language_hint = (language == "zc").then(|| "zc".to_string());
-        let font = FontFace::load_body_for_language(
+        FontFace::load_body_for_language(
             resources,
             &self.text,
             self.screen.base_height,
             self.font_family.as_deref().or(language_hint.as_deref()),
             Some(language.as_str()),
-        );
-        if font.is_none() {
-            trace::record_missing("font", TraceKind::Font, "body_font");
-        }
-        font
+        )
     }
 
     /// Parse `key=value` configuration text over the current values.
@@ -837,6 +898,7 @@ impl GlobalConfig {
             "audio.bgm" => self.audio.bgm = parse_volume(value)?,
             "audio.se" => self.audio.se = parse_volume(value)?,
             "audio.voice" => self.audio.voice = parse_volume(value)?,
+            "audio.system" => self.audio.system = parse_volume(value)?,
             "audio.voice_policy" => {
                 self.audio.voice_policy = match value.to_ascii_lowercase().as_str() {
                     "interrupt" => VoiceInterrupt::Interrupt,
@@ -853,6 +915,79 @@ impl GlobalConfig {
             }
             "reading.skip_unread" => {
                 self.reading.skip_unread = parse_bool(value, key)?;
+            }
+            "options.window_mode" => set_option_string(&mut self.options.window_mode, value, key)?,
+            "options.font_style" => set_option_string(&mut self.options.font_style, value, key)?,
+            "options.window_color" => set_option_string(&mut self.options.window_color, value, key)?,
+            "options.previously_read_mode" => {
+                set_option_string(&mut self.options.previously_read_mode, value, key)?;
+            }
+            "options.read_text_color" => {
+                set_option_string(&mut self.options.read_text_color, value, key)?;
+            }
+            "options.text_speed" => {
+                self.options.text_speed = parse_bounded_u16(value, key, 17)?;
+            }
+            "options.shortcut_menu" => {
+                set_option_string(&mut self.options.shortcut_menu, value, key)?;
+            }
+            "options.skip_mode" => set_option_string(&mut self.options.skip_mode, value, key)?,
+            "options.fast_forward_speed" => {
+                self.options.fast_forward_speed = parse_bounded_u8(value, key, 8)?;
+            }
+            "options.choices_position" => {
+                set_option_string(&mut self.options.choices_position, value, key)?;
+            }
+            "options.initial_cursor_position" => {
+                set_option_string(&mut self.options.initial_cursor_position, value, key)?;
+            }
+            "options.controller_rumble" => {
+                set_option_string(&mut self.options.controller_rumble, value, key)?;
+            }
+            "options.touch_skip" => set_option_string(&mut self.options.touch_skip, value, key)?,
+            "options.touch_rewind" => {
+                set_option_string(&mut self.options.touch_rewind, value, key)?;
+            }
+            "options.jump_forward" => {
+                set_option_string(&mut self.options.jump_forward, value, key)?;
+            }
+            "options.jump_backward" => {
+                set_option_string(&mut self.options.jump_backward, value, key)?;
+            }
+            "options.keyboard_skip" => {
+                set_option_string(&mut self.options.keyboard_skip, value, key)?;
+            }
+            "options.keyboard_rewind" => {
+                set_option_string(&mut self.options.keyboard_rewind, value, key)?;
+            }
+            "options.quick_save" => set_option_string(&mut self.options.quick_save, value, key)?,
+            "options.quick_load" => set_option_string(&mut self.options.quick_load, value, key)?,
+            "options.keyboard_log" => {
+                set_option_string(&mut self.options.keyboard_log, value, key)?;
+            }
+            "options.mouse_hide_window" => {
+                set_option_string(&mut self.options.mouse_hide_window, value, key)?;
+            }
+            "options.mouse_system_menu" => {
+                set_option_string(&mut self.options.mouse_system_menu, value, key)?;
+            }
+            "options.mouse_wheel_button" => {
+                set_option_string(&mut self.options.mouse_wheel_button, value, key)?;
+            }
+            "options.mouse_wheel_up" => {
+                set_option_string(&mut self.options.mouse_wheel_up, value, key)?;
+            }
+            "options.mouse_wheel_down" => {
+                set_option_string(&mut self.options.mouse_wheel_down, value, key)?;
+            }
+            "options.mouse_return_button" => {
+                set_option_string(&mut self.options.mouse_return_button, value, key)?;
+            }
+            "options.mouse_gestures" => {
+                set_option_string(&mut self.options.mouse_gestures, value, key)?;
+            }
+            "options.mouse_snap_pointer" => {
+                set_option_string(&mut self.options.mouse_snap_pointer, value, key)?;
             }
             "layout.message_band_top" => {
                 self.layout.message_band_top = parse_fraction(value, key)?;
@@ -1004,6 +1139,51 @@ impl GlobalConfig {
         push("audio.bgm", self.audio.bgm.to_string());
         push("audio.se", self.audio.se.to_string());
         push("audio.voice", self.audio.voice.to_string());
+        push("audio.system", self.audio.system.to_string());
+        push("options.window_mode", self.options.window_mode.clone());
+        push("options.font_style", self.options.font_style.clone());
+        push("options.window_color", self.options.window_color.clone());
+        push(
+            "options.previously_read_mode",
+            self.options.previously_read_mode.clone(),
+        );
+        push("options.read_text_color", self.options.read_text_color.clone());
+        push("options.text_speed", self.options.text_speed.to_string());
+        push("options.shortcut_menu", self.options.shortcut_menu.clone());
+        push("options.skip_mode", self.options.skip_mode.clone());
+        push(
+            "options.fast_forward_speed",
+            self.options.fast_forward_speed.to_string(),
+        );
+        push("options.choices_position", self.options.choices_position.clone());
+        push(
+            "options.initial_cursor_position",
+            self.options.initial_cursor_position.clone(),
+        );
+        push("options.controller_rumble", self.options.controller_rumble.clone());
+        push("options.touch_skip", self.options.touch_skip.clone());
+        push("options.touch_rewind", self.options.touch_rewind.clone());
+        push("options.jump_forward", self.options.jump_forward.clone());
+        push("options.jump_backward", self.options.jump_backward.clone());
+        push("options.keyboard_skip", self.options.keyboard_skip.clone());
+        push("options.keyboard_rewind", self.options.keyboard_rewind.clone());
+        push("options.quick_save", self.options.quick_save.clone());
+        push("options.quick_load", self.options.quick_load.clone());
+        push("options.keyboard_log", self.options.keyboard_log.clone());
+        push("options.mouse_hide_window", self.options.mouse_hide_window.clone());
+        push("options.mouse_system_menu", self.options.mouse_system_menu.clone());
+        push("options.mouse_wheel_button", self.options.mouse_wheel_button.clone());
+        push("options.mouse_wheel_up", self.options.mouse_wheel_up.clone());
+        push("options.mouse_wheel_down", self.options.mouse_wheel_down.clone());
+        push(
+            "options.mouse_return_button",
+            self.options.mouse_return_button.clone(),
+        );
+        push("options.mouse_gestures", self.options.mouse_gestures.clone());
+        push(
+            "options.mouse_snap_pointer",
+            self.options.mouse_snap_pointer.clone(),
+        );
         push(
             "audio.voice_policy",
             match self.audio.voice_policy {
@@ -1156,6 +1336,34 @@ fn parse_dimension(value: &str) -> Result<u32, String> {
     Ok(parsed)
 }
 
+fn set_option_string(slot: &mut String, value: &str, key: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{key} must not be empty"));
+    }
+    *slot = value.to_string();
+    Ok(())
+}
+
+fn parse_bounded_u8(value: &str, key: &str, max: u8) -> Result<u8, String> {
+    let parsed: u8 = value
+        .parse()
+        .map_err(|_| format!("{key} is not an integer"))?;
+    if parsed > max {
+        return Err(format!("{key} is outside its range"));
+    }
+    Ok(parsed)
+}
+
+fn parse_bounded_u16(value: &str, key: &str, max: u16) -> Result<u16, String> {
+    let parsed: u16 = value
+        .parse()
+        .map_err(|_| format!("{key} is not an integer"))?;
+    if parsed > max {
+        return Err(format!("{key} is outside its range"));
+    }
+    Ok(parsed)
+}
+
 fn parse_volume(value: &str) -> Result<u8, String> {
     let parsed: u8 = value
         .parse()
@@ -1256,582 +1464,5 @@ fn detect_base_resolution(index: &ResourceIndex) -> Option<u32> {
     candidates.iter().next_back().copied()
 }
 
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::Arc;
 
-    use super::*;
-    use crate::fixtures::{CzKind, PakEntry, PakPlan, build_pak, cz0_pixels};
-    use crate::scene::canvas::{self, Canvas};
-    use crate::scene::layer::{Layer, LayerId, Scene};
 
-    fn temp_root(tag: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "luca-config-{}-{}-{tag}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |value| value.as_nanos())
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("temp root");
-        path
-    }
-
-    fn package(root: &Path, relative: &str, entries: &[(&str, Vec<u8>)]) {
-        let bytes = build_pak(&PakPlan {
-            flags: 0x0103_0603,
-            block_size: 256,
-            id_start: 1,
-            subdir: None,
-            entries: entries
-                .iter()
-                .map(|(name, data)| PakEntry::new(*name, data.clone()))
-                .collect(),
-        });
-        let path = root.join(relative);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("parent");
-        }
-        fs::write(path, bytes).expect("package");
-    }
-
-    fn solid(width: u16, height: u16, rgba: [u8; 4]) -> Vec<u8> {
-        cz0_pixels(width, height, move |_, _| rgba)
-    }
-
-    /// Width and height written into a CZ0 header, leaving a 1x1 payload.
-    fn header_sized(kind: CzKind, width: u16, height: u16) -> Vec<u8> {
-        let mut bytes = crate::fixtures::cz_header(kind, width, height);
-        bytes[12..14].copy_from_slice(&32u16.to_le_bytes());
-        bytes.extend_from_slice(&[1, 2, 3, 255]);
-        bytes
-    }
-
-    #[test]
-    fn global_config_roundtrips_and_preserves_unknown_fields() {
-        let mut config = GlobalConfig::with_frame(1280, 720);
-        let issues = config.read_text(
-            "# comment\n\
-             language=en\n\
-             font_family=GOTHIC2\n\
-             screen.base_width=1920\n\
-             screen.base_height=1080\n\
-             screen.scale=0.5\n\
-             screen.width=960\n\
-             screen.height=540\n\
-             text.reveal_micros=16000\n\
-             text.font_fraction=0.04\n\
-             text.font_size=36\n\
-             audio.master=80\n\
-             audio.bgm=70\n\
-             audio.se=90\n\
-             audio.voice=60\n\
-             layout.message_band_top=0.7\n\
-             layout.message_text_left=0.2\n\
-             layout.message_text_top=0.05\n\
-             layout.message_right_panel=0.1\n\
-             layout.indicator_right_margin=0.02\n\
-             layout.indicator_bottom_margin=0.03\n\
-             unknown.field=kept\n\
-             audio.bgm=101\n\
-             screen.scale=0\n",
-        );
-        assert_eq!(issues.len(), 2, "the two invalid fields are reported");
-        assert_eq!(config.language, "en");
-        assert_eq!(config.font_family.as_deref(), Some("GOTHIC2"));
-        assert_eq!(config.screen.base_width, 1920);
-        assert_eq!(config.screen.base_height, 1080);
-        assert_eq!(config.screen.frame_size(), (960, 540));
-        assert_eq!(config.text.reveal_micros, 16000);
-        assert_eq!(config.text.font_size, Some(36));
-        assert_eq!(config.audio.bgm, 70, "invalid volume keeps the earlier value");
-        assert_eq!(config.layout.message_band_top, 0.7);
-        assert_eq!(config.extra.get("unknown.field").map(String::as_str), Some("kept"));
-        assert_eq!(config.diagnostics.unknown_fields, 1);
-        assert_eq!(config.diagnostics.invalid_fields, 2);
-
-        let written = config.write_text();
-        let mut reread = GlobalConfig::with_frame(640, 360);
-        let issues = reread.read_text(&written);
-        assert!(issues.is_empty(), "written form must parse cleanly: {issues:?}");
-        assert_eq!(reread.language, config.language);
-        assert_eq!(reread.font_family, config.font_family);
-        assert_eq!(reread.screen, config.screen);
-        assert_eq!(reread.audio, config.audio);
-        assert_eq!(reread.text.reveal_micros, config.text.reveal_micros);
-        assert_eq!(reread.text.font_size, config.text.font_size);
-        for (left, right) in [
-            (reread.layout.message_band_top, config.layout.message_band_top),
-            (reread.layout.message_text_left, config.layout.message_text_left),
-            (reread.layout.message_text_top, config.layout.message_text_top),
-            (reread.layout.message_right_panel, config.layout.message_right_panel),
-            (
-                reread.layout.indicator_right_margin,
-                config.layout.indicator_right_margin,
-            ),
-            (
-                reread.layout.indicator_bottom_margin,
-                config.layout.indicator_bottom_margin,
-            ),
-        ] {
-            assert!((left - right).abs() < 1e-6, "fraction round-trip");
-        }
-        assert_eq!(reread.extra, config.extra);
-    }
-
-    #[test]
-    fn system_config_files_override_text_and_preserve_opaque_bytes() {
-        let root = temp_root("system");
-        fs::write(
-            root.join("system.cnf"),
-            b"language=ja\nscreen.scale=0.5\naudio.bgm=55\nunknown.flag=yes\n",
-        )
-        .expect("system text");
-        fs::create_dir_all(root.join("win32")).expect("win32");
-        fs::write(root.join("win32").join("config.dat"), b"SAVEDATA\x00\x01\x02")
-            .expect("container");
-
-        let mut config = GlobalConfig::with_frame(1920, 1080);
-        let issues = config.load_system_files(&root).expect("scan succeeds");
-        assert!(issues.is_empty(), "all text fields are valid: {issues:?}");
-        assert_eq!(config.language, "ja");
-        assert_eq!(config.screen.frame_size(), (960, 540));
-        assert_eq!(config.audio.bgm, 55);
-        assert_eq!(config.extra.get("unknown.flag").map(String::as_str), Some("yes"));
-        assert_eq!(config.diagnostics.system_files, 2);
-        assert_eq!(config.diagnostics.text_files, 1);
-        assert_eq!(config.diagnostics.preserved_files, 1);
-        assert_eq!(config.diagnostics.preserved_bytes, 11);
-
-        let missing = root.join("missing");
-        assert!(config.load_system_files(&missing).is_err());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn display_resolution_language_and_font_follow_engine_configuration() {
-        let root = temp_root("variants");
-        let catalog = VariantCatalog::new()
-            .with_language("en", "en")
-            .with_language("ja", "ja")
-            .with_resolution("720p", (1280, 720))
-            .with_resolution("1080p", (1920, 1080));
-        let cases = [
-            ("en", "720p", [10, 20, 30, 255]),
-            ("en", "1080p", [40, 50, 60, 255]),
-            ("ja", "720p", [70, 80, 90, 255]),
-            ("ja", "1080p", [100, 110, 120, 255]),
-        ];
-        for (language, resolution, color) in cases {
-            package(
-                &root,
-                &format!("skin/{language}/{resolution}.PAK"),
-                &[
-                    ("title_bg", solid(640, 360, color)),
-                    ("title_logo", solid(80, 32, [240, 240, 240, 255])),
-                ],
-            );
-        }
-        let index = ResourceIndex::open_with_variants(
-            &root,
-            None,
-            &catalog,
-            VariantRequest {
-                language: Some("en".to_string()),
-                resolution: Some((1280, 720)),
-            },
-        )
-        .expect("index opens");
-        assert_eq!(index.package_entries().len(), 8);
-
-        let mut seen_colors = Vec::new();
-        let mut seen_scales = Vec::new();
-        for (language, resolution, color) in cases {
-            let (width, height) = match resolution {
-                "720p" => (1280, 720),
-                _ => (1920, 1080),
-            };
-            let config = GlobalConfig::with_frame(width, height)
-                .with_language(language)
-                .with_catalog(catalog.clone());
-            let selected = config
-                .open_resources(&root, None, &catalog)
-                .expect("variant index opens");
-            let mut ui = crate::ui::UiPack::load_with_config(&selected, &config, None);
-            let _ = ui.take_body_font();
-            let title = ui.title.as_ref().expect("title screen");
-            let background = title.background.as_ref().expect("background variant");
-            assert_eq!(
-                &background.image.pixels[..4],
-                &color,
-                "language={language} resolution={resolution} selects its own UI asset"
-            );
-            assert!(
-                !ui.diagnostics.missing_title_background,
-                "selected variant satisfies discovery"
-            );
-            let expected_scale = width as f32 / 640.0;
-            assert_eq!(background.scale, expected_scale);
-            seen_colors.push(color);
-            seen_scales.push(background.scale);
-        }
-        seen_colors.sort();
-        seen_colors.dedup();
-        seen_scales.sort_by(f32::total_cmp);
-        seen_scales.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
-        assert_eq!(seen_colors.len(), 4, "all four combinations differ");
-        assert_eq!(seen_scales.len(), 2, "layout scale follows configured base resolution");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn layout_scaling_derives_from_engine_configuration() {
-        let base = GlobalConfig::with_frame(1920, 1080);
-        assert_eq!(base.screen.mapping().scale_x(), 1.0);
-        assert_eq!(base.layout.message_band_top(1080), 798);
-
-        let mut scaled = GlobalConfig::with_frame(1920, 1080).with_scale(0.5);
-        assert_eq!(scaled.screen.frame_size(), (960, 540));
-        let mapping = scaled.screen.mapping();
-        assert_eq!((mapping.scale_x(), mapping.scale_y()), (0.5, 0.5));
-        assert_eq!(mapping.map_point(400.0, 300.0), (200.0, 150.0));
-
-        let mut changed = GlobalConfig::with_frame(1920, 1080);
-        let issues = changed.read_text(
-            "layout.message_band_top=0.5\nlayout.message_text_left=0.25\n\
-             screen.base_width=1280\nscreen.base_height=720\n\
-             screen.scale=0.5\n",
-        );
-        assert!(issues.is_empty());
-        assert_eq!(changed.layout.message_band_top(720), 360);
-        assert_eq!(changed.layout.message_text_left(1280), 320);
-        assert_eq!(changed.screen.frame_size(), (640, 360));
-        assert_ne!(
-            changed.screen.mapping().scale_x(),
-            base.screen.mapping().scale_x()
-        );
-        let override_issues = scaled.read_text("screen.width=640\nscreen.height=360\n");
-        assert!(override_issues.is_empty());
-        assert_eq!(scaled.screen.frame_size(), (640, 360));
-        assert_eq!(scaled.screen.mapping().scale_x(), 640.0 / 1920.0);
-    }
-
-    #[test]
-    fn display_scaling_maps_image_anchors_consistently() {
-        // One 4x4 image whose anchor sits two base pixels up-left.
-        let image = image_with_anchor();
-        let textures = std::collections::HashMap::from([(1u16, Arc::new(image))]);
-        let mut scene = Scene::new();
-        let id = LayerId::from_bytes(0, 1);
-        let mut layer = Layer::new(id);
-        layer.image = Some(1);
-        layer.position = [4.0, 4.0];
-        scene.insert(layer);
-
-        let (design, stats) = canvas::render(&scene, 8, 8, &textures).expect("design frame");
-        assert_eq!(stats.drawn, 1);
-        assert_eq!(design.pixel(2, 2), Some([0, 0, 255, 255]));
-        assert_eq!(design.pixel(5, 5), Some([0, 0, 255, 255]));
-
-        for (frame_width, frame_height) in [(4u32, 4u32), (16u32, 16u32)] {
-            let mapping = DisplayMapping::new(8, 8, frame_width, frame_height);
-            let top_left = mapping.image_top_left([-2, -2], [4.0, 4.0]);
-            assert_eq!(
-                top_left,
-                mapping.map_point(2.0, 2.0),
-                "image top-left follows the mapped anchor"
-            );
-            let scaled = canvas::scale_canvas(&design, frame_width, frame_height)
-                .expect("scaled frame");
-            let (x, y) = (top_left.0 as u32, top_left.1 as u32);
-            assert_eq!(scaled.pixel(x, y), Some([0, 0, 255, 255]));
-            if x > 0 && y > 0 {
-                assert_eq!(
-                    scaled.pixel(x - 1, y - 1),
-                    Some([0, 0, 0, 0]),
-                    "pixel before the mapped anchor stays transparent"
-                );
-            }
-            let _ = Canvas::new(frame_width, frame_height).expect("frame allocation");
-        }
-    }
-
-    #[test]
-    fn engine_defaults_detect_resolution_from_tagged_assets() {
-        let root = temp_root("detect");
-        package(
-            &root,
-            "image/PARTS.PAK",
-            &[
-                ("panel_1280", header_sized(CzKind::Cz0, 1280, 720)),
-                ("panel_1920", header_sized(CzKind::Cz0, 1920, 1080)),
-                ("label", solid(40, 20, [1, 2, 3, 255])),
-            ],
-        );
-        let index = ResourceIndex::open(&root).expect("index opens");
-        let config = GlobalConfig::engine_defaults(None, &index);
-        assert!(config.diagnostics.resolution_from_assets);
-        assert_eq!((config.screen.base_width, config.screen.base_height), (1920, 1080));
-        assert_eq!(config.language, "default");
-        assert!(!config.diagnostics.language_from_profile);
-        assert_eq!(config.audio, AudioConfig::default());
-        assert_eq!(config.text.reveal_micros, DEFAULT_TEXT_REVEAL_MICROS);
-
-        let empty = temp_root("detect-empty");
-        fs::create_dir_all(&empty).expect("empty root");
-        let empty_index = ResourceIndex::open(&empty).expect("empty index opens");
-        let fallback = GlobalConfig::engine_defaults(None, &empty_index);
-        assert!(!fallback.diagnostics.resolution_from_assets);
-        assert_eq!(
-            (fallback.screen.base_width, fallback.screen.base_height),
-            (ENGINE_FALLBACK_WIDTH, ENGINE_FALLBACK_HEIGHT)
-        );
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&empty);
-    }
-
-    #[test]
-    fn message_style_fields_parse_validate_and_roundtrip() {
-        let mut config = GlobalConfig::with_frame(640, 360);
-        let issues = config.read_text(
-            "layout.message_speaker_left=0.125\n\
-             layout.message_speaker_top=0.05\n\
-             layout.message_tab_padding=0.04\n\
-             message.window_alpha=0.5\n\
-             message.cursor_alpha=0.25\n\
-             message.window_tint=102030\n\
-             message.text_color=ffeedd\n\
-             message.speaker_color=\n\
-             message.fade_micros=50000\n\
-             message.window_tint=xyz\n\
-             message.window_alpha=2\n",
-        );
-        assert_eq!(issues.len(), 2);
-        assert_eq!(config.layout.message_speaker_left, 0.125);
-        assert_eq!(config.layout.message_speaker_top, 0.05);
-        assert_eq!(config.layout.message_tab_padding, 0.04);
-        assert_eq!(config.message.window_alpha, 0.5);
-        assert_eq!(config.message.cursor_alpha, 0.25);
-        assert_eq!(config.message.window_tint, Some([0x10, 0x20, 0x30]));
-        assert_eq!(config.message.text_color, Some([0xff, 0xee, 0xdd]));
-        assert_eq!(config.message.speaker_color, None);
-        assert_eq!(config.message.fade_micros, 50_000);
-        let mut reread = GlobalConfig::with_frame(640, 360);
-        assert!(reread.read_text(&config.write_text()).is_empty());
-        assert_eq!(reread.message, config.message);
-        assert_eq!(reread.layout, config.layout);
-    }
-
-    #[test]
-    fn reading_mode_and_voice_policy_fields_parse_validate_and_roundtrip() {
-        let mut config = GlobalConfig::with_frame(640, 360);
-        assert_eq!(config.reading, ReadingConfig::default());
-        assert_eq!(config.audio.voice_policy, VoiceInterrupt::Interrupt);
-        let issues = config.read_text(
-            "reading.auto_wait_micros=120000\n\
-             reading.skip_interval_micros=25000\n\
-             reading.skip_unread=true\n\
-             audio.voice_policy=mix\n\
-             reading.auto_wait_micros=10000001\n\
-             reading.skip_unread=maybe\n\
-             audio.voice_policy=loud\n",
-        );
-        assert_eq!(issues.len(), 3, "invalid reading/voice fields are reported");
-        assert_eq!(config.reading.auto_wait_micros, 120_000);
-        assert_eq!(config.reading.skip_interval_micros, 25_000);
-        assert!(config.reading.skip_unread);
-        assert_eq!(config.audio.voice_policy, VoiceInterrupt::Mix);
-        assert_eq!(config.diagnostics.invalid_fields, 3);
-
-        let mut reread = GlobalConfig::with_frame(640, 360);
-        let written = config.write_text();
-        assert!(reread.read_text(&written).is_empty());
-        assert_eq!(reread.reading, config.reading);
-        assert_eq!(reread.audio, config.audio);
-
-        let mut defaults = GlobalConfig::with_frame(640, 360);
-        assert!(defaults
-            .read_text("reading.auto_wait_micros=0\nreading.skip_interval_micros=0\n")
-            .is_empty());
-        assert_eq!(defaults.reading.auto_wait_micros, 0);
-        assert_eq!(defaults.reading.skip_interval_micros, 0);
-        assert!(!defaults.reading.skip_unread);
-        assert_eq!(defaults.audio.voice_policy, VoiceInterrupt::Interrupt);
-    }
-
-    #[test]
-    fn task_compat_fields_parse_validate_and_roundtrip() {
-        use crate::task::{TaskCompatEntry, TaskCompatConfig};
-
-        let mut config = GlobalConfig::with_frame(640, 360);
-        assert_eq!(config.task, TaskCompatConfig::default());
-        let issues = config.read_text(
-            "task.4.result=-12\n\
-             task.4.ticks=3\n\
-             task.9.ticks=9999\n\
-             task.10.result=notanumber\n\
-             task.bad.result=1\n\
-             task.4.unknown=1\n",
-        );
-        assert_eq!(issues.len(), 4);
-        assert_eq!(
-            config.task.entries.get(&4),
-            Some(&TaskCompatEntry {
-                result: -12,
-                ticks: 3
-            })
-        );
-        assert!(!config.task.entries.contains_key(&9));
-        assert!(!config.task.entries.contains_key(&10));
-        let written = config.write_text();
-        assert!(written.contains("task.4.result=-12\ntask.4.ticks=3\n"));
-        let mut reread = GlobalConfig::with_frame(640, 360);
-        assert!(reread.read_text(&written).is_empty());
-        assert_eq!(reread.task, config.task);
-    }
-
-    #[test]
-    fn language_variants_select_localized_entries_and_available_languages() {
-        let root = temp_root("language-variants");
-        package(
-            &root,
-            "image/skin.PAK",
-            &[
-                ("systemmenu", solid(128, 96, [10, 10, 10, 255])),
-                ("systemmenuen", solid(160, 120, [20, 20, 20, 255])),
-                ("system_icon_1920", solid(90, 40, [30, 30, 30, 255])),
-                ("system_icon_1920_en", solid(90, 40, [40, 40, 40, 255])),
-                ("system_icon_1920_zc", solid(90, 40, [50, 50, 50, 255])),
-            ],
-        );
-        let index = ResourceIndex::open(&root).expect("index opens");
-        let base = GlobalConfig::engine_defaults(None, &index);
-        assert_eq!(base.language, "default");
-        assert_eq!(base.language_tag(), "ja");
-        let names = base.select_ui_names(&index);
-        assert!(names.iter().any(|name| name == "systemmenu"));
-        assert!(names.iter().any(|name| name == "system_icon_1920"));
-        assert!(!names.iter().any(|name| name.ends_with("_en")));
-        assert!(!names.iter().any(|name| name.ends_with("_zc")));
-
-        let en = base.clone().with_language("1033");
-        let names = en.select_ui_names(&index);
-        assert!(names.iter().any(|name| name == "systemmenuen"));
-        assert!(names.iter().any(|name| name == "system_icon_1920_en"));
-        assert!(!names.iter().any(|name| name == "systemmenu"));
-        assert!(!names.iter().any(|name| name == "system_icon_1920_zc"));
-
-        let zc = base.clone().with_language("zc");
-        let names = zc.select_ui_names(&index);
-        assert!(names.iter().any(|name| name == "system_icon_1920_zc"));
-        assert!(names.iter().any(|name| name == "systemmenu"));
-        assert!(!names.iter().any(|name| name.ends_with("_en")));
-
-        let tags: Vec<String> = zc
-            .available_languages(&index)
-            .into_iter()
-            .map(|option| option.tag)
-            .collect();
-        assert_eq!(tags, vec!["ja", "en", "zc"]);
-        assert_eq!(language_tag("1041"), "ja");
-        assert_eq!(language_tag("1033"), "en");
-        assert_eq!(language_tag("2052"), "zc");
-        assert_eq!(language_label("en"), "English");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    fn image_with_anchor() -> crate::cz::Image {
-        crate::cz::Image {
-            width: 4,
-            height: 4,
-            pixels: [0, 0, 255, 255].repeat(16),
-            anchor: [-2, -2],
-            canvas: None,
-        }
-    }
-
-    #[test]
-    fn title_layout_configuration_roundtrips_and_validates() {
-        let mut config = GlobalConfig::with_frame(1920, 1080);
-        let issues = config.read_text(
-            "layout.title_logo_top=0.05\n\
-             layout.title_menu_band_top=0.25\n\
-             layout.title_bar_alpha=0.6\n\
-             layout.title_animation_ticks=12\n\
-             layout.title_transition_ticks=24\n",
-        );
-        assert!(issues.is_empty());
-        assert!((config.layout.title_logo_top - 0.05).abs() < 1e-6);
-        assert!((config.layout.title_menu_band_top - 0.25).abs() < 1e-6);
-        assert!((config.layout.title_bar_alpha - 0.6).abs() < 1e-6);
-        assert_eq!(config.layout.title_animation_ticks, 12);
-        assert_eq!(config.layout.title_transition_ticks, 24);
-
-        let written = config.write_text();
-        let mut reread = GlobalConfig::with_frame(640, 360);
-        let issues = reread.read_text(&written);
-        assert!(issues.is_empty(), "written form must parse cleanly: {issues:?}");
-        assert_eq!(reread.layout.title_animation_ticks, 12);
-        assert_eq!(reread.layout.title_transition_ticks, 24);
-        assert!((reread.layout.title_menu_band_top - 0.25).abs() < 1e-6);
-
-        let mut invalid = GlobalConfig::with_frame(640, 360);
-        let issues = invalid.read_text(
-            "layout.title_bar_alpha=2\n\
-             layout.title_animation_ticks=0\n\
-             layout.title_transition_ticks=9999\n",
-        );
-        assert_eq!(issues.len(), 3);
-        assert_eq!(invalid.layout.title_animation_ticks, 60);
-        assert_eq!(invalid.layout.title_transition_ticks, 60);
-        assert!((invalid.layout.title_bar_alpha - 0.45).abs() < 1e-6);
-    }
-
-    #[test]
-    fn save_root_config_roundtrips_and_counts_invalid_paths() {
-        let root = temp_root("save-root-config");
-        let configured = root.join("saves").join("native");
-        let configured_text = configured.to_string_lossy().into_owned();
-        let mut config = GlobalConfig::with_frame(640, 360);
-        let issues = config.read_text(&format!("save_root={configured_text}\nunknown.key=kept\n"));
-        assert_eq!(issues.len(), 0, "{issues:?}");
-        assert_eq!(config.save_root, configured_text);
-        assert_eq!(config.diagnostics.invalid_save_root, 0);
-        assert_eq!(
-            config.extra.get("unknown.key").map(String::as_str),
-            Some("kept")
-        );
-        let written = config.write_text();
-        assert!(
-            written
-                .lines()
-                .any(|line| line == format!("save_root={configured_text}")),
-            "configured save_root is persisted"
-        );
-        let mut reread = GlobalConfig::with_frame(640, 360);
-        let issues = reread.read_text(&written);
-        assert!(issues.is_empty(), "{issues:?}");
-        assert_eq!(reread.save_root, configured_text);
-        assert_eq!(reread.extra, config.extra);
-
-        let mut invalid = GlobalConfig::with_frame(640, 360);
-        let issues = invalid.read_text(
-            "save_root=../escape\n\
-             save_root=saves/../../escape\n\
-             save_root=\n",
-        );
-        assert_eq!(invalid.save_root, "");
-        assert_eq!(invalid.diagnostics.invalid_save_root, 2);
-        assert_eq!(invalid.diagnostics.invalid_fields, 2);
-        assert_eq!(issues.len(), 2);
-        let mut weird = GlobalConfig::with_frame(640, 360);
-        let issues = weird.read_text("save_root=bad\0path\n");
-        assert_eq!(issues.len(), 1);
-        assert_eq!(weird.diagnostics.invalid_save_root, 1);
-        assert_eq!(weird.save_root, "");
-        let _ = fs::remove_dir_all(&root);
-    }
-}

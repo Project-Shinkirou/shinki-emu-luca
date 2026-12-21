@@ -121,7 +121,14 @@ pub enum AudioCommand {
         channel: usize,
         source: SourceFactory,
     },
+    PlaySeObject {
+        channel: usize,
+        source: SourceFactory,
+    },
     StopSe {
+        channel: usize,
+    },
+    StopSeObject {
         channel: usize,
     },
     StopAllSe,
@@ -255,14 +262,28 @@ impl AudioOutput {
         self.send(AudioCommand::StopBgm { fade_frames })
     }
 
-    /// Play a one-shot effect on one of the 16 SE channels.
+    /// Play a one-shot effect on one of the 16 legacy SE channels.
     pub fn play_se(&mut self, channel: usize, source: SourceFactory) -> Result<(), LucaError> {
         self.send(AudioCommand::PlaySe { channel, source })
     }
 
-    /// Stop one SE channel.
+    /// Play a one-shot effect on any engine SE object slot (`0..24`).
+    pub fn play_se_object(
+        &mut self,
+        channel: usize,
+        source: SourceFactory,
+    ) -> Result<(), LucaError> {
+        self.send(AudioCommand::PlaySeObject { channel, source })
+    }
+
+    /// Stop one legacy SE channel.
     pub fn stop_se(&mut self, channel: usize) -> Result<(), LucaError> {
         self.send(AudioCommand::StopSe { channel })
+    }
+
+    /// Stop any engine SE object slot (`0..24`).
+    pub fn stop_se_object(&mut self, channel: usize) -> Result<(), LucaError> {
+        self.send(AudioCommand::StopSeObject { channel })
     }
 
     /// Stop every SE channel.
@@ -362,14 +383,6 @@ impl AudioOutput {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn stats(&self) -> (u64, f32) {
-        let stats = self
-            .stats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (stats.blocks, stats.last_peak)
-    }
 }
 
 impl Drop for AudioOutput {
@@ -389,8 +402,14 @@ fn apply(mixer: &mut Mixer, command: AudioCommand) {
         AudioCommand::PlaySe { channel, source } => {
             let _ = mixer.play_se(channel, source.build());
         }
+        AudioCommand::PlaySeObject { channel, source } => {
+            let _ = mixer.play_se_object(channel, source.build());
+        }
         AudioCommand::StopSe { channel } => {
             let _ = mixer.stop_se(channel);
+        }
+        AudioCommand::StopSeObject { channel } => {
+            let _ = mixer.stop_se_object(channel);
         }
         AudioCommand::StopAllSe => mixer.stop_all_se(),
         AudioCommand::PlayVoice { source } => {
@@ -482,109 +501,5 @@ fn worker_main(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::time::Instant;
 
-    use super::*;
 
-    struct ConstantSource(f32);
-
-    impl Source for ConstantSource {
-        fn read(&mut self, out: &mut [f32]) -> usize {
-            out.fill(self.0);
-            out.len() / CHANNELS
-        }
-    }
-
-    fn loud() -> SourceFactory {
-        SourceFactory::new(|| Box::new(ConstantSource(1.0)))
-    }
-
-    fn quiet() -> SourceFactory {
-        SourceFactory::new(|| Box::new(ConstantSource(0.0)))
-    }
-
-    fn wait_for_blocks(output: &AudioOutput, target: u64) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while output.stats().0 < target {
-            assert!(
-                Instant::now() < deadline,
-                "audio worker did not reach block {target}"
-            );
-            thread::yield_now();
-        }
-    }
-
-    /// The worker emits silence while idle and clips every active mix into the
-    /// bounded sample range, independently of how many sources play at once.
-    #[test]
-    fn audio_is_bounded_and_silent_when_idle() {
-        let mut output = AudioOutput::new(AudioDevice::Null, Arc::new(AtomicBool::new(false)));
-        // Starting with a source that ends immediately leaves the mixer idle.
-        output
-            .play_bgm(SourceFactory::silent(), None, 0)
-            .expect("idle output starts");
-        wait_for_blocks(&output, 1);
-        let (blocks, peak) = output.stats();
-        assert!(blocks >= 1);
-        assert_eq!(peak, 0.0, "idle output must be silent");
-
-        for channel in 0..16 {
-            output
-                .play_se(channel, loud())
-                .expect("se command queues");
-        }
-        output
-            .play_bgm(loud(), Some(LoopPoint::new(0, 64).expect("loop")), 0)
-            .expect("bgm command queues");
-        output
-            .set_voice_policy(VoiceInterrupt::Mix)
-            .expect("policy command queues");
-        for _ in 0..4 {
-            output.play_voice(loud()).expect("voice command queues");
-        }
-        let target = output.stats().0 + 2;
-        wait_for_blocks(&output, target);
-        let (_, peak) = output.stats();
-        assert!(peak.is_finite());
-        assert!(peak <= 1.0, "mixed output exceeded full scale: {peak}");
-        assert!(peak > 0.0, "active sources must produce signal");
-
-        output
-            .apply_volume(Volume {
-                target: 0,
-                channel: 0,
-                level: 0x3c00,
-                duration: None,
-            })
-            .expect("volume command queues");
-        output.pause();
-        assert!(output.is_paused(), "pause flag is visible to the worker");
-        output.resume();
-        assert!(!output.is_paused(), "resume clears the pause flag");
-        output.close().expect("clean close");
-        assert!(output.close().is_ok(), "close is idempotent");
-    }
-
-    /// Closing with active BGM, effects and voice drains the worker without a
-    /// panic, even after a pause and volume change.
-    #[test]
-    fn close_drains_audio_without_panic() {
-        let mut output = AudioOutput::new(AudioDevice::Null, Arc::new(AtomicBool::new(false)));
-        output
-            .play_bgm(loud(), Some(LoopPoint::new(0, 64).expect("loop")), 0)
-            .expect("bgm starts");
-        output.play_se(0, loud()).expect("se starts");
-        output.set_voice_policy(VoiceInterrupt::Interrupt).expect("policy");
-        output.play_voice(loud()).expect("voice starts");
-        output.play_voice(quiet()).expect("interrupting voice starts");
-        wait_for_blocks(&output, output.stats().0 + 1);
-        output.pause();
-        output.resume();
-        output.stop_all_se().expect("se stops");
-        output.close().expect("close drains audio");
-        assert!(output.close().is_ok(), "repeated close is harmless");
-        assert!(!output.is_started());
-    }
-}

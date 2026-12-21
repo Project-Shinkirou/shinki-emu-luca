@@ -179,7 +179,8 @@ impl MetricsTable {
     ///
     /// The advance table wins where it is set, because it carries the
     /// fractional widths of proportional glyphs; elsewhere the record width is
-    /// used.
+    /// used, and a zero record width falls back to the em size, matching the
+    /// recorded width formula `(record_width or em) * px / em`.
     pub fn advance_units(&self, codepoint: u32) -> Option<u16> {
         let slot = slot(codepoint)?;
         let scaled = self.advances[slot];
@@ -187,29 +188,134 @@ impl MetricsTable {
             return Some(scaled);
         }
         let width = self.glyph(codepoint)?.width();
-        Some(u16::from(width).saturating_mul(256))
+        let width = if width == 0 { self.size } else { u16::from(width) };
+        Some(width.saturating_mul(256))
     }
 
     /// Advance of a codepoint in whole pixels at [`Self::size`], rounded up.
     pub fn width(&self, codepoint: u32) -> Option<u16> {
-        let units = self.advance_units(codepoint)?;
-        Some(pixels(units, self.size, self.size))
+        self.width_at_with_style(codepoint, self.size, DEFAULT_WIDTH_STYLE)
     }
 
     /// Advance of a codepoint in whole pixels at an arbitrary em size.
     ///
     /// The table's advance is scaled linearly from [`Self::size`] to `size`;
     /// the recorded sizes cover 16 to 60 px, so other sizes are extrapolated
-    /// rather than read from a table.
+    /// rather than read from a table. Spaces and NBSP use the engine's
+    /// style-dependent special width (`0x14018A090`/`0x140093720`), not the
+    /// glyph record.
     pub fn width_at(&self, codepoint: u32, size: u16) -> Option<u16> {
-        let units = self.advance_units(codepoint)?;
-        Some(pixels(units, self.size, size))
+        self.width_at_with_style(codepoint, size, DEFAULT_WIDTH_STYLE)
     }
 
-    /// Line pitch in whole pixels at an arbitrary em size, scaled like
-    /// [`Self::width_at`].
+    /// Advance at an arbitrary em size with the engine style code.
+    ///
+    /// Style `0` (the recorded default) and `2` give a space/NBSP advance of
+    /// `(15 * em / 35) * size / em`; other style codes give
+    /// `(9 * em / 33) * size / em` (`0x14018A090`, `0x14018AEF0`,
+    /// `0x140093720`). The base width is truncated in the table's em before
+    /// scaling, matching the decompiled integer multiply/shift sequence.
+    pub fn width_at_with_style(&self, codepoint: u32, size: u16, style: i32) -> Option<u16> {
+        slot(codepoint)?;
+        let px = if size == 0 { self.size } else { size };
+        if codepoint == 0x20 || codepoint == 0xA0 {
+            let style = if style < 0 { DEFAULT_WIDTH_STYLE } else { style };
+            let (numerator, denominator) = if style == 0 || style == 2 {
+                (15u32, 35u32)
+            } else {
+                (9u32, 33u32)
+            };
+            let em = u32::from(self.size);
+            let base = (numerator * em) / denominator;
+            let scaled = (base * u32::from(px)) / em;
+            return Some(saturate(u64::from(scaled)));
+        }
+        let units = self.advance_units(codepoint)?;
+        Some(pixels(units, self.size, px))
+    }
+
+    /// Advance after the first/last punctuation compression recorded at
+    /// `0x14018A090`: opening punctuation class 6 at the first character and
+    /// closing/comma classes 7/11 at the last character each subtract
+    /// `(int)(0.5 * px)`.
+    pub fn compressed_width_at(
+        &self,
+        codepoint: u32,
+        size: u16,
+        style: i32,
+        first: bool,
+        last: bool,
+    ) -> Option<u16> {
+        let mut width = self.width_at_with_style(codepoint, size, style)?;
+        let px = if size == 0 { self.size } else { size };
+        let half = px / 2;
+        let class = punctuation_class(codepoint);
+        if first && class == 6 {
+            width = width.saturating_sub(half);
+        }
+        if last && (class == 7 || class == 11) {
+            width = width.saturating_sub(half);
+        }
+        Some(width)
+    }
+
+    /// Width of a complete run at `size`, applying first/last punctuation
+    /// compression once per run. Missing BMP slots fall back to `size`.
+    pub fn run_width_at(&self, text: &str, size: u16, style: i32) -> u16 {
+        let chars: Vec<char> = text.chars().collect();
+        let px = if size == 0 { self.size } else { size };
+        let mut total = 0u16;
+        for (index, ch) in chars.iter().enumerate() {
+            let width = self
+                .compressed_width_at(
+                    *ch as u32,
+                    px,
+                    style,
+                    index == 0,
+                    index + 1 == chars.len(),
+                )
+                .unwrap_or(px);
+            total = total.saturating_add(width);
+        }
+        total
+    }
+
+    /// Line pitch in whole pixels at an arbitrary em size.
+    ///
+    /// Every recorded metrics table carries a line pitch of `em + 1`, so a
+    /// scaled size keeps that exact relationship. A synthetic table whose
+    /// pitch differs from `em + 1` keeps the linear scaling rule instead of
+    /// overwriting its recorded header.
     pub fn line_height_at(&self, size: u16) -> u16 {
-        scale(self.line_height, self.size, size)
+        if size == self.size {
+            return self.line_height;
+        }
+        if self.line_height == self.size.saturating_add(1) {
+            size.saturating_add(1)
+        } else {
+            scale(self.line_height, self.size, size)
+        }
+    }
+}
+
+/// Default style code passed by the engine's text routines (`n2_14`/`i_1` = 0).
+pub const DEFAULT_WIDTH_STYLE: i32 = 0;
+
+/// Punctuation character class: 6 opens a span, 7 closes it, 11 is trailing
+/// punctuation. The table at A `0x1412F4380` / B `0x140AF3F60` is initialized
+/// from the executable's codepoint lists; the listed codepoints also have a
+/// zero entry in the adjacent special-flag table, so compression applies.
+pub fn punctuation_class(codepoint: u32) -> u8 {
+    match codepoint {
+        0x3010 | 0x300C | 0x300E | 0xFF08 | 0x3008 | 0x300A | 0x3014 | 0xFF3B
+        | 0xFF5B | 0x0028 | 0x2018 | 0x201C => 6,
+        0x3011 | 0x300D | 0x300F | 0xFF09 | 0x3009 | 0x300B | 0x3015 | 0xFF3D
+        | 0xFF5D | 0x0029 | 0x2019 | 0x201D => 7,
+        0x3001 | 0x3002 | 0xFF0E | 0xFF0C => 11,
+        0x3000 | 0x0020 | 0x00A0 => 1,
+        0x0021 | 0x003F | 0xFF01 | 0xFF1F | 0x061F | 0x266A => 3,
+        0x0024 => 5,
+        _ => 0,
     }
 }
 
@@ -300,12 +406,59 @@ mod tests {
     }
 
     #[test]
+    fn zero_record_width_falls_back_to_the_em_size() {
+        let bytes = metrics_table(16, &[[0, 0, 0]], &[], &[]);
+        let table = MetricsTable::parse(&bytes).expect("fixture follows the recorded layout");
+        assert_eq!(table.advance_units(0x41), Some(16 * 256));
+        assert_eq!(table.width_at(0x41, 16), Some(16));
+        assert_eq!(table.width_at(0x41, 30), Some(30));
+    }
+
+    #[test]
+    fn line_pitch_keeps_the_recorded_em_plus_one_at_scaled_sizes() {
+        let table = sample(16);
+        assert_eq!(table.line_height_at(16), 17);
+        assert_eq!(table.line_height_at(30), 31);
+        assert_eq!(table.line_height_at(60), 61);
+
+        let mut custom = metrics_table(16, &[[0, 8, 0]], &[], &[]);
+        custom[2..4].copy_from_slice(&20u16.to_le_bytes());
+        let table = MetricsTable::parse(&custom).expect("custom pitch table parses");
+        assert_eq!(table.line_height_at(32), 40);
+    }
+
+    #[test]
     fn codepoints_outside_the_bmp_have_no_metrics() {
         let table = sample(16);
         assert_eq!(table.glyph_id(CODEPOINT_SLOTS as u32), None);
         assert_eq!(table.width(0x1_0000), None);
         assert_eq!(table.glyph(0x1_0000), None);
         assert_eq!(table.advance_units(0x1_0000), None);
+    }
+
+    #[test]
+    fn space_and_nbsp_use_style_dependent_widths() {
+        let table = sample(16);
+        // 15 * 16 / 35 = 6 at the table em; 9 * 16 / 33 = 4.
+        assert_eq!(table.width_at_with_style(0x20, 16, 0), Some(6));
+        assert_eq!(table.width_at_with_style(0xA0, 16, 2), Some(6));
+        assert_eq!(table.width_at_with_style(0x20, 16, 1), Some(4));
+        assert_eq!(table.width_at_with_style(0xA0, 30, 0), Some(11));
+        assert_eq!(table.width_at_with_style(0xA0, 30, 1), Some(7));
+    }
+
+    #[test]
+    fn punctuation_compression_uses_first_and_last_classes() {
+        let table = sample(16);
+        assert_eq!(punctuation_class(0x300C), 6);
+        assert_eq!(punctuation_class(0x300D), 7);
+        assert_eq!(punctuation_class(0x3001), 11);
+        assert_eq!(table.compressed_width_at(0x300C, 16, 0, true, false), Some(0));
+        assert_eq!(table.compressed_width_at(0x300C, 16, 0, false, false), Some(8));
+        assert_eq!(table.compressed_width_at(0x300D, 16, 0, false, true), Some(0));
+        assert_eq!(table.compressed_width_at(0x300D, 16, 0, false, false), Some(8));
+        assert_eq!(table.compressed_width_at(0x3001, 16, 0, false, true), Some(0));
+        assert_eq!(table.run_width_at("「A」", 16, 0), 9);
     }
 
     #[test]

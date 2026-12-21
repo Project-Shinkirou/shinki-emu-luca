@@ -15,6 +15,7 @@ use flate2::{Compression, Decompress, FlushDecompress, Status};
 use serde::{Deserialize, Serialize};
 
 use crate::error::LucaError;
+use crate::profile::ResourceIndex;
 use crate::scene::Canvas;
 use crate::vm::state::TEXT_SLOTS;
 
@@ -163,8 +164,8 @@ pub const NATIVE_BODY_LAYER_RECORD_LEN: usize = 0x9c;
 const NATIVE_BODY_LAYER_ROWS: usize = 8;
 const NATIVE_BODY_LAYER_COLUMNS: usize = 10;
 const NATIVE_BODY_LAYER_SLOTS: usize = NATIVE_BODY_LAYER_ROWS * NATIVE_BODY_LAYER_COLUMNS;
-const NATIVE_BODY_FRAME_COUNT: usize = NATIVE_BODY_SCRIPT_MARKER as usize;
 const NATIVE_BODY_FRAME_LEN: usize = 19;
+pub const NATIVE_BODY_FRAME_SLOTS: usize = 8;
 const NATIVE_BODY_SCENE_SLOT_LEN: usize = 0x60;
 const MAX_NATIVE_BODY_STRING_BYTES: usize = 8192;
 /// Verified script location carried by a core snapshot and the native body.
@@ -192,6 +193,105 @@ pub struct NativeBodyLayer {
 
 impl Eq for NativeBodyLayer {}
 
+/// A-variant script variable bank sizes read from the package `_varnum`
+/// table. The ten body segments are sized from these counts; zero bank counts
+/// mean the corresponding segment is omitted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeVarCounts {
+    /// Segment 3: signed 8-bit variables (ids 6001..).
+    pub byte_vars: u16,
+    /// Segment 2: signed 16-bit variables (ids 8001..).
+    pub short_vars: u16,
+    /// Segment 1: 32-bit variables (ids 10001..).
+    pub int_vars: u16,
+    /// Segment 6: 1-bit flags (ids 1..).
+    pub flag_vars: u16,
+    /// Segment 5: 2-bit variables (ids 2001..).
+    pub two_bit_vars: u16,
+    /// Segment 4: 4-bit variables (ids 4001..).
+    pub four_bit_vars: u16,
+    /// Segment 7: 32-byte array records (ids 20001..).
+    pub array_records: u16,
+    /// Segment 8: 1-bit flags (ids 26001..).
+    pub high_flag_vars: u16,
+    /// Segment 9: 8-bit variables (ids 28001..).
+    pub high_byte_vars: u16,
+    /// Segment 10: unsigned 16-bit variables (ids 30001..).
+    pub high_u16_vars: u16,
+}
+
+/// One serialized A/GOSUB-FARCALL return-stack frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeBodyFrame {
+    pub slot: u16,
+    pub aux: u16,
+    pub offset: u32,
+    pub build_time: u32,
+    pub handle: u64,
+}
+
+/// One serialized A local string-reference pair (ordered by variable id).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeBodyPair {
+    pub script_slot: u16,
+    pub text_id: u16,
+}
+
+/// One A after-layer scene-object record. Only the leading u24 script-buffer
+/// offset is interpreted by the loader; the remaining six bytes are preserved
+/// because their runtime object mapping is still open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AExtendedSceneObject {
+    pub script_offset: u32,
+    pub trailing: [u8; 6],
+}
+
+/// Typed structural view of the A after-layer tail. It exposes the byte
+/// boundaries proven by the loader (`0x14021FF70`) while preserving every
+/// unmapped record and the post-handle tail verbatim for overwrite.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AExtendedTail {
+    pub scene_prefix: [u8; 5],
+    pub scene_objects: Vec<AExtendedSceneObject>,
+    pub state_726: u8,
+    pub state_flags: u8,
+    pub state_1794: u8,
+    pub entries: Vec<[u8; 5]>,
+    pub state_fields: [u8; 7],
+    pub build_time: u32,
+    pub script_handle: u64,
+    pub trailing: Vec<u8>,
+}
+
+/// Typed structural view of the A main-record history/queue trailer. Records
+/// are validated as length-prefixed self-describing slices; their inner
+/// snapshot payloads are not interpreted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AHistoryQueueTrailer {
+    pub history_record_lengths: Vec<u16>,
+    pub queue_record_lengths: Vec<u16>,
+}
+
+/// Optional tables and derived values passed into the native body encoder.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeBodyTables {
+    pub script_build_count: Option<u16>,
+    pub script_build_time: Option<u32>,
+    pub var_counts: Option<NativeVarCounts>,
+    /// A-specific call depth serialized after the frame block.
+    pub script_array_index: Option<u16>,
+    /// A-specific tail script handle (`state+0x2458`).
+    pub script_handle: Option<u64>,
+    /// A-specific eight caller frame slots. Unused slots are zero.
+    pub script_frames: Option<[NativeBodyFrame; NATIVE_BODY_FRAME_SLOTS]>,
+    /// A-specific local `VARSTR` pair entries in variable-id order.
+    pub script_pairs: Option<Vec<NativeBodyPair>>,
+    /// A-specific post-layer tail (scene objects, entry table, state fields).
+    pub script_tail: Option<Vec<u8>>,
+    /// A-specific history/queue trailer after the main record.
+    pub script_trailer: Option<Vec<u8>>,
+}
+
 /// Verified semantic fields decoded from an original slot body. Unknown bytes
 /// stay untouched in the imported body and are counted, never interpreted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +304,29 @@ pub struct NativeBodyState {
     pub queue_records: usize,
     pub script_slot: u32,
     pub script_offset: u32,
+    /// Serialized version-1 `_build_count` match value (`state+0x1F94`).
+    /// Only the Md5 body carries it; A uses the separate `_build_time` table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_build_count: Option<u16>,
+    /// A-variant serialized `_build_time` value restored into `state+0x2454`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_build_time: Option<u32>,
+    /// Call depth serialized after the frame slots (`state+0x3F40` depth).
+    #[serde(default)]
+    pub script_array_index: u16,
+    /// A-variant tail script handle (`state+0x2458`), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_handle: Option<u64>,
+    /// A-variant return-stack frames in outer-to-inner order.
+    #[serde(default)]
+    pub script_frames: Vec<NativeBodyFrame>,
+    /// A-variant local `VARSTR` pair entries in variable-id order.
+    #[serde(default)]
+    pub script_pairs: Vec<NativeBodyPair>,
+    /// Script variable values recovered from the ten serialized banks,
+    /// keyed by their engine variable id.
+    #[serde(default)]
+    pub script_vars: BTreeMap<u16, i32>,
     #[serde(default)]
     pub string_vars: BTreeMap<u16, [String; TEXT_SLOTS]>,
     #[serde(default)]
@@ -217,6 +340,16 @@ impl NativeBodyState {
             script_slot: self.script_slot,
             script_offset: self.script_offset,
         }
+    }
+
+    /// Serialized version-1 build count decoded from the body, when present.
+    pub fn script_build_count(&self) -> Option<u16> {
+        self.script_build_count
+    }
+
+    /// Serialized A-variant `_build_time` match word, when present.
+    pub fn script_build_time(&self) -> Option<u32> {
+        self.script_build_time
     }
 
     pub fn summary_line(&self) -> String {
@@ -284,26 +417,26 @@ fn body_read_u24(bytes: &[u8], at: usize, what: &str) -> Result<u32, NativeIssue
     Ok(u32::from(slice[0]) | (u32::from(slice[1]) << 8) | (u32::from(slice[2]) << 16))
 }
 
-fn body_skip_records(
-    bytes: &[u8],
-    cursor: &mut usize,
-    count: usize,
-    what: &str,
-) -> Result<(), NativeIssue> {
-    for _ in 0..count {
-        let length = usize::from(body_read_u16(bytes, *cursor, what)?);
-        if length < 2 {
-            return Err(NativeIssue::new(NativeIssueKind::BadLength, what));
-        }
-        let next = cursor
-            .checked_add(length)
-            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, what))?;
-        if next > bytes.len() {
-            return Err(NativeIssue::new(NativeIssueKind::Truncated, what));
-        }
-        *cursor = next;
-    }
-    Ok(())
+fn body_read_u32(bytes: &[u8], at: usize, what: &str) -> Result<u32, NativeIssue> {
+    let end = at
+        .checked_add(4)
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, what))?;
+    let slice = bytes
+        .get(at..end)
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::Truncated, what))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn body_read_u64(bytes: &[u8], at: usize, what: &str) -> Result<u64, NativeIssue> {
+    let end = at
+        .checked_add(8)
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, what))?;
+    let slice = bytes
+        .get(at..end)
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::Truncated, what))?;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
 }
 
 fn body_state_hash(
@@ -332,34 +465,19 @@ fn body_state_hash(
     fnv1a64(&bytes)
 }
 
-fn finish_body_state(
-    variant: NativeVariant,
-    raw_len: usize,
-    script_slot: u32,
-    script_offset: u32,
-    history_records: usize,
-    queue_records: usize,
-    trailing_unknown: usize,
-) -> NativeBodyState {
-    finish_body_state_with_content(
-        variant,
-        raw_len,
-        script_slot,
-        script_offset,
-        history_records,
-        queue_records,
-        trailing_unknown,
-        BTreeMap::new(),
-        Vec::new(),
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn finish_body_state_with_content(
     variant: NativeVariant,
     raw_len: usize,
     script_slot: u32,
     script_offset: u32,
+    script_build_count: Option<u16>,
+    script_build_time: Option<u32>,
+    script_array_index: u16,
+    script_handle: Option<u64>,
+    script_frames: Vec<NativeBodyFrame>,
+    script_pairs: Vec<NativeBodyPair>,
+    script_vars: BTreeMap<u16, i32>,
     history_records: usize,
     queue_records: usize,
     trailing_unknown: usize,
@@ -389,464 +507,942 @@ fn finish_body_state_with_content(
         queue_records,
         script_slot,
         script_offset,
+        script_build_count,
+        script_build_time,
+        script_array_index,
+        script_handle,
+        script_frames,
+        script_pairs,
+        script_vars,
         string_vars,
         scene_layers,
         state_hash,
     }
 }
 
-fn is_old_core_md5_layout(raw: &[u8]) -> bool {
-    if raw.len() < 37 {
-        return false;
-    }
-    let main_len = usize::from(u16::from_le_bytes([raw[0], raw[1]]));
-    if main_len != 37 && main_len != 607 {
-        return false;
-    }
-    if main_len > raw.len() {
-        return false;
-    }
-    let main = &raw[..main_len];
-    if main[2..22].iter().any(|byte| *byte != 0) {
-        return false;
-    }
-    if u16::from_le_bytes([main[22], main[23]]) != 1 {
-        return false;
-    }
-    if main[24] != 0 || main[25] != 0 {
-        return false;
-    }
-    main[36] == NATIVE_BODY_SCRIPT_MARKER
-}
-
-fn decode_md5_native_body(raw: &[u8]) -> Result<NativeBodyState, NativeIssue> {
-    if is_old_core_md5_layout(raw) {
-        return decode_old_core_md5_body(raw);
-    }
-    decode_parser_md5_body(raw)
-}
-
-fn decode_old_core_md5_body(raw: &[u8]) -> Result<NativeBodyState, NativeIssue> {
-    let main_len = usize::from(body_read_u16(raw, 0, "slot body main record")?);
-    if main_len < 4 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "slot body main record is too short",
-        ));
-    }
-    if main_len > raw.len() {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Truncated,
-            "slot body main record is truncated",
-        ));
-    }
-    let main = &raw[..main_len];
-    let mut p = 2usize;
-    for _ in 0..NATIVE_BODY_SEGMENTS {
-        let length = usize::from(body_read_u16(main, p, "slot body segment length")?);
-        p = p
-            .checked_add(2)
-            .and_then(|value| value.checked_add(length))
-            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body segment"))?;
-        if p > main_len {
-            return Err(NativeIssue::new(
-                NativeIssueKind::Truncated,
-                "slot body segment is truncated",
-            ));
-        }
-    }
-    let list_count = usize::from(body_read_u16(main, p, "slot body list count")?);
-    p = p
-        .checked_add(2)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body list count"))?;
-    if list_count == 0 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "slot body list count is zero",
-        ));
-    }
-    let entries = list_count - 1;
-    let list_bytes = entries
-        .checked_mul(2)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body list"))?;
-    p = p
-        .checked_add(list_bytes)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body list"))?;
-    if p > main_len {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Truncated,
-            "slot body list is truncated",
-        ));
-    }
-    let text_count = body_read_u16(main, p, "slot body string count")?;
-    p = p
-        .checked_add(2)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body strings"))?;
-    if text_count != 0 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Unsupported,
-            "slot body string list is outside the recorded layout",
-        ));
-    }
-    if p
-        .checked_add(11)
-        .is_none_or(|end| end > main_len)
-    {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Truncated,
-            "slot body script fields are truncated",
-        ));
-    }
-    let script_slot = u32::from(body_read_u16(main, p, "slot body script entry")?);
-    let script_offset = body_read_u24(main, p + 2, "slot body script offset")?;
-    if main[p + 10] != NATIVE_BODY_SCRIPT_MARKER {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Unsupported,
-            "slot body script marker differs from the recorded layout",
-        ));
-    }
-    let mut cursor = main_len;
-    let history_count = usize::from(body_read_u16(raw, cursor, "history count")?);
-    cursor = cursor
-        .checked_add(2)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "history count"))?;
-    body_skip_records(raw, &mut cursor, history_count, "history record")?;
-    let queue_count = usize::from(body_read_u16(raw, cursor, "queue count")?);
-    cursor = cursor
-        .checked_add(2)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "queue count"))?;
-    body_skip_records(raw, &mut cursor, queue_count, "queue record")?;
-    let remaining = raw
-        .len()
-        .checked_sub(cursor)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "body tail"))?;
-    if remaining != 1 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "slot body does not end with the recorded single tail byte",
-        ));
-    }
-    if raw[cursor] != 0 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "slot body tail byte differs from the recorded value",
-        ));
-    }
-    Ok(finish_body_state(
-        NativeVariant::Md5,
-        raw.len(),
-        script_slot,
-        script_offset,
-        history_count,
-        queue_count,
-        1,
-    ))
-}
-
-struct Md5Cursor<'a> {
-    raw: &'a [u8],
-    at: usize,
-    end: usize,
-}
-
-impl<'a> Md5Cursor<'a> {
-    fn ensure(&self, len: usize, what: &str) -> Result<(), NativeIssue> {
-        let end = self
-            .at
-            .checked_add(len)
-            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, what))?;
-        if end > self.end {
-            return Err(NativeIssue::new(NativeIssueKind::Truncated, what));
-        }
-        Ok(())
-    }
-
-    fn read_u8(&mut self, what: &str) -> Result<u8, NativeIssue> {
-        self.ensure(1, what)?;
-        let value = self.raw[self.at];
-        self.at += 1;
-        Ok(value)
-    }
-
-    fn read_u16(&mut self, what: &str) -> Result<u16, NativeIssue> {
-        self.ensure(2, what)?;
-        let value = u16::from_le_bytes([self.raw[self.at], self.raw[self.at + 1]]);
-        self.at += 2;
-        Ok(value)
-    }
-
-    fn read_u24(&mut self, what: &str) -> Result<u32, NativeIssue> {
-        self.ensure(3, what)?;
-        let value = u32::from(self.raw[self.at])
-            | (u32::from(self.raw[self.at + 1]) << 8)
-            | (u32::from(self.raw[self.at + 2]) << 16);
-        self.at += 3;
-        Ok(value)
-    }
-
-    fn skip(&mut self, len: usize, what: &str) -> Result<(), NativeIssue> {
-        self.ensure(len, what)?;
-        self.at += len;
-        Ok(())
-    }
-}
-
-struct Md5RecordHeader {
-    script_slot: u32,
-    script_offset: u32,
-    script_field_at: usize,
-}
-
-/// Parse the verified version-1 record prefix shared by main, history and
-/// queue records. The original parser stops before the packed flag block for
-/// embedded history/queue records and consumes it for the main record.
-fn parse_md5_record_prefix(
+pub fn decode_native_body(
+    variant: NativeVariant,
     raw: &[u8],
-    start: usize,
-    record_len: usize,
-    full: bool,
-) -> Result<Md5RecordHeader, NativeIssue> {
-    if record_len < 4 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "slot body record is too short",
-        ));
+) -> Result<NativeBodyState, NativeIssue> {
+    match variant {
+        NativeVariant::Md5 => decode_b_body(raw),
+        NativeVariant::Xxh64 => decode_a_body(raw),
     }
-    let end = start
-        .checked_add(record_len)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body record"))?;
-    if end > raw.len() {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Truncated,
-            "slot body record is truncated",
-        ));
-    }
-    let mut cursor = Md5Cursor {
-        raw,
-        at: start + 2,
-        end,
-    };
-    let count1 = usize::from(cursor.read_u16("slot body count list")?);
-    if count1 > 1024 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "slot body count list is too large",
-        ));
-    }
-    let count1_bytes = count1
-        .checked_mul(2)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body count list"))?;
-    cursor.skip(count1_bytes, "slot body count list")?;
-    let string_count = usize::from(cursor.read_u16("slot body string count")?);
-    if string_count > 512 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "slot body string table is too large",
-        ));
-    }
-    for _ in 0..string_count {
-        let mut bytes = 0usize;
-        loop {
-            let unit = cursor.read_u16("slot body string entry")?;
-            if unit == 0 {
-                break;
-            }
-            bytes = bytes
-                .checked_add(2)
-                .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body string"))?;
-            if bytes > MAX_NATIVE_BODY_STRING_BYTES {
-                return Err(NativeIssue::new(
-                    NativeIssueKind::BadLength,
-                    "slot body string entry is too long",
-                ));
-            }
+}
+
+pub fn encode_native_body(
+    variant: NativeVariant,
+    position: NativeScriptPosition,
+) -> Result<Vec<u8>, NativeIssue> {
+    let empty_strings = BTreeMap::new();
+    encode_native_body_with_state(variant, position, &empty_strings, &[])
+}
+
+/// Encode an original slot body from the core state. The field order and
+/// header strings follow the IDA-verified layouts for both executable
+/// generations; fields with no core state stay deterministic zeros.
+pub fn encode_native_body_with_state(
+    variant: NativeVariant,
+    position: NativeScriptPosition,
+    string_vars: &BTreeMap<u16, [String; TEXT_SLOTS]>,
+    scene_layers: &[NativeBodyLayer],
+) -> Result<Vec<u8>, NativeIssue> {
+    encode_native_body_with_tables(
+        variant,
+        position,
+        NativeBodyTables::default(),
+        string_vars,
+        scene_layers,
+        &BTreeMap::new(),
+    )
+}
+
+/// Encode a native body from core state including the A variable banks and
+/// serialized `_build_time` match word.
+pub fn encode_native_body_with_tables(
+    variant: NativeVariant,
+    position: NativeScriptPosition,
+    tables: NativeBodyTables,
+    string_vars: &BTreeMap<u16, [String; TEXT_SLOTS]>,
+    scene_layers: &[NativeBodyLayer],
+    script_vars: &BTreeMap<u16, i32>,
+) -> Result<Vec<u8>, NativeIssue> {
+    validate_native_script_position(position)?;
+    match variant {
+        NativeVariant::Md5 => encode_b_body(
+            position,
+            tables.script_build_count,
+            string_vars,
+            tables.var_counts,
+            script_vars,
+        ),
+        NativeVariant::Xxh64 => {
+            encode_a_body(position, tables, string_vars, scene_layers, script_vars)
         }
     }
-    let script_field_at = cursor.at;
-    let script_slot = u32::from(cursor.read_u16("slot body script entry")?);
-    let script_offset = cursor.read_u24("slot body script offset")?;
-    cursor.read_u16("slot body script field a")?;
-    cursor.read_u16("slot body script field b")?;
-    cursor.read_u8("slot body script field c")?;
-    let frame_count = usize::from(cursor.read_u8("slot body frame count")?);
-    if frame_count > NATIVE_BODY_FRAME_COUNT {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Unsupported,
-            "slot body frame count exceeds the recorded stack",
-        ));
+}
+
+/// Read the `_build_count` table entry expected for a 1-based script package
+/// slot. The version-1 loader uses it to verify `state[2021]` before it
+/// restores the script instruction pointer.
+pub fn script_build_count(resources: &ResourceIndex, script_slot: u32) -> Option<u16> {
+    let index = script_slot.checked_sub(1)?;
+    let offset = usize::try_from(index).ok()?.checked_mul(2)?;
+    let bytes = special_entry_bytes(resources, "_build_count")?;
+    build_count_from_bytes(&bytes, offset)
+}
+
+/// Read the A `_build_time` u32 table entry for a 1-based script package
+/// slot. The table starts with a u16 header and the loader indexes from the
+/// first word after it; the value is written into the extended body tail and
+/// compared with `state+0x2454` on load.
+pub fn script_build_time(resources: &ResourceIndex, script_slot: u32) -> Option<u32> {
+    let index = script_slot.checked_sub(1)?;
+    // The table starts with a u16 header; the loader points four bytes before
+    // its first entry so 1-based slot 1 resolves to byte offset 2.
+    let offset = usize::try_from(index)
+        .ok()?
+        .checked_mul(4)?
+        .checked_add(2)?;
+    let bytes = special_entry_bytes(resources, "_build_time")?;
+    build_time_from_bytes(&bytes, offset)
+}
+
+/// Read the A script handle for a 1-based script package slot.
+///
+/// The original archive lookup `sub_140160420(archive, 0x0B, slot)` returns
+/// the 64-bit XXH64 (seed 0) digest of the raw script package entry bytes;
+/// the loader compares this value with `state+0x2458` before restoring the
+/// script instruction pointer.
+pub fn script_script_handle(resources: &ResourceIndex, script_slot: u32) -> Option<u64> {
+    let name = resources.script_name_for_slot(script_slot, 0)?;
+    let bytes = resources.entry_bytes(&name).ok()?;
+    Some(xxh64(&bytes, 0))
+}
+
+/// Read the A `_varnum` variable-bank sizes from the script package.
+pub fn script_var_counts(resources: &ResourceIndex) -> Option<NativeVarCounts> {
+    let bytes = special_entry_bytes(resources, "_varnum")?;
+    if bytes.len() < 32 {
+        return None;
     }
-    if frame_count > 0 {
-        let frame_bytes = frame_count
-            .checked_mul(9)
-            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body frames"))?;
-        cursor.skip(frame_bytes, "slot body frames")?;
-        cursor.read_u16("slot body task field")?;
-    }
-    let scene_slot_count = usize::from(cursor.read_u8("slot body scene slot count")?);
-    let scene_slot_len = usize::from(cursor.read_u8("slot body scene slot length")?);
-    if scene_slot_len > 0x54 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "slot body scene slot length is outside the recorded table",
-        ));
-    }
-    let scene_slot_stride = scene_slot_len
-        .checked_add(1)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body scene slots"))?;
-    let scene_slot_bytes = scene_slot_count
-        .checked_mul(scene_slot_stride)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body scene slots"))?;
-    cursor.skip(scene_slot_bytes, "slot body scene slots")?;
-    let layer_slot_count = usize::from(cursor.read_u8("slot body layer slot count")?);
-    let layer_slot_len = usize::from(cursor.read_u8("slot body layer slot length")?);
-    if layer_slot_len > 0x7c {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "slot body layer slot length is outside the recorded table",
-        ));
-    }
-    let layer_slot_stride = layer_slot_len
-        .checked_add(2)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body layer slots"))?;
-    let layer_slot_bytes = layer_slot_count
-        .checked_mul(layer_slot_stride)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body layer slots"))?;
-    cursor.skip(layer_slot_bytes, "slot body layer slots")?;
-    cursor.read_u16("slot body scene field")?;
-    cursor.read_u8("slot body scene mode")?;
-    cursor.read_u16("slot body scene scale")?;
-    let object_count = usize::from(cursor.read_u8("slot body object count")?);
-    let object_bytes = object_count
-        .checked_mul(9)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body objects"))?;
-    cursor.skip(object_bytes, "slot body objects")?;
-    cursor.read_u8("slot body language")?;
-    cursor.read_u8("slot body packed flags")?;
-    cursor.read_u8("slot body field 715")?;
-    let entry_count = usize::from(cursor.read_u8("slot body entry count")?);
-    let entry_bytes = entry_count
-        .checked_mul(5)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body entries"))?;
-    cursor.skip(entry_bytes, "slot body entries")?;
-    cursor.read_u8("slot body field 716")?;
-    cursor.read_u8("slot body field 717")?;
-    cursor.read_u16("slot body field 7ca")?;
-    cursor.read_u8("slot body field 7e8")?;
-    cursor.read_u16("slot body field 7cc")?;
-    cursor.read_u16("slot body field 7e5")?;
-    cursor.read_u16("slot body field 804")?;
-    cursor.read_u8("slot body field 803")?;
-    let byte_count = usize::from(cursor.read_u8("slot body byte block count")?);
-    cursor.skip(byte_count, "slot body byte block")?;
-    cursor.read_u8("slot body field 1fa5")?;
-    cursor.read_u16("slot body field 7cd")?;
-    cursor.read_u16("slot body field 7ce")?;
-    cursor.skip(9, "slot body state bytes")?;
-    if full {
-        let flag_count = usize::from(cursor.read_u16("slot body flag count")?);
-        let bits = 1usize
-            .checked_add(
-                flag_count
-                    .checked_mul(4)
-                    .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body flags"))?,
-            )
-            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "slot body flags"))?;
-        cursor.skip(bits.div_ceil(8), "slot body flag bits")?;
-    }
-    Ok(Md5RecordHeader {
-        script_slot,
-        script_offset,
-        script_field_at,
+    let read = |index: usize| -> Option<u16> {
+        let at = index.checked_mul(2)?;
+        let pair = bytes.get(at..at.checked_add(2)?)?;
+        Some(u16::from_le_bytes([pair[0], pair[1]]))
+    };
+    Some(NativeVarCounts {
+        byte_vars: read(0)?,
+        short_vars: read(1)?,
+        int_vars: read(2)?,
+        flag_vars: read(3)?,
+        two_bit_vars: read(4)?,
+        four_bit_vars: read(5)?,
+        array_records: read(10)?,
+        high_flag_vars: read(13)?,
+        high_byte_vars: read(14)?,
+        high_u16_vars: read(15)?,
     })
 }
 
-fn decode_parser_md5_body(raw: &[u8]) -> Result<NativeBodyState, NativeIssue> {
-    let main_len = usize::from(body_read_u16(raw, 0, "slot body main record")?);
-    if main_len < 4 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "slot body main record is too short",
-        ));
-    }
-    if main_len > raw.len() {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Truncated,
-            "slot body main record is truncated",
-        ));
-    }
-    let header = parse_md5_record_prefix(raw, 0, main_len, true)?;
-    let mut cursor = main_len;
-    let history_count = usize::from(body_read_u16(raw, cursor, "history count")?);
-    cursor = cursor
-        .checked_add(2)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "history count"))?;
-    for _ in 0..history_count {
-        let record_len = usize::from(body_read_u16(raw, cursor, "history record length")?);
-        let record_end = cursor
-            .checked_add(record_len)
-            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "history record"))?;
-        if record_end > raw.len() {
-            return Err(NativeIssue::new(
-                NativeIssueKind::Truncated,
-                "history record is truncated",
-            ));
-        }
-        parse_md5_record_prefix(raw, cursor, record_len, false)?;
-        cursor = record_end;
-    }
-    let queue_count = usize::from(body_read_u16(raw, cursor, "queue count")?);
-    cursor = cursor
-        .checked_add(2)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "queue count"))?;
-    for _ in 0..queue_count {
-        let record_len = usize::from(body_read_u16(raw, cursor, "queue record length")?);
-        let record_end = cursor
-            .checked_add(record_len)
-            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "queue record"))?;
-        if record_end > raw.len() {
-            return Err(NativeIssue::new(
-                NativeIssueKind::Truncated,
-                "queue record is truncated",
-            ));
-        }
-        parse_md5_record_prefix(raw, cursor, record_len, false)?;
-        cursor = record_end;
-    }
-    let remaining = raw
-        .len()
-        .checked_sub(cursor)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "body tail"))?;
-    if remaining != 1 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "slot body does not end with the recorded single tail byte",
-        ));
-    }
-    if raw[cursor] != 0 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "slot body tail byte differs from the recorded value",
-        ));
-    }
-    Ok(finish_body_state(
-        NativeVariant::Md5,
-        raw.len(),
-        header.script_slot,
-        header.script_offset,
-        history_count,
-        queue_count,
-        1,
-    ))
+fn special_entry_bytes(resources: &ResourceIndex, name: &str) -> Option<Vec<u8>> {
+    resources.entry_bytes(name).ok().or_else(|| {
+        resources
+            .package_entries()
+            .into_iter()
+            .find(|(_, entry)| entry == name)
+            .and_then(|(package, entry)| {
+                resources
+                    .entry_bytes(&format!("{package}/{entry}"))
+                    .ok()
+            })
+    })
 }
 
-struct Xxh64PayloadContent {
-    script_slot: u32,
-    script_offset: u32,
-    string_vars: BTreeMap<u16, [String; TEXT_SLOTS]>,
-    scene_layers: Vec<NativeBodyLayer>,
+fn build_count_from_bytes(bytes: &[u8], offset: usize) -> Option<u16> {
+    let pair = bytes.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_le_bytes([pair[0], pair[1]]))
 }
 
-fn xxh64_read_f32_at(bytes: &[u8], at: usize, what: &str) -> Result<f32, NativeIssue> {
+fn build_time_from_bytes(bytes: &[u8], offset: usize) -> Option<u32> {
+    let word = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+}
+
+/// Whether a decoded native body satisfies the loader build-count check.
+///
+/// Only the version-1 (Md5) body carries a serialized `_build_count`; A's
+/// Xxh64 body and slots without an expected table entry are left unchanged.
+pub fn script_build_count_matches(body: &NativeBodyState, expected: Option<u16>) -> bool {
+    if body.variant != NativeVariant::Md5 {
+        return true;
+    }
+    match expected {
+        Some(expected) => body.script_build_count == Some(expected),
+        None => true,
+    }
+}
+
+/// Whether a decoded A-variant body satisfies the loader `_build_time` check.
+pub fn script_build_time_matches(body: &NativeBodyState, expected: Option<u32>) -> bool {
+    if body.variant != NativeVariant::Xxh64 {
+        return true;
+    }
+    match expected {
+        Some(expected) => body.script_build_time == Some(expected),
+        None => true,
+    }
+}
+
+/// Whether a decoded A-variant body satisfies the loader script-handle check.
+pub fn script_script_handle_matches(body: &NativeBodyState, expected: Option<u64>) -> bool {
+    if body.variant != NativeVariant::Xxh64 {
+        return true;
+    }
+    match expected {
+        Some(expected) => body.script_handle == Some(expected),
+        None => true,
+    }
+}
+
+pub fn encode_xxh64_body_with_restore(
+    position: NativeScriptPosition,
+    string_vars: &BTreeMap<u16, [String; TEXT_SLOTS]>,
+    scene_layers: &[NativeBodyLayer],
+) -> Result<Vec<u8>, NativeIssue> {
+    let empty_vars = BTreeMap::new();
+    encode_a_body(
+        position,
+        NativeBodyTables::default(),
+        string_vars,
+        scene_layers,
+        &empty_vars,
+    )
+}
+
+fn encode_b_body(
+    position: NativeScriptPosition,
+    script_build_count: Option<u16>,
+    string_vars: &BTreeMap<u16, [String; TEXT_SLOTS]>,
+    var_counts: Option<NativeVarCounts>,
+    script_vars: &BTreeMap<u16, i32>,
+) -> Result<Vec<u8>, NativeIssue> {
+    // Original version-1 main records are 607 bytes: ten variable prefix
+    // segments, the pair count, script fields, eight frame slots, fixed
+    // object/layer/scene tables and the state/task tail. The tenth prefix
+    // segment carries the 33-entry display configuration table; the original
+    // loader reads its first word as the viewport width and the second as the
+    // viewport height, so those entries are never left zero.
+    const FRAME_COUNT: usize = 8;
+    const LAYER_COUNT: usize = 2;
+    const OBJECT_LEN: u8 = 0x54;
+    const LAYER_LEN: u8 = 0x7c;
+    const SCENE_SLOT_COUNT: usize = 2;
+    const COUNT1: u16 = 5;
+    const COUNT1_ENTRIES: [u16; 4] = [201, 0, 0, 202];
+    const DEFAULT_VAR_COUNTS: NativeVarCounts = NativeVarCounts {
+        byte_vars: 69,
+        short_vars: 2,
+        int_vars: 0,
+        flag_vars: 0,
+        two_bit_vars: 0,
+        four_bit_vars: 0,
+        array_records: 0,
+        high_flag_vars: 34,
+        high_byte_vars: 1,
+        high_u16_vars: 33,
+    };
+    // The reference tail observed after the version-1 build count. These are
+    // generic frame/timer sentinels; none is a script offset or game string.
+    const STATE_TAIL: [u8; 45] = [
+        0xff, 0xff, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0xb8, 0xc8, 0xc6, 0x40, 0x14, 0x06,
+        0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0xcc, 0xfe, 0xff, 0x00,
+        0x00, 0x00, 0x00, 0xfe, 0xcc, 0xfe, 0xff, 0x00, 0x00, 0xfe, 0xcc, 0xfe, 0xff, 0x00, 0x00,
+    ];
+
+    let mut body = Vec::with_capacity(NATIVE_BODY_MD5_MAIN_RECORD_LEN);
+    body.extend_from_slice(&0u16.to_le_bytes());
+    let mut bank_vars = script_vars.clone();
+    bank_vars
+        .entry(30_001)
+        .or_insert_with(|| i32::from(u16::try_from(crate::config::ENGINE_FALLBACK_WIDTH).unwrap_or(u16::MAX)));
+    bank_vars
+        .entry(30_002)
+        .or_insert_with(|| i32::from(u16::try_from(crate::config::ENGINE_FALLBACK_HEIGHT).unwrap_or(u16::MAX)));
+    bank_vars.entry(30_003).or_insert(7);
+    let segments = encode_a_var_segments(
+        &bank_vars,
+        Some(var_counts.unwrap_or(DEFAULT_VAR_COUNTS)),
+        0,
+    )?;
+    for segment in &segments {
+        let length = u16::try_from(segment.len()).map_err(|_| {
+            NativeIssue::new(NativeIssueKind::BadLength, "version-1 prefix overflows")
+        })?;
+        body.extend_from_slice(&length.to_le_bytes());
+        body.extend_from_slice(segment);
+    }
+    body.extend_from_slice(&COUNT1.to_le_bytes());
+    for value in COUNT1_ENTRIES {
+        body.extend_from_slice(&value.to_le_bytes());
+    }
+    let b_string_count = string_vars
+        .keys()
+        .filter(|id| **id >= NATIVE_BODY_STRING_VAR_BASE)
+        .map(|id| *id - NATIVE_BODY_STRING_VAR_BASE + 1)
+        .max()
+        .unwrap_or(0);
+    if usize::from(b_string_count) > 512 {
+        return Err(NativeIssue::new(
+            NativeIssueKind::BadLength,
+            "version-1 string table is too large",
+        ));
+    }
+    body.extend_from_slice(&b_string_count.to_le_bytes());
+    for index in 0..usize::from(b_string_count) {
+        let id = NATIVE_BODY_STRING_VAR_BASE + index as u16;
+        if let Some(text) = string_vars
+            .get(&id)
+            .and_then(|values| values.first())
+        {
+            push_utf16_nul(&mut body, text);
+        } else {
+            body.extend_from_slice(&0u16.to_le_bytes());
+        }
+    }
+    body.extend_from_slice(&(position.script_slot as u16).to_le_bytes());
+    body.push((position.script_offset & 0xff) as u8);
+    body.push(((position.script_offset >> 8) & 0xff) as u8);
+    body.push(((position.script_offset >> 16) & 0xff) as u8);
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.push(0);
+    body.push(FRAME_COUNT as u8);
+    body.extend_from_slice(&[0u8; FRAME_COUNT * 9]);
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.push(0);
+    body.push(OBJECT_LEN);
+    body.push(LAYER_COUNT as u8);
+    body.push(LAYER_LEN);
+    let layer_payload = [0u8; LAYER_LEN as usize];
+    for row in 0..LAYER_COUNT {
+        body.push(row as u8);
+        body.push(0);
+        body.extend_from_slice(&layer_payload);
+    }
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.push(2);
+    body.extend_from_slice(&0x3c00u16.to_le_bytes());
+    body.push(SCENE_SLOT_COUNT as u8);
+    body.extend_from_slice(&[0u8; SCENE_SLOT_COUNT * 9]);
+    body.extend_from_slice(&[0x00, 0x19, 0x02, 0x01]);
+    body.extend_from_slice(&[0u8; 5]);
+    body.push(0);
+    body.push(0);
+    body.push(0);
+    body.push(0);
+    body.push(0xff);
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.extend_from_slice(&script_build_count.unwrap_or(0).to_le_bytes());
+    body.extend_from_slice(&STATE_TAIL);
+    if b_string_count == 0 && body.len() != NATIVE_BODY_MD5_MAIN_RECORD_LEN {
+        return Err(NativeIssue::new(
+            NativeIssueKind::BadLength,
+            "version-1 main record length differs from the verified layout",
+        ));
+    }
+    let main_len = u16::try_from(body.len()).map_err(|_| {
+        NativeIssue::new(NativeIssueKind::BadLength, "version-1 main record overflows")
+    })?;
+    body[0..2].copy_from_slice(&main_len.to_le_bytes());
+    let mut raw = body;
+    raw.extend_from_slice(&(NATIVE_BODY_MD5_HISTORY_RECORDS as u16).to_le_bytes());
+    let history_len = u16::try_from(NATIVE_BODY_MD5_HISTORY_RECORD_LEN).map_err(|_| {
+        NativeIssue::new(NativeIssueKind::BadLength, "version-1 history record overflows")
+    })?;
+    raw.extend_from_slice(&history_len.to_le_bytes());
+    raw.extend_from_slice(&[0u8; NATIVE_BODY_MD5_HISTORY_RECORD_LEN - 2]);
+    raw.extend_from_slice(&0u16.to_le_bytes());
+    raw.push(0);
+    Ok(raw)
+}
+
+const A_VAR_SPAN: usize = 2000;
+const A_VAR_ARRAY_SPAN: usize = 32;
+const A_VAR_FLAG_BASE: u16 = 1;
+const A_VAR_TWO_BIT_BASE: u16 = 2001;
+const A_VAR_FOUR_BIT_BASE: u16 = 4001;
+const A_VAR_BYTE_BASE: u16 = 6001;
+const A_VAR_SHORT_BASE: u16 = 8001;
+const A_VAR_INT_BASE: u16 = 10001;
+const A_VAR_ARRAY_BASE: u16 = 20001;
+const A_VAR_HIGH_FLAG_BASE: u16 = 26001;
+const A_VAR_HIGH_BYTE_BASE: u16 = 28001;
+const A_VAR_HIGH_U16_BASE: u16 = 30001;
+
+fn var_bank_count(
+    vars: &BTreeMap<u16, i32>,
+    base: u16,
+    span: usize,
+    configured: Option<u16>,
+) -> usize {
+    if let Some(count) = configured {
+        return usize::from(count).min(span);
+    }
+    vars.iter()
+        .filter(|(id, value)| **id >= base && **value != 0)
+        .filter_map(|(id, _)| {
+            let index = usize::from(*id - base);
+            (index < span).then_some(index)
+        })
+        .map(|index| index + 1)
+        .max()
+        .unwrap_or(0)
+}
+
+fn push_packed_bits(out: &mut Vec<u8>, width: u8, values: impl Iterator<Item = u8>) {
+    let per_byte = 8 / usize::from(width);
+    let mut byte = 0u8;
+    let mut used = 0usize;
+    for value in values {
+        byte |= (value & ((1u8 << width) - 1)) << (used * usize::from(width));
+        used += 1;
+        if used == per_byte {
+            out.push(byte);
+            byte = 0;
+            used = 0;
+        }
+    }
+    if used != 0 {
+        out.push(byte);
+    }
+}
+
+fn push_packed_flags(out: &mut Vec<u8>, set: impl Iterator<Item = bool>) {
+    let mut byte = 0u8;
+    let mut used = 0usize;
+    for flag in set {
+        if flag {
+            byte |= 1u8 << used;
+        }
+        used += 1;
+        if used == 8 {
+            out.push(byte);
+            byte = 0;
+            used = 0;
+        }
+    }
+    if used != 0 {
+        out.push(byte);
+    }
+}
+
+fn encode_a_var_segments(
+    vars: &BTreeMap<u16, i32>,
+    counts: Option<NativeVarCounts>,
+    array_index: u16,
+) -> Result<Vec<Vec<u8>>, NativeIssue> {
+    let mut segments = vec![Vec::new(); NATIVE_BODY_SEGMENTS];
+
+    let count = var_bank_count(vars, A_VAR_INT_BASE, A_VAR_SPAN, counts.map(|c| c.int_vars));
+    segments[0].reserve(count.saturating_mul(4));
+    for index in 0..count {
+        let value = vars
+            .get(&(A_VAR_INT_BASE + index as u16))
+            .copied()
+            .unwrap_or(0);
+        segments[0].extend_from_slice(&value.to_le_bytes());
+    }
+
+    let count = var_bank_count(vars, A_VAR_SHORT_BASE, A_VAR_SPAN, counts.map(|c| c.short_vars));
+    segments[1].reserve(count.saturating_mul(2));
+    for index in 0..count {
+        let value = vars
+            .get(&(A_VAR_SHORT_BASE + index as u16))
+            .copied()
+            .unwrap_or(0) as i16;
+        segments[1].extend_from_slice(&value.to_le_bytes());
+    }
+
+    let count = var_bank_count(vars, A_VAR_BYTE_BASE, A_VAR_SPAN, counts.map(|c| c.byte_vars));
+    segments[2].reserve(count);
+    for index in 0..count {
+        let value = vars
+            .get(&(A_VAR_BYTE_BASE + index as u16))
+            .copied()
+            .unwrap_or(0) as u8;
+        segments[2].push(value);
+    }
+
+    let count = var_bank_count(
+        vars,
+        A_VAR_FOUR_BIT_BASE,
+        A_VAR_SPAN,
+        counts.map(|c| c.four_bit_vars),
+    );
+    push_packed_bits(
+        &mut segments[3],
+        4,
+        (0..count).map(|index| {
+            vars.get(&(A_VAR_FOUR_BIT_BASE + index as u16))
+                .copied()
+                .unwrap_or(0) as u8
+        }),
+    );
+
+    let count = var_bank_count(
+        vars,
+        A_VAR_TWO_BIT_BASE,
+        A_VAR_SPAN,
+        counts.map(|c| c.two_bit_vars),
+    );
+    push_packed_bits(
+        &mut segments[4],
+        2,
+        (0..count).map(|index| {
+            vars.get(&(A_VAR_TWO_BIT_BASE + index as u16))
+                .copied()
+                .unwrap_or(0) as u8
+        }),
+    );
+
+    let count = var_bank_count(
+        vars,
+        A_VAR_FLAG_BASE,
+        A_VAR_SPAN,
+        counts.map(|c| c.flag_vars),
+    );
+    push_packed_flags(
+        &mut segments[5],
+        (0..count).map(|index| {
+            vars.get(&(A_VAR_FLAG_BASE + index as u16))
+                .copied()
+                .unwrap_or(0)
+                != 0
+        }),
+    );
+
+    let count = var_bank_count(
+        vars,
+        A_VAR_ARRAY_BASE,
+        A_VAR_ARRAY_SPAN,
+        counts.map(|c| c.array_records),
+    );
+    segments[6].resize(count.saturating_mul(32), 0);
+    if usize::from(array_index) < 8 {
+        for record in 0..count {
+            let value = vars
+                .get(&(A_VAR_ARRAY_BASE + record as u16))
+                .copied()
+                .unwrap_or(0);
+            let at = record * 32 + usize::from(array_index) * 4;
+            segments[6][at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    let count = var_bank_count(
+        vars,
+        A_VAR_HIGH_FLAG_BASE,
+        A_VAR_SPAN,
+        counts.map(|c| c.high_flag_vars),
+    );
+    push_packed_flags(
+        &mut segments[7],
+        (0..count).map(|index| {
+            vars.get(&(A_VAR_HIGH_FLAG_BASE + index as u16))
+                .copied()
+                .unwrap_or(0)
+                != 0
+        }),
+    );
+
+    let count = var_bank_count(
+        vars,
+        A_VAR_HIGH_BYTE_BASE,
+        A_VAR_SPAN,
+        counts.map(|c| c.high_byte_vars),
+    );
+    for index in 0..count {
+        let value = vars
+            .get(&(A_VAR_HIGH_BYTE_BASE + index as u16))
+            .copied()
+            .unwrap_or(0) as u8;
+        segments[8].push(value);
+    }
+
+    let count = var_bank_count(
+        vars,
+        A_VAR_HIGH_U16_BASE,
+        A_VAR_SPAN,
+        counts.map(|c| c.high_u16_vars),
+    );
+    for index in 0..count {
+        let value = vars
+            .get(&(A_VAR_HIGH_U16_BASE + index as u16))
+            .copied()
+            .unwrap_or(0) as u16;
+        segments[9].extend_from_slice(&value.to_le_bytes());
+    }
+
+    for segment in &segments {
+        if segment.len() > usize::from(u16::MAX) {
+            return Err(NativeIssue::new(
+                NativeIssueKind::BadLength,
+                "extended variable segment overflows its length field",
+            ));
+        }
+    }
+    Ok(segments)
+}
+
+fn decode_a_var_segments(
+    segments: &[&[u8]],
+    array_index: u16,
+    vars: &mut BTreeMap<u16, i32>,
+) {
+    for (index, chunk) in segments[0].as_chunks::<4>().0.iter().enumerate() {
+        let value = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if value != 0 {
+            vars.insert(A_VAR_INT_BASE + index as u16, value);
+        }
+    }
+    for (index, chunk) in segments[1].as_chunks::<2>().0.iter().enumerate() {
+        let value = i16::from_le_bytes([chunk[0], chunk[1]]);
+        if value != 0 {
+            vars.insert(A_VAR_SHORT_BASE + index as u16, i32::from(value));
+        }
+    }
+    for (index, &byte) in segments[2].iter().enumerate() {
+        let value = byte as i8;
+        if value != 0 {
+            vars.insert(A_VAR_BYTE_BASE + index as u16, i32::from(value));
+        }
+    }
+    for (byte_index, &byte) in segments[3].iter().enumerate() {
+        for nibble in 0..2usize {
+            let value = (byte >> (nibble * 4)) & 0x0f;
+            if value != 0 {
+                vars.insert(
+                    A_VAR_FOUR_BIT_BASE + (byte_index * 2 + nibble) as u16,
+                    i32::from(value),
+                );
+            }
+        }
+    }
+    for (byte_index, &byte) in segments[4].iter().enumerate() {
+        for field in 0..4usize {
+            let value = (byte >> (field * 2)) & 0x03;
+            if value != 0 {
+                vars.insert(
+                    A_VAR_TWO_BIT_BASE + (byte_index * 4 + field) as u16,
+                    i32::from(value),
+                );
+            }
+        }
+    }
+    for (byte_index, &byte) in segments[5].iter().enumerate() {
+        for bit in 0..8usize {
+            if byte & (1 << bit) != 0 {
+                vars.insert(
+                    A_VAR_FLAG_BASE + (byte_index * 8 + bit) as u16,
+                    1,
+                );
+            }
+        }
+    }
+    if usize::from(array_index) < 8 {
+        for (record, chunk) in segments[6].as_chunks::<32>().0.iter().enumerate() {
+            if record >= A_VAR_ARRAY_SPAN {
+                break;
+            }
+            let at = usize::from(array_index) * 4;
+            let value = i32::from_le_bytes([
+                chunk[at],
+                chunk[at + 1],
+                chunk[at + 2],
+                chunk[at + 3],
+            ]);
+            if value != 0 {
+                vars.insert(A_VAR_ARRAY_BASE + record as u16, value);
+            }
+        }
+    }
+    for (byte_index, &byte) in segments[7].iter().enumerate() {
+        for bit in 0..8usize {
+            if byte & (1 << bit) != 0 {
+                vars.insert(
+                    A_VAR_HIGH_FLAG_BASE + (byte_index * 8 + bit) as u16,
+                    1,
+                );
+            }
+        }
+    }
+    for (index, &byte) in segments[8].iter().enumerate() {
+        if byte != 0 {
+            vars.insert(A_VAR_HIGH_BYTE_BASE + index as u16, i32::from(byte));
+        }
+    }
+    for (index, chunk) in segments[9].as_chunks::<2>().0.iter().enumerate() {
+        let value = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if value != 0 {
+            vars.insert(A_VAR_HIGH_U16_BASE + index as u16, i32::from(value));
+        }
+    }
+}
+
+fn encode_a_body(
+    position: NativeScriptPosition,
+    tables: NativeBodyTables,
+    string_vars: &BTreeMap<u16, [String; TEXT_SLOTS]>,
+    scene_layers: &[NativeBodyLayer],
+    script_vars: &BTreeMap<u16, i32>,
+) -> Result<Vec<u8>, NativeIssue> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(NATIVE_BODY_XXH_VERSION);
+    payload.push(0);
+    payload.push(3);
+    let segments = encode_a_var_segments(
+        script_vars,
+        tables.var_counts,
+        tables.script_array_index.unwrap_or(0),
+    )?;
+    for segment in &segments {
+        payload.extend_from_slice(&(segment.len() as u16).to_le_bytes());
+        payload.extend_from_slice(segment);
+    }
+    if let Some(pairs) = tables.script_pairs {
+        if pairs.is_empty() {
+            payload.extend_from_slice(&0u16.to_le_bytes());
+        } else {
+            let count = u16::try_from(pairs.len() + 1).map_err(|_| {
+                NativeIssue::new(NativeIssueKind::BadLength, "extended pair table overflows")
+            })?;
+            payload.extend_from_slice(&count.to_le_bytes());
+            for pair in pairs {
+                payload.extend_from_slice(&pair.script_slot.to_le_bytes());
+                payload.extend_from_slice(&pair.text_id.to_le_bytes());
+            }
+        }
+    } else {
+        payload.extend_from_slice(&0u16.to_le_bytes());
+    }
+    let group_count = string_vars
+        .keys()
+        .filter(|id| **id >= NATIVE_BODY_STRING_VAR_BASE)
+        .map(|id| id - NATIVE_BODY_STRING_VAR_BASE + 1)
+        .max()
+        .unwrap_or(0)
+        .min(512);
+    payload.extend_from_slice(&group_count.to_le_bytes());
+    for index in 0..group_count {
+        let id = NATIVE_BODY_STRING_VAR_BASE + index;
+        let texts = string_vars.get(&id);
+        for slot in 0..3usize {
+            if let Some(text) = texts.and_then(|values| values.get(slot)) {
+                push_utf16_nul(&mut payload, text);
+            } else {
+                payload.extend_from_slice(&0u16.to_le_bytes());
+            }
+        }
+    }
+    payload.extend_from_slice(&(position.script_slot as u16).to_le_bytes());
+    payload.push((position.script_offset & 0xff) as u8);
+    payload.push(((position.script_offset >> 8) & 0xff) as u8);
+    payload.push(((position.script_offset >> 16) & 0xff) as u8);
+    payload.extend_from_slice(&0u16.to_le_bytes());
+    payload.extend_from_slice(&0u16.to_le_bytes());
+    payload.push(0);
+    payload.push(NATIVE_BODY_FRAME_SLOTS as u8);
+    let frames = tables.script_frames.unwrap_or_default();
+    for frame in frames {
+        payload.extend_from_slice(&frame.slot.to_le_bytes());
+        payload.extend_from_slice(&frame.aux.to_le_bytes());
+        payload.push((frame.offset & 0xff) as u8);
+        payload.push(((frame.offset >> 8) & 0xff) as u8);
+        payload.push(((frame.offset >> 16) & 0xff) as u8);
+        payload.extend_from_slice(&frame.build_time.to_le_bytes());
+        payload.extend_from_slice(&frame.handle.to_le_bytes());
+    }
+    let depth = tables
+        .script_array_index
+        .unwrap_or_else(|| {
+            frames
+                .iter()
+                .take_while(|frame| frame.slot != 0 || frame.offset != 0)
+                .count() as u16
+        })
+        .min(NATIVE_BODY_FRAME_SLOTS as u16);
+    payload.extend_from_slice(&depth.to_le_bytes());
+    payload.push(0);
+    payload.push(0x60);
+    let layers: Vec<&NativeBodyLayer> = scene_layers
+        .iter()
+        .filter(|layer| {
+            layer.image != 0
+                && usize::from(layer.low) < NATIVE_BODY_LAYER_ROWS
+                && usize::from(layer.high) < NATIVE_BODY_LAYER_COLUMNS
+        })
+        .take(NATIVE_BODY_LAYER_SLOTS)
+        .collect();
+    payload.push(layers.len() as u8);
+    payload.push(NATIVE_BODY_LAYER_RECORD_LEN as u8);
+    for layer in layers {
+        payload.push(layer.low);
+        payload.push(layer.high);
+        let mut record = [0u8; NATIVE_BODY_LAYER_RECORD_LEN];
+        record[0x30..0x34].copy_from_slice(&layer.position[0].to_le_bytes());
+        record[0x3c..0x40].copy_from_slice(&layer.position[1].to_le_bytes());
+        record[0x4c..0x4e].copy_from_slice(&layer.image.to_le_bytes());
+        record[0x74..0x78].copy_from_slice(&layer.scale[0].to_le_bytes());
+        record[0x78..0x7c].copy_from_slice(&layer.scale[1].to_le_bytes());
+        for channel in [0x7c, 0x7e, 0x80] {
+            record[channel..channel + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+        }
+        record[0x82..0x84].copy_from_slice(&f32_to_half(layer.opacity).to_le_bytes());
+        record[0x86..0x88].copy_from_slice(&0x00ffu16.to_le_bytes());
+        record[0x97] = 0x0f;
+        record[0x98] = 0x18;
+        payload.extend_from_slice(&record);
+    }
+    if let Some(tail) = tables.script_tail {
+        let mut tail = tail;
+        let build_at = a_tail_build_time_offset(&tail, 0, tail.len())?;
+        if build_at + 12 > tail.len() {
+            return Err(NativeIssue::new(
+                NativeIssueKind::Truncated,
+                "preserved extended tail is too short",
+            ));
+        }
+        tail[build_at..build_at + 4]
+            .copy_from_slice(&tables.script_build_time.unwrap_or(0).to_le_bytes());
+        tail[build_at + 4..build_at + 12]
+            .copy_from_slice(&tables.script_handle.unwrap_or(0).to_le_bytes());
+        payload.extend_from_slice(&tail);
+    } else {
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        payload.push(0);
+        payload.push(0);
+        payload.push(0);
+        payload.push(0);
+        payload.push(0);
+        payload.push(0);
+        payload.push(0);
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        payload.extend_from_slice(&tables.script_build_time.unwrap_or(0).to_le_bytes());
+        payload.extend_from_slice(&tables.script_handle.unwrap_or(0).to_le_bytes());
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        payload.push(0);
+        payload.push(0);
+        payload.push(0);
+        payload.push(0);
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        payload.extend_from_slice(&[0u8; 9]);
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        payload.push(0);
+    }
+    let main_len = u16::try_from(payload.len() + 2).map_err(|_| {
+        NativeIssue::new(NativeIssueKind::BadLength, "extended main record overflows")
+    })?;
+    let mut raw = Vec::new();
+    raw.extend_from_slice(NATIVE_BODY_XXH_VERSION);
+    raw.push(0);
+    raw.extend_from_slice(&main_len.to_le_bytes());
+    raw.extend_from_slice(&payload);
+    if let Some(trailer) = tables.script_trailer {
+        raw.extend_from_slice(&trailer);
+    } else {
+        // history_count=0, two-byte padding, queue_count=0, final zero byte.
+        raw.extend_from_slice(&[0u8; 7]);
+    }
+    Ok(raw)
+}
+
+/// Extract the A after-layer tail and post-main history/queue trailer verbatim
+/// so an overwrite can preserve scene-object/entry/history structures whose
+/// runtime semantics are not yet mapped.
+pub fn a_preserved_tail_sections(raw: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let header_end = raw.iter().take(32).position(|&byte| byte == 0)?;
+    let header_len = header_end + 1;
+    let main_len = usize::from(body_read_u16(raw, header_len, "extended main").ok()?);
+    let main_end = header_len.checked_add(main_len)?;
+    if main_end > raw.len() {
+        return None;
+    }
+    let mut cursor = header_len.checked_add(2)?;
+    let payload_header_end = raw
+        .get(cursor..main_end)?
+        .iter()
+        .position(|&byte| byte == 0)?;
+    cursor += payload_header_end + 1;
+    let languages = usize::from(*raw.get(cursor)?);
+    if languages == 0 || languages > 16 {
+        return None;
+    }
+    cursor += 1;
+    for _ in 0..NATIVE_BODY_SEGMENTS {
+        let length = usize::from(body_read_u16(raw, cursor, "extended block").ok()?);
+        cursor = cursor.checked_add(2 + length)?;
+    }
+    let pairs = usize::from(body_read_u16(raw, cursor, "extended pairs").ok()?).saturating_sub(1);
+    cursor = cursor.checked_add(2 + pairs * 4)?;
+    let strings = usize::from(body_read_u16(raw, cursor, "extended strings").ok()?);
+    cursor = cursor.checked_add(2)?;
+    for _ in 0..strings {
+        for _ in 0..languages {
+            let _ = read_utf16_nul(raw, &mut cursor, main_end, "extended string").ok()?;
+        }
+    }
+    if cursor + 11 > main_end {
+        return None;
+    }
+    let frames = usize::from(*raw.get(cursor + 10)?);
+    cursor = cursor.checked_add(11 + frames * NATIVE_BODY_FRAME_LEN)?;
+    cursor = cursor.checked_add(2)?;
+    let scene_count = usize::from(*raw.get(cursor)?);
+    let scene_len = usize::from(*raw.get(cursor + 1)?);
+    cursor = cursor.checked_add(2 + scene_count * (1 + scene_len))?;
+    let layer_count = usize::from(*raw.get(cursor)?);
+    let layer_len = usize::from(*raw.get(cursor + 1)?);
+    cursor = cursor.checked_add(2 + layer_count * (2 + layer_len))?;
+    if cursor > main_end {
+        return None;
+    }
+    Some((raw[cursor..main_end].to_vec(), raw[main_end..].to_vec()))
+}
+
+fn read_utf16_nul(
+    raw: &[u8],
+    cursor: &mut usize,
+    end: usize,
+    what: &str,
+) -> Result<String, NativeIssue> {
+    let start = *cursor;
+    let mut units = Vec::new();
+    loop {
+        let next = cursor
+            .checked_add(2)
+            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, what))?;
+        if next > end {
+            return Err(NativeIssue::new(NativeIssueKind::Truncated, what));
+        }
+        let unit = u16::from_le_bytes([raw[*cursor], raw[*cursor + 1]]);
+        *cursor = next;
+        if unit == 0 {
+            return Ok(String::from_utf16_lossy(&units));
+        }
+        units.push(unit);
+        if *cursor - start > MAX_NATIVE_BODY_STRING_BYTES {
+            return Err(NativeIssue::new(NativeIssueKind::BadLength, what));
+        }
+    }
+}
+
+fn read_f32_at(bytes: &[u8], at: usize, what: &str) -> Result<f32, NativeIssue> {
     let end = at
         .checked_add(4)
         .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, what))?;
@@ -883,452 +1479,6 @@ fn half_to_f32(bits: u16) -> f32 {
     f32::from_bits(value)
 }
 
-fn xxh64_read_utf16_string(
-    raw: &[u8],
-    cursor: &mut usize,
-    end: usize,
-) -> Result<String, NativeIssue> {
-    let start = *cursor;
-    let mut units = Vec::new();
-    loop {
-        let next = cursor
-            .checked_add(2)
-            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended string"))?;
-        if next > end {
-            return Err(NativeIssue::new(
-                NativeIssueKind::Truncated,
-                "extended string table is truncated",
-            ));
-        }
-        let unit = u16::from_le_bytes([raw[*cursor], raw[*cursor + 1]]);
-        *cursor = next;
-        if unit == 0 {
-            return Ok(String::from_utf16_lossy(&units));
-        }
-        units.push(unit);
-        if *cursor - start > MAX_NATIVE_BODY_STRING_BYTES {
-            return Err(NativeIssue::new(
-                NativeIssueKind::BadLength,
-                "extended string is too long",
-            ));
-        }
-    }
-}
-
-fn xxh64_read_script_fields(
-    raw: &[u8],
-    cursor: &mut usize,
-    end: usize,
-) -> Result<(u32, u32), NativeIssue> {
-    let fields_end = cursor
-        .checked_add(11)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended script fields"))?;
-    if fields_end > end {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Truncated,
-            "extended script fields are truncated",
-        ));
-    }
-    let script_slot = u32::from(body_read_u16(raw, *cursor, "extended script entry")?);
-    let script_offset = body_read_u24(raw, *cursor + 2, "extended script offset")?;
-    if raw[*cursor + 10] != NATIVE_BODY_SCRIPT_MARKER {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Unsupported,
-            "extended script marker differs from the recorded layout",
-        ));
-    }
-    let frame_count = usize::from(raw[*cursor + 10]);
-    *cursor = fields_end;
-    let frames_len = frame_count
-        .checked_mul(NATIVE_BODY_FRAME_LEN)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended frame stack"))?;
-    *cursor = cursor
-        .checked_add(frames_len)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended frame stack"))?;
-    if *cursor > end {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Truncated,
-            "extended frame stack is truncated",
-        ));
-    }
-    *cursor = cursor
-        .checked_add(2)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended frame stack"))?;
-    if *cursor > end {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Truncated,
-            "extended frame stack is truncated",
-        ));
-    }
-    Ok((script_slot, script_offset))
-}
-
-fn decode_xxh64_structured_content(
-    raw: &[u8],
-    content_start: usize,
-    main_end: usize,
-) -> Result<Xxh64PayloadContent, NativeIssue> {
-    let mut cursor = content_start;
-    let read_byte = |cursor: &mut usize, what: &str| -> Result<u8, NativeIssue> {
-        if *cursor >= main_end {
-            return Err(NativeIssue::new(NativeIssueKind::Truncated, what));
-        }
-        let value = raw[*cursor];
-        *cursor += 1;
-        Ok(value)
-    };
-    let read_i16 = |cursor: &mut usize, what: &str| -> Result<i16, NativeIssue> {
-        let end = cursor
-            .checked_add(2)
-            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, what))?;
-        if end > main_end {
-            return Err(NativeIssue::new(NativeIssueKind::Truncated, what));
-        }
-        let value = i16::from_le_bytes([raw[*cursor], raw[*cursor + 1]]);
-        *cursor = end;
-        Ok(value)
-    };
-
-    let languages = usize::from(read_byte(&mut cursor, "extended language count")?);
-    if languages == 0 || languages > 16 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Unsupported,
-            "extended language count is outside the recorded layout",
-        ));
-    }
-    for _ in 0..NATIVE_BODY_SEGMENTS {
-        let length = read_i16(&mut cursor, "extended state block length")?;
-        if length < 0 {
-            return Err(NativeIssue::new(
-                NativeIssueKind::BadLength,
-                "extended state block length is negative",
-            ));
-        }
-        cursor = cursor
-            .checked_add(length as usize)
-            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended state block"))?;
-        if cursor > main_end {
-            return Err(NativeIssue::new(
-                NativeIssueKind::Truncated,
-                "extended state block is truncated",
-            ));
-        }
-    }
-    let pair_count = usize::from(body_read_u16(raw, cursor, "extended pair count")?);
-    cursor = cursor
-        .checked_add(2)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended pair count"))?;
-    let pairs = pair_count.saturating_sub(1);
-    if pairs > 512 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "extended pair table is too large",
-        ));
-    }
-    let pair_bytes = pairs
-        .checked_mul(4)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended pair table"))?;
-    cursor = cursor
-        .checked_add(pair_bytes)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended pair table"))?;
-    if cursor > main_end {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Truncated,
-            "extended pair table is truncated",
-        ));
-    }
-    let string_count = read_i16(&mut cursor, "extended string table count")?;
-    if string_count < 0 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "extended string table count is negative",
-        ));
-    }
-    let string_count = usize::from(string_count as u16);
-    if string_count > 512 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "extended string table is too large",
-        ));
-    }
-    let mut string_vars = BTreeMap::new();
-    for index in 0..string_count {
-        let id = NATIVE_BODY_STRING_VAR_BASE
-            .checked_add(u16::try_from(index).map_err(|_| {
-                NativeIssue::new(NativeIssueKind::BadLength, "extended string id overflows")
-            })?)
-            .ok_or_else(|| {
-                NativeIssue::new(NativeIssueKind::BadLength, "extended string id overflows")
-            })?;
-        let mut texts: [String; TEXT_SLOTS] = Default::default();
-        for target in texts.iter_mut().take(languages) {
-            *target = xxh64_read_utf16_string(raw, &mut cursor, main_end)?;
-        }
-        for _ in TEXT_SLOTS..languages {
-            let _ = xxh64_read_utf16_string(raw, &mut cursor, main_end)?;
-        }
-        string_vars.insert(id, texts);
-    }
-    let (script_slot, script_offset) = xxh64_read_script_fields(raw, &mut cursor, main_end)?;
-
-    let scene_slot_count = usize::from(read_byte(&mut cursor, "extended scene slot count")?);
-    let scene_slot_len = usize::from(read_byte(&mut cursor, "extended scene slot length")?);
-    if scene_slot_count > 32 || scene_slot_len > NATIVE_BODY_SCENE_SLOT_LEN {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "extended scene slot table is outside the recorded layout",
-        ));
-    }
-    let scene_slots_bytes = scene_slot_count
-        .checked_mul(1 + scene_slot_len)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended scene slots"))?;
-    cursor = cursor
-        .checked_add(scene_slots_bytes)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended scene slots"))?;
-    if cursor > main_end {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Truncated,
-            "extended scene slots are truncated",
-        ));
-    }
-    let layer_count = usize::from(read_byte(&mut cursor, "extended scene layer count")?);
-    let layer_len = usize::from(read_byte(&mut cursor, "extended scene layer length")?);
-    if layer_count > NATIVE_BODY_LAYER_SLOTS || layer_len != NATIVE_BODY_LAYER_RECORD_LEN {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "extended scene layer table is outside the recorded layout",
-        ));
-    }
-    let mut scene_layers = Vec::new();
-    for _ in 0..layer_count {
-        let a = read_byte(&mut cursor, "extended scene layer row")?;
-        let b = read_byte(&mut cursor, "extended scene layer column")?;
-        let record_end = cursor
-            .checked_add(layer_len)
-            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended scene layer"))?;
-        if record_end > main_end {
-            return Err(NativeIssue::new(
-                NativeIssueKind::Truncated,
-                "extended scene layer is truncated",
-            ));
-        }
-        let record = &raw[cursor..record_end];
-        cursor = record_end;
-        if usize::from(a) >= NATIVE_BODY_LAYER_ROWS || usize::from(b) >= NATIVE_BODY_LAYER_COLUMNS {
-            return Err(NativeIssue::new(
-                NativeIssueKind::BadLength,
-                "extended scene layer handle is outside the recorded table",
-            ));
-        }
-        let image = body_read_u16(record, 0x4c, "extended scene layer image")?;
-        if image == 0 {
-            continue;
-        }
-        let x = xxh64_read_f32_at(record, 0x30, "extended scene layer x")?;
-        let y = xxh64_read_f32_at(record, 0x3c, "extended scene layer y")?;
-        let scale_x = xxh64_read_f32_at(record, 0x74, "extended scene layer scale x")?;
-        let scale_y = xxh64_read_f32_at(record, 0x78, "extended scene layer scale y")?;
-        if !x.is_finite() || !y.is_finite() || !scale_x.is_finite() || !scale_y.is_finite() {
-            return Err(NativeIssue::new(
-                NativeIssueKind::BadLength,
-                "extended scene layer geometry is not finite",
-            ));
-        }
-        let opacity = half_to_f32(body_read_u16(record, 0x82, "extended scene layer opacity")?);
-        if !opacity.is_finite() {
-            return Err(NativeIssue::new(
-                NativeIssueKind::BadLength,
-                "extended scene layer opacity is not finite",
-            ));
-        }
-        scene_layers.push(NativeBodyLayer {
-            low: a,
-            high: b,
-            image,
-            position: [x, y],
-            scale: [scale_x, scale_y],
-            opacity: opacity.clamp(0.0, 1.0),
-        });
-    }
-    Ok(Xxh64PayloadContent {
-        script_slot,
-        script_offset,
-        string_vars,
-        scene_layers,
-    })
-}
-
-fn decode_xxh64_legacy_content(
-    raw: &[u8],
-    payload_start: usize,
-    main_end: usize,
-) -> Result<(u32, u32), NativeIssue> {
-    let strings_start = payload_start
-        .checked_add(NATIVE_BODY_SCRIPT_STRINGS_OFFSET)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended script strings"))?;
-    if strings_start > main_end {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Truncated,
-            "extended script strings are truncated",
-        ));
-    }
-    let mut cursor = strings_start;
-    for _ in 0..NATIVE_BODY_SCRIPT_STRINGS {
-        let start = cursor;
-        loop {
-            let end = cursor
-                .checked_add(2)
-                .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended text"))?;
-            if end > main_end {
-                return Err(NativeIssue::new(
-                    NativeIssueKind::Truncated,
-                    "extended text slot is truncated",
-                ));
-            }
-            if raw[cursor] == 0 && raw[cursor + 1] == 0 {
-                cursor = end;
-                break;
-            }
-            cursor = end;
-            if cursor - start > MAX_NATIVE_BODY_STRING_BYTES {
-                return Err(NativeIssue::new(
-                    NativeIssueKind::BadLength,
-                    "extended text slot is too long",
-                ));
-            }
-        }
-    }
-    if cursor
-        .checked_add(11)
-        .is_none_or(|end| end > main_end)
-    {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Truncated,
-            "extended script fields are truncated",
-        ));
-    }
-    let script_slot = u32::from(body_read_u16(raw, cursor, "extended script entry")?);
-    let script_offset = body_read_u24(raw, cursor + 2, "extended script offset")?;
-    if raw[cursor + 10] != NATIVE_BODY_SCRIPT_MARKER {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Unsupported,
-            "extended script marker differs from the recorded layout",
-        ));
-    }
-    Ok((script_slot, script_offset))
-}
-
-fn decode_xxh64_native_body(raw: &[u8]) -> Result<NativeBodyState, NativeIssue> {
-    let version_len = raw
-        .iter()
-        .take(32)
-        .position(|&byte| byte == 0)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadMagic, "slot body header"))?;
-    if version_len == 0
-        || !raw[..version_len]
-            .iter()
-            .all(|byte| byte.is_ascii_graphic())
-    {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadMagic,
-            "slot body version text is invalid",
-        ));
-    }
-    let header_len = version_len + 1;
-    let block_start = header_len;
-    let main_len = usize::from(body_read_u16(raw, block_start, "extended main record")?);
-    if main_len < header_len + 2 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "extended main record is too short",
-        ));
-    }
-    let main_end = block_start
-        .checked_add(main_len)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended main record"))?;
-    if main_end > raw.len() {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Truncated,
-            "extended main record is truncated",
-        ));
-    }
-    let payload_start = block_start + 2;
-    let payload_header = raw
-        .get(payload_start..payload_start + header_len)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::Truncated, "extended payload header"))?;
-    if payload_header != &raw[..header_len] {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadMagic,
-            "extended payload version text differs from the body header",
-        ));
-    }
-    let content_start = payload_start
-        .checked_add(header_len)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended payload content"))?;
-    let content = if content_start < main_end && raw[content_start] == 3 {
-        decode_xxh64_structured_content(raw, content_start, main_end)?
-    } else {
-        let (script_slot, script_offset) =
-            decode_xxh64_legacy_content(raw, payload_start, main_end)?;
-        Xxh64PayloadContent {
-            script_slot,
-            script_offset,
-            string_vars: BTreeMap::new(),
-            scene_layers: Vec::new(),
-        }
-    };
-    let mut p = main_end;
-    let history_count = usize::from(body_read_u16(raw, p, "extended history count")?);
-    p = p
-        .checked_add(2)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended history count"))?;
-    body_skip_records(raw, &mut p, history_count, "extended history record")?;
-    let first_queue = usize::from(body_read_u16(raw, p, "extended queue count")?);
-    p = p
-        .checked_add(2)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended queue count"))?;
-    let queue_count = if first_queue == 0 {
-        let second = usize::from(body_read_u16(raw, p, "extended queue count")?);
-        p = p.checked_add(2).ok_or_else(|| {
-            NativeIssue::new(NativeIssueKind::BadLength, "extended queue count")
-        })?;
-        second
-    } else {
-        first_queue
-    };
-    body_skip_records(raw, &mut p, queue_count, "extended queue record")?;
-    let remaining = raw
-        .len()
-        .checked_sub(p)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended body tail"))?;
-    if remaining != 1 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "extended body does not end with the recorded single tail byte",
-        ));
-    }
-    if raw[p] != 0 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "extended body tail byte differs from the recorded value",
-        ));
-    }
-    Ok(finish_body_state_with_content(
-        NativeVariant::Xxh64,
-        raw.len(),
-        content.script_slot,
-        content.script_offset,
-        history_count,
-        queue_count,
-        1,
-        content.string_vars,
-        content.scene_layers,
-    ))
-}
-
-/// Decode the verified fields of an original slot body. The verified mapping is
-/// limited to the script entry and script byte offset; every other byte is
-/// preserved verbatim and counted as unknown. Malformed layouts are rejected.
 fn f32_to_half(value: f32) -> u16 {
     let bits = value.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
@@ -1359,135 +1509,806 @@ fn push_utf16_nul(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(&0u16.to_le_bytes());
 }
 
-/// Encode an extended slot body with verified scene layers and string
-/// variables. Blocks and state fields whose meaning is still open stay
-/// deterministic zeros; the encoded body decodes through the same structured
-/// reader used for original slots.
-pub fn encode_xxh64_body_with_restore(
-    position: NativeScriptPosition,
-    string_vars: &BTreeMap<u16, [String; TEXT_SLOTS]>,
-    scene_layers: &[NativeBodyLayer],
-) -> Result<Vec<u8>, NativeIssue> {
-    validate_native_script_position(position)?;
-    if scene_layers.len() > NATIVE_BODY_LAYER_SLOTS {
+/// Locate the serialized `_build_time` word in an extended main record tail.
+/// The scene object records are 9 bytes each and the entry list has 5-byte
+/// records; the five scene booleans occupy one byte before the byte-aligned
+/// fields resume.
+impl AExtendedTail {
+    pub fn parse(raw: &[u8], mut cursor: usize, main_end: usize) -> Result<Self, NativeIssue> {
+        let take = |cursor: &mut usize, count: usize, what: &str| -> Result<&[u8], NativeIssue> {
+            let end = cursor
+                .checked_add(count)
+                .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, what))?;
+            if end > main_end || end > raw.len() {
+                return Err(NativeIssue::new(NativeIssueKind::Truncated, what));
+            }
+            let slice = &raw[*cursor..end];
+            *cursor = end;
+            Ok(slice)
+        };
+        let scene_prefix: [u8; 5] = take(&mut cursor, 5, "extended scene fields")?
+            .try_into()
+            .map_err(|_| NativeIssue::new(NativeIssueKind::Truncated, "extended scene fields"))?;
+        let object_count = usize::from(take(&mut cursor, 1, "extended scene objects")?[0]);
+        let mut scene_objects = Vec::with_capacity(object_count);
+        for _ in 0..object_count {
+            let record = take(&mut cursor, 9, "extended scene object")?;
+            let script_offset =
+                u32::from(record[0]) | (u32::from(record[1]) << 8) | (u32::from(record[2]) << 16);
+            let trailing: [u8; 6] = record[3..9]
+                .try_into()
+                .map_err(|_| NativeIssue::new(NativeIssueKind::Truncated, "extended scene object"))?;
+            scene_objects.push(AExtendedSceneObject {
+                script_offset,
+                trailing,
+            });
+        }
+        let state_726 = take(&mut cursor, 1, "extended state 726")?[0];
+        let state_flags = take(&mut cursor, 1, "extended state flags")?[0];
+        let state_1794 = take(&mut cursor, 1, "extended state 1794")?[0];
+        let entry_count = usize::from(take(&mut cursor, 1, "extended state entries")?[0]);
+        let mut entries = Vec::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            let record: [u8; 5] = take(&mut cursor, 5, "extended state entry")?
+                .try_into()
+                .map_err(|_| NativeIssue::new(NativeIssueKind::Truncated, "extended state entry"))?;
+            entries.push(record);
+        }
+        let state_fields: [u8; 7] = take(&mut cursor, 7, "extended state fields")?
+            .try_into()
+            .map_err(|_| NativeIssue::new(NativeIssueKind::Truncated, "extended state fields"))?;
+        let build_time = u32::from_le_bytes(
+            take(&mut cursor, 4, "extended build time")?
+                .try_into()
+                .map_err(|_| NativeIssue::new(NativeIssueKind::Truncated, "extended build time"))?,
+        );
+        let script_handle = u64::from_le_bytes(
+            take(&mut cursor, 8, "extended script handle")?
+                .try_into()
+                .map_err(|_| NativeIssue::new(NativeIssueKind::Truncated, "extended script handle"))?,
+        );
+        let trailing = raw[cursor..main_end].to_vec();
+        Ok(Self {
+            scene_prefix,
+            scene_objects,
+            state_726,
+            state_flags,
+            state_1794,
+            entries,
+            state_fields,
+            build_time,
+            script_handle,
+            trailing,
+        })
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, NativeIssue> {
+        let object_count = u8::try_from(self.scene_objects.len()).map_err(|_| {
+            NativeIssue::new(NativeIssueKind::BadLength, "extended scene-object count overflows")
+        })?;
+        let entry_count = u8::try_from(self.entries.len()).map_err(|_| {
+            NativeIssue::new(NativeIssueKind::BadLength, "extended state-entry count overflows")
+        })?;
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.scene_prefix);
+        out.push(object_count);
+        for object in &self.scene_objects {
+            out.push((object.script_offset & 0xff) as u8);
+            out.push(((object.script_offset >> 8) & 0xff) as u8);
+            out.push(((object.script_offset >> 16) & 0xff) as u8);
+            out.extend_from_slice(&object.trailing);
+        }
+        out.extend_from_slice(&[self.state_726, self.state_flags, self.state_1794, entry_count]);
+        for entry in &self.entries {
+            out.extend_from_slice(entry);
+        }
+        out.extend_from_slice(&self.state_fields);
+        out.extend_from_slice(&self.build_time.to_le_bytes());
+        out.extend_from_slice(&self.script_handle.to_le_bytes());
+        out.extend_from_slice(&self.trailing);
+        Ok(out)
+    }
+}
+
+impl AHistoryQueueTrailer {
+    pub fn parse(raw: &[u8], main_end: usize) -> Result<Self, NativeIssue> {
+        let read_u16 = |cursor: &mut usize, what: &str| -> Result<u16, NativeIssue> {
+            let end = cursor
+                .checked_add(2)
+                .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, what))?;
+            let slice = raw
+                .get(*cursor..end)
+                .ok_or_else(|| NativeIssue::new(NativeIssueKind::Truncated, what))?;
+            *cursor = end;
+            Ok(u16::from_le_bytes([slice[0], slice[1]]))
+        };
+        let read_records =
+            |cursor: &mut usize, count: usize, kind: &str| -> Result<Vec<u16>, NativeIssue> {
+                if count > 4096 {
+                    return Err(NativeIssue::new(
+                        NativeIssueKind::BadLength,
+                        "extended history/queue count exceeds capacity",
+                    ));
+                }
+                let mut lengths = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let start = *cursor;
+                    let length = read_u16(cursor, kind)?;
+                    if length < 2 {
+                        return Err(NativeIssue::new(
+                            NativeIssueKind::BadLength,
+                            "extended history/queue record length is too small",
+                        ));
+                    }
+                    let end = start.checked_add(usize::from(length)).ok_or_else(|| {
+                        NativeIssue::new(NativeIssueKind::BadLength, "extended record")
+                    })?;
+                    if end > raw.len() {
+                        return Err(NativeIssue::new(
+                            NativeIssueKind::Truncated,
+                            "extended history/queue record is truncated",
+                        ));
+                    }
+                    *cursor = end;
+                    lengths.push(length);
+                }
+                Ok(lengths)
+            };
+        if main_end > raw.len() {
+            return Err(NativeIssue::new(
+                NativeIssueKind::Truncated,
+                "extended history/queue trailer is truncated",
+            ));
+        }
+        let mut cursor = main_end;
+        let history_count = usize::from(read_u16(&mut cursor, "extended history count")?);
+        if history_count == 0 {
+            cursor = cursor
+                .checked_add(2)
+                .filter(|&end| end <= raw.len())
+                .ok_or_else(|| {
+                    NativeIssue::new(NativeIssueKind::Truncated, "extended history padding is truncated")
+                })?;
+        }
+        let history_record_lengths = read_records(&mut cursor, history_count, "extended history record")?;
+        let queue_count = usize::from(read_u16(&mut cursor, "extended queue count")?);
+        let queue_record_lengths = read_records(&mut cursor, queue_count, "extended queue record")?;
+        if cursor + 1 != raw.len() {
+            return Err(NativeIssue::new(
+                NativeIssueKind::BadLength,
+                "extended trailer length does not match its records",
+            ));
+        }
+        if raw[cursor] != 0 {
+            return Err(NativeIssue::new(
+                NativeIssueKind::BadLength,
+                "extended trailer final byte is not zero",
+            ));
+        }
+        Ok(Self {
+            history_record_lengths,
+            queue_record_lengths,
+        })
+    }
+
+    pub fn history_count(&self) -> usize {
+        self.history_record_lengths.len()
+    }
+
+    pub fn queue_count(&self) -> usize {
+        self.queue_record_lengths.len()
+    }
+}
+
+fn a_tail_build_time_offset(raw: &[u8], mut cursor: usize, main_end: usize) -> Result<usize, NativeIssue> {
+    let advance = |cursor: &mut usize, count: usize, what: &str| -> Result<(), NativeIssue> {
+        let next = cursor
+            .checked_add(count)
+            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, what))?;
+        if next > main_end {
+            return Err(NativeIssue::new(NativeIssueKind::Truncated, what));
+        }
+        *cursor = next;
+        Ok(())
+    };
+    let read_byte = |cursor: &mut usize, what: &str| -> Result<u8, NativeIssue> {
+        if *cursor >= main_end {
+            return Err(NativeIssue::new(NativeIssueKind::Truncated, what));
+        }
+        let value = raw[*cursor];
+        *cursor += 1;
+        Ok(value)
+    };
+    // scene_field_x (u16), scene_field_y (u8), half float (u16), obj count.
+    advance(&mut cursor, 5, "extended scene fields")?;
+    let objects = usize::from(read_byte(&mut cursor, "extended scene objects")?);
+    advance(
+        &mut cursor,
+        objects
+            .checked_mul(9)
+            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended scene objects"))?,
+        "extended scene objects",
+    )?;
+    advance(&mut cursor, 1, "extended state 726")?;
+    // Five packed boolean bits fill one byte; the next byte-aligned writer
+    // leaves the remaining three bits clear.
+    advance(&mut cursor, 1, "extended state flags")?;
+    advance(&mut cursor, 1, "extended state 1794")?;
+    let entries = usize::from(read_byte(&mut cursor, "extended state entries")?);
+    advance(
+        &mut cursor,
+        entries
+            .checked_mul(5)
+            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended state entries"))?,
+        "extended state entries",
+    )?;
+    // v1795 (u8), v1797 (u8), v2296 (u16), v2330 (u8), v2298 (u16).
+    advance(&mut cursor, 7, "extended state fields")?;
+    if cursor + 4 > main_end {
         return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "native scene layer count exceeds the recorded table",
+            NativeIssueKind::Truncated,
+            "extended build time is truncated",
         ));
     }
-    let mut max_string = None;
-    for &id in string_vars.keys() {
-        if id < NATIVE_BODY_STRING_VAR_BASE
-            || u32::from(id) - u32::from(NATIVE_BODY_STRING_VAR_BASE) >= 512
-        {
-            return Err(NativeIssue::new(
-                NativeIssueKind::BadLength,
-                "native string variable id is outside the recorded table",
-            ));
-        }
-        max_string = Some(max_string.map_or(id, |current: u16| current.max(id)));
+    Ok(cursor)
+}
+
+fn a_body_build_time_from_script_offset(
+    raw: &[u8],
+    script_at: usize,
+    main_end: usize,
+) -> Result<usize, NativeIssue> {
+    if script_at + 11 > main_end {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "extended script fields are truncated",
+        ));
     }
-    for layer in scene_layers {
-        if usize::from(layer.low) >= NATIVE_BODY_LAYER_ROWS
-            || usize::from(layer.high) >= NATIVE_BODY_LAYER_COLUMNS
-        {
-            return Err(NativeIssue::new(
-                NativeIssueKind::BadLength,
-                "native scene layer handle is outside the recorded table",
-            ));
-        }
-        if layer.image == 0
-            || !layer.position[0].is_finite()
-            || !layer.position[1].is_finite()
-            || !layer.scale[0].is_finite()
-            || !layer.scale[1].is_finite()
-            || !layer.opacity.is_finite()
-        {
-            return Err(NativeIssue::new(
-                NativeIssueKind::BadLength,
-                "native scene layer geometry is invalid",
-            ));
-        }
+    let frame_count = usize::from(raw[script_at + 10]);
+    let mut cursor = script_at
+        .checked_add(11)
+        .and_then(|value| value.checked_add(frame_count.checked_mul(NATIVE_BODY_FRAME_LEN)?))
+        .and_then(|value| value.checked_add(2))
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended frames"))?;
+    if cursor + 2 > main_end {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "extended scene slots are truncated",
+        ));
     }
-    let mut payload = Vec::new();
-    payload.extend_from_slice(NATIVE_BODY_XXH_VERSION);
-    payload.push(0);
-    payload.push(3);
+    let scene_count = usize::from(raw[cursor]);
+    let scene_len = usize::from(raw[cursor + 1]);
+    cursor = cursor
+        .checked_add(2)
+        .and_then(|value| value.checked_add(scene_count.checked_mul(1 + scene_len)?))
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended scene slots"))?;
+    if cursor + 2 > main_end {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "extended layers are truncated",
+        ));
+    }
+    let layer_count = usize::from(raw[cursor]);
+    let layer_len = usize::from(raw[cursor + 1]);
+    cursor = cursor
+        .checked_add(2)
+        .and_then(|value| value.checked_add(layer_count.checked_mul(2 + layer_len)?))
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended layers"))?;
+    if cursor > main_end {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "extended layers are truncated",
+        ));
+    }
+    a_tail_build_time_offset(raw, cursor, main_end)
+}
+
+fn decode_a_body(raw: &[u8]) -> Result<NativeBodyState, NativeIssue> {
+    let header_end = raw[..raw.len().min(32)]
+        .iter()
+        .position(|&byte| byte == 0)
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadMagic, "extended body header"))?;
+    let header_len = header_end + 1;
+    let main_len = usize::from(body_read_u16(raw, header_len, "extended main record")?);
+    if main_len < 2 {
+        return Err(NativeIssue::new(
+            NativeIssueKind::BadLength,
+            "extended main record is too short",
+        ));
+    }
+    let main_end = header_len
+        .checked_add(main_len)
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended main record"))?;
+    if main_end > raw.len() {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "extended main record is truncated",
+        ));
+    }
+    let mut cursor = header_len + 2;
+    let payload_header_end = raw[cursor..main_end]
+        .iter()
+        .position(|&byte| byte == 0)
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadMagic, "extended payload header"))?;
+    cursor += payload_header_end + 1;
+    let read_byte = |cursor: &mut usize, what: &str| -> Result<u8, NativeIssue> {
+        if *cursor >= main_end {
+            return Err(NativeIssue::new(NativeIssueKind::Truncated, what));
+        }
+        let value = raw[*cursor];
+        *cursor += 1;
+        Ok(value)
+    };
+    let languages = usize::from(read_byte(&mut cursor, "extended language count")?);
+    if languages == 0 || languages > 16 {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Unsupported,
+            "extended language count is outside the recorded layout",
+        ));
+    }
+    let mut var_segments: Vec<&[u8]> = Vec::with_capacity(NATIVE_BODY_SEGMENTS);
     for _ in 0..NATIVE_BODY_SEGMENTS {
-        payload.extend_from_slice(&0i16.to_le_bytes());
+        let length = body_read_u16(raw, cursor, "extended state block length")? as i16;
+        cursor += 2;
+        if length < 0 {
+            return Err(NativeIssue::new(
+                NativeIssueKind::BadLength,
+                "extended state block length is negative",
+            ));
+        }
+        let end = cursor
+            .checked_add(length as usize)
+            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended state block"))?;
+        if end > main_end {
+            return Err(NativeIssue::new(
+                NativeIssueKind::Truncated,
+                "extended state block is truncated",
+            ));
+        }
+        var_segments.push(&raw[cursor..end]);
+        cursor = end;
     }
-    payload.extend_from_slice(&4u16.to_le_bytes());
-    for _ in 0..3 {
-        payload.extend_from_slice(&0u16.to_le_bytes());
-        payload.extend_from_slice(&0u16.to_le_bytes());
+    let pair_count = usize::from(body_read_u16(raw, cursor, "extended pair count")?);
+    cursor += 2;
+    let pairs = pair_count.saturating_sub(1);
+    if pairs > 512 {
+        return Err(NativeIssue::new(
+            NativeIssueKind::BadLength,
+            "extended pair table is too large",
+        ));
     }
-    let string_groups = max_string.map_or(0usize, |id| {
-        usize::from(id - NATIVE_BODY_STRING_VAR_BASE) + 1
-    });
-    payload.extend_from_slice(&(string_groups as u16).to_le_bytes());
-    for index in 0..string_groups {
-        let id = NATIVE_BODY_STRING_VAR_BASE + index as u16;
-        let texts = string_vars.get(&id);
-        for slot in 0..TEXT_SLOTS {
-            if let Some(text) = texts.and_then(|values| values.get(slot)) {
-                push_utf16_nul(&mut payload, text);
-            } else {
-                payload.extend_from_slice(&0u16.to_le_bytes());
+    let mut script_pairs = Vec::with_capacity(pairs);
+    for _ in 0..pairs {
+        if cursor + 4 > main_end {
+            return Err(NativeIssue::new(
+                NativeIssueKind::Truncated,
+                "extended pair table is truncated",
+            ));
+        }
+        script_pairs.push(NativeBodyPair {
+            script_slot: body_read_u16(raw, cursor, "extended pair slot")?,
+            text_id: body_read_u16(raw, cursor + 2, "extended pair text")?,
+        });
+        cursor += 4;
+    }
+    let string_count = usize::from(body_read_u16(raw, cursor, "extended string count")?);
+    cursor += 2;
+    if string_count > 512 {
+        return Err(NativeIssue::new(
+            NativeIssueKind::BadLength,
+            "extended string table is too large",
+        ));
+    }
+    let mut string_vars = BTreeMap::new();
+    for index in 0..string_count {
+        let id = u16::try_from(index)
+            .ok()
+            .and_then(|value| NATIVE_BODY_STRING_VAR_BASE.checked_add(value))
+            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended string id"))?;
+        let mut texts: [String; TEXT_SLOTS] = Default::default();
+        for slot in texts.iter_mut().take(languages) {
+            *slot = read_utf16_nul(raw, &mut cursor, main_end, "extended string")?;
+        }
+        for _ in TEXT_SLOTS..languages {
+            let _ = read_utf16_nul(raw, &mut cursor, main_end, "extended string")?;
+        }
+        string_vars.insert(id, texts);
+    }
+    let script_slot = u32::from(body_read_u16(raw, cursor, "extended script entry")?);
+    let script_offset = body_read_u24(raw, cursor + 2, "extended script offset")?;
+    if cursor + 11 > main_end {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "extended script fields are truncated",
+        ));
+    }
+    let frame_count = usize::from(raw[cursor + 10]);
+    if frame_count > NATIVE_BODY_FRAME_SLOTS {
+        return Err(NativeIssue::new(
+            NativeIssueKind::BadLength,
+            "extended frame count is outside the recorded layout",
+        ));
+    }
+    cursor += 11;
+    let frames_len = frame_count
+        .checked_mul(NATIVE_BODY_FRAME_LEN)
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended frames"))?;
+    let array_index_at = cursor
+        .checked_add(frames_len)
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended frames"))?;
+    if array_index_at + 2 > main_end {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "extended frames are truncated",
+        ));
+    }
+    let mut script_frames = Vec::with_capacity(frame_count);
+    for _ in 0..frame_count {
+        let frame = &raw[cursor..cursor + NATIVE_BODY_FRAME_LEN];
+        script_frames.push(NativeBodyFrame {
+            slot: u16::from_le_bytes([frame[0], frame[1]]),
+            aux: u16::from_le_bytes([frame[2], frame[3]]),
+            offset: u32::from(frame[4]) | (u32::from(frame[5]) << 8) | (u32::from(frame[6]) << 16),
+            build_time: body_read_u32(frame, 7, "extended frame build time")?,
+            handle: body_read_u64(frame, 11, "extended frame handle")?,
+        });
+        cursor += NATIVE_BODY_FRAME_LEN;
+    }
+    let script_array_index =
+        body_read_u16(raw, array_index_at, "extended script array index")?;
+    cursor = array_index_at + 2;
+    let scene_slot_count = usize::from(read_byte(&mut cursor, "extended scene slots")?);
+    let scene_slot_len = usize::from(read_byte(&mut cursor, "extended scene slot length")?);
+    if scene_slot_count > 32 || scene_slot_len > NATIVE_BODY_SCENE_SLOT_LEN {
+        return Err(NativeIssue::new(
+            NativeIssueKind::BadLength,
+            "extended scene slots are outside the recorded layout",
+        ));
+    }
+    cursor = cursor
+        .checked_add(scene_slot_count * (1 + scene_slot_len))
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended scene slots"))?;
+    if cursor > main_end {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "extended scene slots are truncated",
+        ));
+    }
+    let layer_count = usize::from(read_byte(&mut cursor, "extended layers")?);
+    let layer_len = usize::from(read_byte(&mut cursor, "extended layer length")?);
+    if layer_count > NATIVE_BODY_LAYER_SLOTS || layer_len != NATIVE_BODY_LAYER_RECORD_LEN {
+        return Err(NativeIssue::new(
+            NativeIssueKind::BadLength,
+            "extended layers are outside the recorded layout",
+        ));
+    }
+    let mut scene_layers = Vec::new();
+    for _ in 0..layer_count {
+        let low = read_byte(&mut cursor, "extended layer row")?;
+        let high = read_byte(&mut cursor, "extended layer column")?;
+        let record_end = cursor
+            .checked_add(layer_len)
+            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended layer"))?;
+        if record_end > main_end {
+            return Err(NativeIssue::new(
+                NativeIssueKind::Truncated,
+                "extended layer is truncated",
+            ));
+        }
+        let record = &raw[cursor..record_end];
+        cursor = record_end;
+        if usize::from(low) >= NATIVE_BODY_LAYER_ROWS
+            || usize::from(high) >= NATIVE_BODY_LAYER_COLUMNS
+        {
+            return Err(NativeIssue::new(
+                NativeIssueKind::BadLength,
+                "extended layer handle is outside the recorded table",
+            ));
+        }
+        let image = body_read_u16(record, 0x4c, "extended layer image")?;
+        if image == 0 {
+            continue;
+        }
+        let position = [
+            read_f32_at(record, 0x30, "extended layer x")?,
+            read_f32_at(record, 0x3c, "extended layer y")?,
+        ];
+        let scale = [
+            read_f32_at(record, 0x74, "extended layer scale x")?,
+            read_f32_at(record, 0x78, "extended layer scale y")?,
+        ];
+        let opacity = half_to_f32(body_read_u16(record, 0x82, "extended layer opacity")?);
+        if !position[0].is_finite()
+            || !position[1].is_finite()
+            || !scale[0].is_finite()
+            || !scale[1].is_finite()
+            || !opacity.is_finite()
+        {
+            return Err(NativeIssue::new(
+                NativeIssueKind::BadLength,
+                "extended layer geometry is not finite",
+            ));
+        }
+        scene_layers.push(NativeBodyLayer {
+            low,
+            high,
+            image,
+            position,
+            scale,
+            opacity: opacity.clamp(0.0, 1.0),
+        });
+    }
+    let a_tail = AExtendedTail::parse(raw, cursor, main_end)?;
+    let script_build_time = Some(a_tail.build_time);
+    let script_handle = Some(a_tail.script_handle);
+    let mut script_vars = BTreeMap::new();
+    decode_a_var_segments(&var_segments, script_array_index, &mut script_vars);
+    let trailer = AHistoryQueueTrailer::parse(raw, main_end)?;
+    let history_records = trailer.history_count();
+    let queue_records = trailer.queue_count();
+    Ok(finish_body_state_with_content(
+        NativeVariant::Xxh64,
+        raw.len(),
+        script_slot,
+        script_offset,
+        None,
+        script_build_time,
+        script_array_index,
+        script_handle,
+        script_frames,
+        script_pairs,
+        script_vars,
+        history_records,
+        queue_records,
+        0,
+        string_vars,
+        scene_layers,
+    ))
+}
+
+fn decode_b_body(raw: &[u8]) -> Result<NativeBodyState, NativeIssue> {
+    let main_len = usize::from(body_read_u16(raw, 0, "version-1 main record")?);
+    if main_len < 2 {
+        return Err(NativeIssue::new(
+            NativeIssueKind::BadLength,
+            "version-1 main record is too short",
+        ));
+    }
+    if main_len > raw.len() {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "version-1 main record is truncated",
+        ));
+    }
+    let main_end = main_len;
+    let mut cursor = 2usize;
+    let mut var_segments: Vec<&[u8]> = Vec::with_capacity(NATIVE_BODY_SEGMENTS);
+    for _ in 0..NATIVE_BODY_SEGMENTS {
+        let length = usize::from(body_read_u16(raw, cursor, "version-1 prefix length")?);
+        let start = cursor + 2;
+        let end = start
+            .checked_add(length)
+            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "version-1 prefix"))?;
+        if end > main_end {
+            return Err(NativeIssue::new(
+                NativeIssueKind::Truncated,
+                "version-1 prefix is truncated",
+            ));
+        }
+        var_segments.push(&raw[start..end]);
+        cursor = end;
+    }
+    let count1 = usize::from(body_read_u16(raw, cursor, "version-1 count1")?);
+    cursor += 2;
+    let entries = count1.min(4);
+    cursor = cursor
+        .checked_add(entries * 2)
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "version-1 count1"))?;
+    if cursor > main_end {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "version-1 count1 table is truncated",
+        ));
+    }
+    let string_count = usize::from(body_read_u16(raw, cursor, "version-1 string count")?);
+    cursor += 2;
+    if string_count > 512 {
+        return Err(NativeIssue::new(
+            NativeIssueKind::BadLength,
+            "version-1 string table is too large",
+        ));
+    }
+    let mut string_vars = BTreeMap::new();
+    for index in 0..string_count {
+        let text = read_utf16_nul(raw, &mut cursor, main_end, "version-1 string")?;
+        if let Ok(id) = u16::try_from(index).map(|value| 101u16.saturating_add(value)) {
+            let mut texts: [String; TEXT_SLOTS] = Default::default();
+            if let Some(slot) = texts.first_mut() {
+                *slot = text;
+            }
+            string_vars.insert(id, texts);
+        }
+    }
+    if cursor + 11 > main_end {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "version-1 script fields are truncated",
+        ));
+    }
+    let script_slot = u32::from(body_read_u16(raw, cursor, "version-1 script slot")?);
+    let script_offset = body_read_u24(raw, cursor + 2, "version-1 script offset")?;
+    let frame_count = usize::from(raw[cursor + 10]);
+    cursor += 11;
+    if frame_count > 0 {
+        let frames_len = frame_count
+            .checked_mul(9)
+            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "version-1 frames"))?;
+        cursor = cursor
+            .checked_add(frames_len + 2)
+            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "version-1 frames"))?;
+        if cursor > main_end {
+            return Err(NativeIssue::new(
+                NativeIssueKind::Truncated,
+                "version-1 frames are truncated",
+            ));
+        }
+    }
+    if cursor + 2 > main_end {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "version-1 object table header is truncated",
+        ));
+    }
+    let object_count = usize::from(raw[cursor]);
+    let object_len = usize::from(raw[cursor + 1]);
+    cursor += 2;
+    if object_len > 0x54 {
+        return Err(NativeIssue::new(
+            NativeIssueKind::BadLength,
+            "version-1 object length is outside the recorded layout",
+        ));
+    }
+    cursor = cursor
+        .checked_add(object_count.saturating_mul(1 + object_len))
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "version-1 objects"))?;
+    if cursor > main_end {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "version-1 object table is truncated",
+        ));
+    }
+    if cursor + 2 > main_end {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "version-1 layer table header is truncated",
+        ));
+    }
+    let layer_count = usize::from(raw[cursor]);
+    let layer_len = usize::from(raw[cursor + 1]);
+    if layer_len > 0x7c {
+        return Err(NativeIssue::new(
+            NativeIssueKind::BadLength,
+            "version-1 layer length is outside the recorded layout",
+        ));
+    }
+    let _ = (layer_count, layer_len);
+    let mut tail = main_end;
+    if tail + 2 > raw.len() {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "version-1 history count is truncated",
+        ));
+    }
+    let history_count = usize::from(u16::from_le_bytes([raw[tail], raw[tail + 1]]));
+    tail += 2;
+    if history_count > 60 {
+        return Err(NativeIssue::new(
+            NativeIssueKind::BadLength,
+            "version-1 history count exceeds capacity",
+        ));
+    }
+    let history_records = history_count;
+    if history_count == 0 {
+        if tail + 2 > raw.len() {
+            return Err(NativeIssue::new(
+                NativeIssueKind::Truncated,
+                "version-1 history padding is truncated",
+            ));
+        }
+        tail += 2;
+    } else {
+        for _ in 0..history_count {
+            if tail + 2 > raw.len() {
+                return Err(NativeIssue::new(
+                    NativeIssueKind::Truncated,
+                    "version-1 history record length is truncated",
+                ));
+            }
+            let length = usize::from(u16::from_le_bytes([raw[tail], raw[tail + 1]]));
+            if length < 2 {
+                return Err(NativeIssue::new(
+                    NativeIssueKind::BadLength,
+                    "version-1 history record length is too small",
+                ));
+            }
+            tail = tail
+                .checked_add(length)
+                .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "history record"))?;
+            if tail > raw.len() {
+                return Err(NativeIssue::new(
+                    NativeIssueKind::Truncated,
+                    "version-1 history record is truncated",
+                ));
             }
         }
     }
-    push_body_script_fields(&mut payload, position);
-    payload.resize(
-        payload.len() + NATIVE_BODY_FRAME_COUNT * NATIVE_BODY_FRAME_LEN,
-        0,
-    );
-    payload.extend_from_slice(&0u16.to_le_bytes());
-    payload.push(0);
-    payload.push(NATIVE_BODY_SCENE_SLOT_LEN as u8);
-    payload.push(scene_layers.len() as u8);
-    payload.push(NATIVE_BODY_LAYER_RECORD_LEN as u8);
-    for layer in scene_layers {
-        payload.push(layer.low);
-        payload.push(layer.high);
-        let mut record = [0u8; NATIVE_BODY_LAYER_RECORD_LEN];
-        record[0x30..0x34].copy_from_slice(&layer.position[0].to_le_bytes());
-        record[0x3c..0x40].copy_from_slice(&layer.position[1].to_le_bytes());
-        record[0x4c..0x4e].copy_from_slice(&layer.image.to_le_bytes());
-        record[0x74..0x78].copy_from_slice(&layer.scale[0].to_le_bytes());
-        record[0x78..0x7c].copy_from_slice(&layer.scale[1].to_le_bytes());
-        for channel in [0x7c, 0x7e, 0x80] {
-            record[channel..channel + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+    if tail + 2 > raw.len() {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "version-1 queue count is truncated",
+        ));
+    }
+    let queue_count = usize::from(u16::from_le_bytes([raw[tail], raw[tail + 1]]));
+    if queue_count > 500 {
+        return Err(NativeIssue::new(
+            NativeIssueKind::BadLength,
+            "version-1 queue count exceeds capacity",
+        ));
+    }
+    let queue_records = queue_count;
+    tail += 2;
+    for _ in 0..queue_count {
+        if tail + 2 > raw.len() {
+            return Err(NativeIssue::new(
+                NativeIssueKind::Truncated,
+                "version-1 queue record length is truncated",
+            ));
         }
-        record[0x82..0x84].copy_from_slice(&f32_to_half(layer.opacity).to_le_bytes());
-        record[0x86..0x88].copy_from_slice(&0x00ffu16.to_le_bytes());
-        record[0x97] = 0x0f;
-        record[0x98] = 0x18;
-        payload.extend_from_slice(&record);
+        let length = usize::from(u16::from_le_bytes([raw[tail], raw[tail + 1]]));
+        if length < 2 {
+            return Err(NativeIssue::new(
+                NativeIssueKind::BadLength,
+                "version-1 queue record length is too small",
+            ));
+        }
+        tail = tail
+            .checked_add(length)
+            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "queue record"))?;
+        if tail > raw.len() {
+            return Err(NativeIssue::new(
+                NativeIssueKind::Truncated,
+                "version-1 queue record is truncated",
+            ));
+        }
     }
-    payload.resize(payload.len() + 64, 0);
-    let main_len = u16::try_from(payload.len() + 2).map_err(|_| {
-        NativeIssue::new(NativeIssueKind::BadLength, "native body main record overflows")
-    })?;
-    let mut raw = Vec::new();
-    raw.extend_from_slice(NATIVE_BODY_XXH_VERSION);
-    raw.push(0);
-    raw.extend_from_slice(&main_len.to_le_bytes());
-    raw.extend_from_slice(&payload);
-    raw.extend_from_slice(&0u16.to_le_bytes());
-    raw.extend_from_slice(&0u16.to_le_bytes());
-    raw.extend_from_slice(&0u16.to_le_bytes());
-    raw.push(0);
-    Ok(raw)
-}
-
-pub fn decode_native_body(
-    variant: NativeVariant,
-    raw: &[u8],
-) -> Result<NativeBodyState, NativeIssue> {
-    match variant {
-        NativeVariant::Md5 => decode_md5_native_body(raw),
-        NativeVariant::Xxh64 => decode_xxh64_native_body(raw),
+    if tail + 1 > raw.len() {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "version-1 tail byte is truncated",
+        ));
     }
+    let build_count_at = md5_b_build_count_offset(raw)?;
+    let script_build_count = body_read_u16(raw, build_count_at, "version-1 build count")?;
+    let mut script_vars = BTreeMap::new();
+    decode_a_var_segments(&var_segments, 0, &mut script_vars);
+    Ok(finish_body_state_with_content(
+        NativeVariant::Md5,
+        raw.len(),
+        script_slot,
+        script_offset,
+        Some(script_build_count),
+        None,
+        0,
+        None,
+        Vec::new(),
+        Vec::new(),
+        script_vars,
+        history_records,
+        queue_records,
+        0,
+        string_vars,
+        Vec::new(),
+    ))
 }
 
 fn validate_native_script_position(position: NativeScriptPosition) -> Result<(), NativeIssue> {
@@ -1506,286 +2327,211 @@ fn validate_native_script_position(position: NativeScriptPosition) -> Result<(),
     Ok(())
 }
 
-fn push_body_script_fields(out: &mut Vec<u8>, position: NativeScriptPosition) {
-    out.extend_from_slice(&(position.script_slot as u16).to_le_bytes());
-    out.push((position.script_offset & 0xff) as u8);
-    out.push(((position.script_offset >> 8) & 0xff) as u8);
-    out.push(((position.script_offset >> 16) & 0xff) as u8);
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.push(0);
-    out.push(NATIVE_BODY_SCRIPT_MARKER);
-}
-
-/// Earlier core builds wrote a minimal zero skeleton without the recorded
-/// record tail. Recognising that exact shape lets an overwrite replace it with
-/// the current layout while original slot bodies stay preserved verbatim.
-pub fn is_legacy_core_skeleton(variant: NativeVariant, raw: &[u8]) -> bool {
-    if decode_native_body(variant, raw).is_err() {
-        return false;
-    }
-    match variant {
-        NativeVariant::Md5 => is_old_core_md5_layout(raw),
-        NativeVariant::Xxh64 => raw.len() == 2530 && raw.starts_with(b"2\0"),
-    }
-}
-
-/// Append the verified version-1 record prefix. Fields whose meaning is not
-/// recorded stay deterministic zeros; only the script position is written.
-fn push_md5_record_prefix(out: &mut Vec<u8>, position: NativeScriptPosition, full: bool) {
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(NATIVE_BODY_MD5_SCRIPT_STRINGS as u16).to_le_bytes());
-    for _ in 0..NATIVE_BODY_MD5_SCRIPT_STRINGS {
-        out.extend_from_slice(&0u16.to_le_bytes());
-    }
-    out.extend_from_slice(&(position.script_slot as u16).to_le_bytes());
-    out.push((position.script_offset & 0xff) as u8);
-    out.push(((position.script_offset >> 8) & 0xff) as u8);
-    out.push(((position.script_offset >> 16) & 0xff) as u8);
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.push(0);
-    out.push(0);
-    out.push(0);
-    out.push(0);
-    out.push(0);
-    out.push(0);
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.push(0);
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.push(0);
-    out.push(0);
-    out.push(0);
-    out.push(0);
-    out.push(0);
-    out.push(0);
-    out.push(0);
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.push(0);
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.push(0);
-    out.push(0);
-    out.push(0);
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&[0u8; 9]);
-    if full {
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.push(0);
-    }
-}
-
-/// Encode an original slot body carrying the verified script position. The
-/// structure lengths follow the readable slot record layout; fields whose
-/// meaning is not recorded stay deterministic zeros instead of guessed values.
-pub fn encode_native_body(
-    variant: NativeVariant,
-    position: NativeScriptPosition,
-) -> Result<Vec<u8>, NativeIssue> {
-    validate_native_script_position(position)?;
-    match variant {
-        NativeVariant::Md5 => {
-            let mut payload = Vec::new();
-            push_md5_record_prefix(&mut payload, position, true);
-            if payload.len() != NATIVE_BODY_MD5_MAIN_PREFIX_LEN {
-                return Err(NativeIssue::new(
-                    NativeIssueKind::BadLength,
-                    "version-1 record prefix length differs from the recorded layout",
-                ));
-            }
-            let payload_len = NATIVE_BODY_MD5_MAIN_RECORD_LEN - 2;
-            if payload.len() > payload_len {
-                return Err(NativeIssue::new(
-                    NativeIssueKind::BadLength,
-                    "native body main record fields exceed the recorded layout",
-                ));
-            }
-            payload.resize(payload_len, 0);
-            let mut raw = Vec::new();
-            raw.extend_from_slice(&(NATIVE_BODY_MD5_MAIN_RECORD_LEN as u16).to_le_bytes());
-            raw.extend_from_slice(&payload);
-            raw.extend_from_slice(&(NATIVE_BODY_MD5_HISTORY_RECORDS as u16).to_le_bytes());
-            for _ in 0..NATIVE_BODY_MD5_HISTORY_RECORDS {
-                raw.extend_from_slice(
-                    &(NATIVE_BODY_MD5_HISTORY_RECORD_LEN as u16).to_le_bytes(),
-                );
-                let mut history = Vec::new();
-                push_md5_record_prefix(&mut history, position, false);
-                if history.len() != NATIVE_BODY_MD5_HISTORY_PREFIX_LEN {
-                    return Err(NativeIssue::new(
-                        NativeIssueKind::BadLength,
-                        "version-1 history prefix length differs from the recorded layout",
-                    ));
-                }
-                history.resize(NATIVE_BODY_MD5_HISTORY_RECORD_LEN - 2, 0);
-                raw.extend_from_slice(&history);
-            }
-            raw.extend_from_slice(&0u16.to_le_bytes());
-            raw.push(0);
-            Ok(raw)
-        }
-        NativeVariant::Xxh64 => {
-            let header_len = NATIVE_BODY_XXH_VERSION.len() + 1;
-            if header_len > NATIVE_BODY_SCRIPT_STRINGS_OFFSET {
-                return Err(NativeIssue::new(
-                    NativeIssueKind::BadLength,
-                    "native body version header is too long",
-                ));
-            }
-            let mut payload = Vec::new();
-            payload.extend_from_slice(NATIVE_BODY_XXH_VERSION);
-            payload.push(0);
-            payload.resize(NATIVE_BODY_SCRIPT_STRINGS_OFFSET, 0);
-            payload.resize(
-                NATIVE_BODY_SCRIPT_STRINGS_OFFSET + NATIVE_BODY_SCRIPT_STRINGS * 2,
-                0,
-            );
-            push_body_script_fields(&mut payload, position);
-            payload.resize(payload.len() + NATIVE_BODY_XXH_MAIN_TAIL_LEN, 0);
-            let main_len = u16::try_from(payload.len() + 2).map_err(|_| {
-                NativeIssue::new(NativeIssueKind::BadLength, "native body main record overflows")
-            })?;
-            let mut raw = Vec::new();
-            raw.extend_from_slice(NATIVE_BODY_XXH_VERSION);
-            raw.push(0);
-            raw.extend_from_slice(&main_len.to_le_bytes());
-            raw.extend_from_slice(&payload);
-            raw.extend_from_slice(&0u16.to_le_bytes());
-            raw.extend_from_slice(&0u16.to_le_bytes());
-            raw.extend_from_slice(&(NATIVE_BODY_XXH_QUEUE_RECORDS as u16).to_le_bytes());
-            for _ in 0..NATIVE_BODY_XXH_QUEUE_RECORDS {
-                let record_start = raw.len();
-                raw.extend_from_slice(
-                    &(NATIVE_BODY_XXH_QUEUE_RECORD_LEN as u16).to_le_bytes(),
-                );
-                raw.extend_from_slice(NATIVE_BODY_XXH_VERSION);
-                raw.push(0);
-                raw.resize(record_start + NATIVE_BODY_XXH_QUEUE_RECORD_LEN, 0);
-            }
-            raw.push(0);
-            Ok(raw)
-        }
-    }
-}
-
-fn md5_body_script_offset(raw: &[u8]) -> Result<usize, NativeIssue> {
-    if is_old_core_md5_layout(raw) {
-        return Ok(26);
-    }
-    let main_len = usize::from(body_read_u16(raw, 0, "slot body main record")?);
-    if main_len < 4 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "slot body main record is too short",
-        ));
-    }
+fn md5_b_script_field_offset(raw: &[u8]) -> Result<usize, NativeIssue> {
+    let main_len = usize::from(body_read_u16(raw, 0, "version-1 main record")?);
     if main_len > raw.len() {
         return Err(NativeIssue::new(
             NativeIssueKind::Truncated,
-            "slot body main record is truncated",
+            "version-1 main record is truncated",
         ));
     }
-    Ok(parse_md5_record_prefix(raw, 0, main_len, true)?.script_field_at)
-}
-
-fn xxh64_body_script_offset(raw: &[u8]) -> Result<usize, NativeIssue> {
-    let version_len = raw
-        .iter()
-        .take(32)
-        .position(|&byte| byte == 0)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadMagic, "slot body header"))?;
-    let header_len = version_len + 1;
-    let block_start = header_len;
-    let main_len = usize::from(body_read_u16(raw, block_start, "extended main record")?);
-    if main_len < header_len + 2 {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadLength,
-            "extended main record is too short",
-        ));
-    }
-    let main_end = block_start
-        .checked_add(main_len)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended main record"))?;
-    if main_end > raw.len() {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Truncated,
-            "extended main record is truncated",
-        ));
-    }
-    let payload_start = block_start + 2;
-    let payload_header = raw
-        .get(payload_start..payload_start + header_len)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::Truncated, "extended payload header"))?;
-    if payload_header != &raw[..header_len] {
-        return Err(NativeIssue::new(
-            NativeIssueKind::BadMagic,
-            "extended payload version text differs from the body header",
-        ));
-    }
-    let strings_start = payload_start
-        .checked_add(NATIVE_BODY_SCRIPT_STRINGS_OFFSET)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended script strings"))?;
-    if strings_start > main_end {
-        return Err(NativeIssue::new(
-            NativeIssueKind::Truncated,
-            "extended script strings are truncated",
-        ));
-    }
-    let mut cursor = strings_start;
-    for _ in 0..NATIVE_BODY_SCRIPT_STRINGS {
-        let start = cursor;
-        loop {
-            let end = cursor
-                .checked_add(2)
-                .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "extended text"))?;
-            if end > main_end {
-                return Err(NativeIssue::new(
-                    NativeIssueKind::Truncated,
-                    "extended text slot is truncated",
-                ));
-            }
-            if raw[cursor] == 0 && raw[cursor + 1] == 0 {
-                cursor = end;
-                break;
-            }
-            cursor = end;
-            if cursor - start > MAX_NATIVE_BODY_STRING_BYTES {
-                return Err(NativeIssue::new(
-                    NativeIssueKind::BadLength,
-                    "extended text slot is too long",
-                ));
-            }
+    let mut cursor = 2usize;
+    for _ in 0..NATIVE_BODY_SEGMENTS {
+        let length = usize::from(body_read_u16(raw, cursor, "version-1 prefix length")?);
+        cursor = cursor
+            .checked_add(2 + length)
+            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "version-1 prefix"))?;
+        if cursor > main_len {
+            return Err(NativeIssue::new(
+                NativeIssueKind::Truncated,
+                "version-1 prefix is truncated",
+            ));
         }
     }
-    if cursor + 11 > main_end {
+    let count1 = usize::from(body_read_u16(raw, cursor, "version-1 count1")?);
+    cursor = cursor
+        .checked_add(2 + count1.min(4) * 2)
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "version-1 count1"))?;
+    if cursor > main_len {
         return Err(NativeIssue::new(
             NativeIssueKind::Truncated,
-            "extended script fields are truncated",
+            "version-1 count1 table is truncated",
+        ));
+    }
+    let strings = usize::from(body_read_u16(raw, cursor, "version-1 string count")?);
+    cursor += 2;
+    for _ in 0..strings {
+        let _ = read_utf16_nul(raw, &mut cursor, main_len, "version-1 string")?;
+    }
+    if cursor + 11 > main_len {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "version-1 script fields are truncated",
         ));
     }
     Ok(cursor)
 }
 
-/// Rewrite only the verified script position fields of an existing body,
-/// leaving every unknown byte verbatim. Malformed bodies are rejected.
+fn md5_b_build_count_offset(raw: &[u8]) -> Result<usize, NativeIssue> {
+    let main_len = usize::from(body_read_u16(raw, 0, "version-1 main record")?);
+    let mut cursor = md5_b_script_field_offset(raw)?;
+    let frame_count = usize::from(raw[cursor + 10]);
+    cursor += 11;
+    if frame_count > 0 {
+        let frame_bytes = frame_count
+            .checked_mul(9)
+            .and_then(|value| value.checked_add(2))
+            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "version-1 frames"))?;
+        cursor = cursor
+            .checked_add(frame_bytes)
+            .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "version-1 frames"))?;
+        if cursor > main_len {
+            return Err(NativeIssue::new(
+                NativeIssueKind::Truncated,
+                "version-1 frames are truncated",
+            ));
+        }
+    }
+    if cursor + 2 > main_len {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "version-1 object table header is truncated",
+        ));
+    }
+    let object_count = usize::from(raw[cursor]);
+    let object_len = usize::from(raw[cursor + 1]);
+    cursor += 2;
+    if object_len > 0x54 {
+        return Err(NativeIssue::new(
+            NativeIssueKind::BadLength,
+            "version-1 object length is outside the recorded layout",
+        ));
+    }
+    cursor = cursor
+        .checked_add(object_count.saturating_mul(1 + object_len))
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "version-1 objects"))?;
+    if cursor + 2 > main_len {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "version-1 layer table header is truncated",
+        ));
+    }
+    let layer_count = usize::from(raw[cursor]);
+    let layer_len = usize::from(raw[cursor + 1]);
+    cursor += 2;
+    if layer_len > 0x7c {
+        return Err(NativeIssue::new(
+            NativeIssueKind::BadLength,
+            "version-1 layer length is outside the recorded layout",
+        ));
+    }
+    cursor = cursor
+        .checked_add(layer_count.saturating_mul(2 + layer_len))
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "version-1 layers"))?;
+    if cursor + 5 > main_len {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "version-1 scene fields are truncated",
+        ));
+    }
+    cursor += 5;
+    if cursor >= main_len {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "version-1 scenario slots are truncated",
+        ));
+    }
+    let slot_count = usize::from(raw[cursor]);
+    cursor = cursor
+        .checked_add(1 + slot_count * 9)
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "version-1 scenario slots"))?;
+    if cursor + 4 > main_len {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "version-1 state fields are truncated",
+        ));
+    }
+    let entry_count = usize::from(raw[cursor + 3]);
+    cursor = cursor
+        .checked_add(4 + entry_count.saturating_mul(5))
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "version-1 entries"))?;
+    let at = cursor
+        .checked_add(7)
+        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "version-1 state fields"))?;
+    if at + 2 > main_len {
+        return Err(NativeIssue::new(
+            NativeIssueKind::Truncated,
+            "version-1 state fields are truncated",
+        ));
+    }
+    Ok(at)
+}
+
 pub fn patch_native_body_script_position(
     variant: NativeVariant,
     raw: &[u8],
     position: NativeScriptPosition,
 ) -> Result<Vec<u8>, NativeIssue> {
+    patch_native_body_script_position_with_tables(
+        variant,
+        raw,
+        position,
+        NativeBodyTables::default(),
+    )
+}
+
+/// Patch script position and the build match values without re-encoding the
+/// other body fields.
+pub fn patch_native_body_script_position_with_tables(
+    variant: NativeVariant,
+    raw: &[u8],
+    position: NativeScriptPosition,
+    tables: NativeBodyTables,
+) -> Result<Vec<u8>, NativeIssue> {
     validate_native_script_position(position)?;
     let _ = decode_native_body(variant, raw)?;
-    let at = match variant {
-        NativeVariant::Md5 => md5_body_script_offset(raw)?,
-        NativeVariant::Xxh64 => xxh64_body_script_offset(raw)?,
+    let (at, a_build_time_at) = match variant {
+        NativeVariant::Md5 => {
+            let _ = decode_b_body(raw)?;
+            (md5_b_script_field_offset(raw)?, None)
+        }
+        NativeVariant::Xxh64 => {
+            let _ = decode_a_body(raw)?;
+            let header_len = raw
+                .iter()
+                .take(32)
+                .position(|&byte| byte == 0)
+                .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadMagic, "extended header"))?
+                + 1;
+            let main_len = usize::from(body_read_u16(raw, header_len, "extended main")?);
+            let main_end = header_len + main_len;
+            let mut cursor = header_len + 2;
+            cursor += raw[cursor..main_end]
+                .iter()
+                .position(|&byte| byte == 0)
+                .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadMagic, "extended payload"))?
+                + 1;
+            let languages = usize::from(raw[cursor]);
+            cursor += 1;
+            for _ in 0..NATIVE_BODY_SEGMENTS {
+                let len = usize::from(body_read_u16(raw, cursor, "extended block")?);
+                cursor += 2 + len;
+            }
+            let pairs = usize::from(body_read_u16(raw, cursor, "extended pairs")?).saturating_sub(1);
+            cursor += 2 + pairs * 4;
+            let strings = usize::from(body_read_u16(raw, cursor, "extended strings")?);
+            cursor += 2;
+            for _ in 0..strings {
+                for _ in 0..languages {
+                    let _ = read_utf16_nul(raw, &mut cursor, main_end, "extended string")?;
+                }
+            }
+            let build_time_at = a_body_build_time_from_script_offset(raw, cursor, main_end)?;
+            (cursor, Some(build_time_at))
+        }
     };
     let mut out = raw.to_vec();
-    let end = at
-        .checked_add(5)
-        .ok_or_else(|| NativeIssue::new(NativeIssueKind::BadLength, "script fields offset"))?;
-    if end > out.len() {
+    if at + 5 > out.len() {
         return Err(NativeIssue::new(
             NativeIssueKind::Truncated,
             "script fields are truncated",
@@ -1795,6 +2541,38 @@ pub fn patch_native_body_script_position(
     out[at + 2] = (position.script_offset & 0xff) as u8;
     out[at + 3] = ((position.script_offset >> 8) & 0xff) as u8;
     out[at + 4] = ((position.script_offset >> 16) & 0xff) as u8;
+    if variant == NativeVariant::Md5
+        && let Some(build_count) = tables.script_build_count
+    {
+        let build_at = md5_b_build_count_offset(raw)?;
+        if build_at + 2 > out.len() {
+            return Err(NativeIssue::new(
+                NativeIssueKind::Truncated,
+                "version-1 build field is truncated",
+            ));
+        }
+        out[build_at..build_at + 2].copy_from_slice(&build_count.to_le_bytes());
+    }
+    if let Some(build_at) = a_build_time_at {
+        if let Some(build_time) = tables.script_build_time {
+            if build_at + 4 > out.len() {
+                return Err(NativeIssue::new(
+                    NativeIssueKind::Truncated,
+                    "extended build field is truncated",
+                ));
+            }
+            out[build_at..build_at + 4].copy_from_slice(&build_time.to_le_bytes());
+        }
+        if let Some(handle) = tables.script_handle {
+            if build_at + 12 > out.len() {
+                return Err(NativeIssue::new(
+                    NativeIssueKind::Truncated,
+                    "extended script handle is truncated",
+                ));
+            }
+            out[build_at + 4..build_at + 12].copy_from_slice(&handle.to_le_bytes());
+        }
+    }
     let state = decode_native_body(variant, &out)?;
     if state.script_slot != position.script_slot || state.script_offset != position.script_offset {
         return Err(NativeIssue::new(
@@ -5418,9 +6196,83 @@ impl NativeSlotWrite {
         info: NativeInfo,
         compression: CompressionKind,
     ) -> Result<Self, LucaError> {
+        Self::from_core_state_with_tables(
+            save,
+            slot,
+            variant,
+            info,
+            compression,
+            NativeBodyTables::default(),
+        )
+    }
+
+    /// Build a native write draft carrying the A `_build_time`, variable-bank
+    /// layout and the VM integer/flag state captured in the core snapshot.
+    pub fn from_core_state_with_tables(
+        save: &crate::save::SaveFile,
+        slot: u32,
+        variant: NativeVariant,
+        info: NativeInfo,
+        compression: CompressionKind,
+        tables: NativeBodyTables,
+    ) -> Result<Self, LucaError> {
         let position = save.script_position.unwrap_or_default();
-        let body = encode_native_body(variant, position)
-            .map_err(|issue| LucaError::Invalid(format!("core native body encode: {issue}")))?;
+        let string_vars: BTreeMap<u16, [String; TEXT_SLOTS]> = save
+            .state
+            .texts
+            .iter()
+            .map(|(id, value)| (*id, value.texts.clone()))
+            .collect();
+        let scene_layers: Vec<NativeBodyLayer> = save
+            .scene
+            .layers
+            .iter()
+            .filter_map(|layer| {
+                let image = layer.image.or(layer.update_image)?;
+                Some(NativeBodyLayer {
+                    low: layer.id.low(),
+                    high: layer.id.high(),
+                    image,
+                    position: layer.position,
+                    scale: layer.scale,
+                    opacity: layer.opacity,
+                })
+            })
+            .collect();
+        let mut script_vars = save.state.ints.clone();
+        for flag in &save.state.flags {
+            script_vars.entry(*flag).or_insert(1);
+        }
+        let mut tables = tables;
+        if tables.script_pairs.is_none() {
+            let max_id = save
+                .state
+                .pairs
+                .keys()
+                .copied()
+                .max()
+                .unwrap_or(0);
+            let slots = usize::from(max_id.max(3)).min(100);
+            let mut entries = vec![NativeBodyPair::default(); slots];
+            for (id, (script_slot, text_id)) in &save.state.pairs {
+                if let Some(slot) = entries.get_mut(usize::from(*id).saturating_sub(1)) {
+                    *slot = NativeBodyPair {
+                        script_slot: *script_slot,
+                        text_id: *text_id,
+                    };
+                }
+            }
+            tables.script_pairs = Some(entries);
+        }
+        let body = encode_native_body_with_tables(
+            variant,
+            position,
+            tables,
+            &string_vars,
+            &scene_layers,
+            &script_vars,
+        )
+        .map_err(|issue| LucaError::Invalid(format!("core native body encode: {issue}")))?;
         Ok(Self {
             slot,
             body,
@@ -7566,1040 +8418,1123 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    fn body_push_u16(out: &mut Vec<u8>, value: u16) {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn body_push_u24(out: &mut Vec<u8>, value: u32) {
-        out.extend_from_slice(&value.to_le_bytes()[..3]);
-    }
-
-    fn body_push_records(out: &mut Vec<u8>, records: &[Vec<u8>]) {
-        body_push_u16(out, records.len() as u16);
-        for record in records {
-            body_push_u16(out, (record.len() + 2) as u16);
-            out.extend_from_slice(record);
-        }
-    }
-
-    fn body_push_prefixed_records(out: &mut Vec<u8>, records: &[Vec<u8>]) {
-        body_push_u16(out, records.len() as u16);
-        for extra in records {
-            let mut payload = Vec::new();
-            push_md5_record_prefix(&mut payload, NativeScriptPosition::default(), false);
-            payload.extend_from_slice(extra);
-            body_push_u16(out, (payload.len() + 2) as u16);
-            out.extend_from_slice(&payload);
-        }
-    }
-
-    fn md5_body_fixture(
-        slot: u16,
-        offset: u32,
-        history: &[Vec<u8>],
-        queue: &[Vec<u8>],
-    ) -> Vec<u8> {
-        let position = NativeScriptPosition {
-            script_slot: u32::from(slot),
-            script_offset: offset,
-        };
-        let mut payload = Vec::new();
-        push_md5_record_prefix(&mut payload, position, true);
-        payload.resize(NATIVE_BODY_MD5_MAIN_RECORD_LEN - 2, 0);
-        let mut out = Vec::new();
-        body_push_u16(&mut out, NATIVE_BODY_MD5_MAIN_RECORD_LEN as u16);
-        out.extend_from_slice(&payload);
-        body_push_prefixed_records(&mut out, history);
-        body_push_prefixed_records(&mut out, queue);
-        out.push(0);
-        out
-    }
-
-    fn xxh_body_fixture(
-        version: &str,
-        slot: u16,
-        offset: u32,
-        history: &[Vec<u8>],
-        queue: &[Vec<u8>],
-        zero_queue_prefix: bool,
-    ) -> Vec<u8> {
-        let mut header = version.as_bytes().to_vec();
-        header.push(0);
-        let mut payload = header.clone();
-        payload.resize(NATIVE_BODY_SCRIPT_STRINGS_OFFSET, 0x55);
-        for index in 0..NATIVE_BODY_SCRIPT_STRINGS {
-            body_push_u16(&mut payload, 0x41 + index as u16);
-            if index % 3 == 0 {
-                body_push_u16(&mut payload, 0x1234);
-            }
-            body_push_u16(&mut payload, 0);
-        }
-        body_push_u16(&mut payload, slot);
-        body_push_u24(&mut payload, offset);
-        body_push_u16(&mut payload, 31);
-        body_push_u16(&mut payload, 32);
-        payload.push(0);
-        payload.push(NATIVE_BODY_SCRIPT_MARKER);
-        payload.extend_from_slice(&[0x77; 7]);
-        let block_start = header.len();
-        let mut raw = header;
-        raw.extend_from_slice(&[0, 0]);
-        raw.extend_from_slice(&payload);
-        let main_len = raw.len() - block_start;
-        raw[block_start..block_start + 2].copy_from_slice(&(main_len as u16).to_le_bytes());
-        body_push_records(&mut raw, history);
-        if zero_queue_prefix {
-            body_push_u16(&mut raw, 0);
-            body_push_u16(&mut raw, queue.len() as u16);
-            for record in queue {
-                body_push_u16(&mut raw, (record.len() + 2) as u16);
-                raw.extend_from_slice(record);
-            }
-        } else {
-            body_push_records(&mut raw, queue);
-        }
-        raw.push(0);
-        raw
-    }
-
-    fn synthetic_slot_and_container(variant: NativeVariant, body: &[u8]) -> (u32, Vec<u8>) {
-        let mut rest = RAW_TAG.to_vec();
-        rest.extend_from_slice(body);
-        let container = match variant {
-            NativeVariant::Md5 => wrap_container(&rest),
-            NativeVariant::Xxh64 => xxh_container(&rest),
-        };
-        (5, container)
-    }
-
-    #[test]
-    fn native_body_decoder_extracts_verified_fields_and_counts_unknown() {
-        let history = vec![vec![1, 2, 3]];
-        let queue = vec![vec![4, 5], vec![6, 7, 8]];
-        let body = md5_body_fixture(9, 4321, &history, &queue);
-        let state = decode_native_body(NativeVariant::Md5, &body).expect("md5 body decodes");
-        assert_eq!(state.variant, NativeVariant::Md5);
-        assert_eq!(state.verified_fields, NATIVE_BODY_VERIFIED_FIELDS);
-        assert_eq!(state.script_slot, 9);
-        assert_eq!(state.script_offset, 4321);
-        assert_eq!(state.history_records, 1);
-        assert_eq!(state.queue_records, 2);
-        assert_eq!(state.unknown_fields, 1 + 1 + 2 + 1);
-        assert_eq!(state.unknown_bytes, body.len() - 5);
-        assert_eq!(
-            state.state_hash,
-            decode_native_body(NativeVariant::Md5, &body)
-                .unwrap()
-                .state_hash
-        );
-        assert!(state.summary_line().contains("script_slot=9"));
-        assert!(state.summary_line().contains("script_offset=4321"));
-
-        let body_a = xxh_body_fixture("1.2.3.4", 12, 3456, &history, &queue, false);
-        let state_a = decode_native_body(NativeVariant::Xxh64, &body_a).expect("xxh body decodes");
-        assert_eq!(state_a.variant, NativeVariant::Xxh64);
-        assert_eq!(state_a.script_slot, 12);
-        assert_eq!(state_a.script_offset, 3456);
-        assert_eq!(state_a.history_records, 1);
-        assert_eq!(state_a.queue_records, 2);
-        assert_eq!(state_a.unknown_fields, 1 + 1 + 2 + 1);
-        assert_eq!(state_a.unknown_bytes, body_a.len() - 5);
-        assert_ne!(state.state_hash, state_a.state_hash);
-
-        let zero_prefix = vec![vec![9, 9], vec![8, 8], vec![7, 7]];
-        let body_zero = xxh_body_fixture("1.2.3.4", 12, 3456, &history, &zero_prefix, true);
-        let state_zero =
-            decode_native_body(NativeVariant::Xxh64, &body_zero).expect("zero-prefix body decodes");
-        assert_eq!(state_zero.queue_records, 3);
-        assert_eq!(state_zero.script_slot, 12);
-        assert_eq!(state_zero.script_offset, 3456);
-    }
-
-    #[test]
-    fn native_body_decoder_preserves_unknown_fields_and_rejects_malformed() {
-        let history = vec![vec![11, 12, 13]];
-        let queue = vec![vec![21, 22]];
-        for (variant, body) in [
-            (
-                NativeVariant::Md5,
-                md5_body_fixture(9, 4321, &history, &queue),
-            ),
-            (
-                NativeVariant::Xxh64,
-                xxh_body_fixture("1.2.3.4", 12, 3456, &history, &queue, false),
-            ),
-        ] {
-            let (slot, container_bytes) = synthetic_slot_and_container(variant, &body);
-            let report = parse_savedata(&container_bytes).expect("synthetic container parses");
-            let slot_import = NativeSlotImport {
-                slot,
-                container: report,
-                info: None,
-                thumbnail: None,
-            };
-            let decoded = slot_import.decode_body().expect("synthetic body decodes");
-            let mapped = crate::save::SaveFile::import_native(&slot_import);
-            let origin = mapped.native.as_ref().expect("origin attached");
-            assert_eq!(origin.body_semantics, "opaque");
-            assert_eq!(origin.body_state.as_ref(), Some(&decoded));
-            assert_eq!(origin.payload_hex, encode_hex(&body));
-            assert_eq!(origin.payload_bytes, body.len());
-            let encoded = mapped.encode().expect("snapshot encodes");
-            let restored = crate::save::SaveFile::decode(&encoded).expect("snapshot decodes");
-            assert_eq!(restored, mapped);
-            assert_eq!(
-                restored
-                    .native
-                    .as_ref()
-                    .and_then(|origin| origin.body_state.as_ref()),
-                Some(&decoded)
-            );
-
-            for cut in 0..body.len() {
-                assert!(
-                    decode_native_body(variant, &body[..cut]).is_err(),
-                    "{variant:?} truncation at {cut} must reject"
-                );
-            }
-            let mut extra = body.clone();
-            extra.push(0);
-            assert!(decode_native_body(variant, &extra).is_err());
-            if variant == NativeVariant::Md5 {
-                let mut bad_count1 = body.clone();
-                bad_count1[2..4].copy_from_slice(&513u16.to_le_bytes());
-                assert!(decode_native_body(variant, &bad_count1).is_err());
-                let mut bad_strings = body.clone();
-                bad_strings[4..6].copy_from_slice(&513u16.to_le_bytes());
-                assert!(decode_native_body(variant, &bad_strings).is_err());
-                let mut bad_frames = body.clone();
-                bad_frames[24] = 9;
-                assert!(decode_native_body(variant, &bad_frames).is_err());
-                let mut bad_scene_len = body.clone();
-                bad_scene_len[26] = 0x55;
-                assert!(decode_native_body(variant, &bad_scene_len).is_err());
-                let mut bad_layer_len = body.clone();
-                bad_layer_len[28] = 0x7d;
-                assert!(decode_native_body(variant, &bad_layer_len).is_err());
-                let mut bad_flags = body.clone();
-                bad_flags[66..68].copy_from_slice(&u16::MAX.to_le_bytes());
-                assert!(decode_native_body(variant, &bad_flags).is_err());
-                let mut bad_history_len = body.clone();
-                let history_at = NATIVE_BODY_MD5_MAIN_RECORD_LEN + 2;
-                bad_history_len[history_at..history_at + 2]
-                    .copy_from_slice(&0u16.to_le_bytes());
-                assert!(decode_native_body(variant, &bad_history_len).is_err());
-                let mut bad_tail = body.clone();
-                *bad_tail.last_mut().unwrap() = 1;
-                assert!(decode_native_body(variant, &bad_tail).is_err());
-            } else {
-                let mut bad_marker = body.clone();
-                let marker_scan = bad_marker
-                    .windows(2)
-                    .rposition(|pair| pair == [NATIVE_BODY_SCRIPT_MARKER, 0x77])
-                    .expect("marker location");
-                bad_marker[marker_scan] ^= 0xff;
-                assert!(decode_native_body(variant, &bad_marker).is_err());
-                let mut bad_tail = body.clone();
-                *bad_tail.last_mut().unwrap() = 1;
-                assert!(decode_native_body(variant, &bad_tail).is_err());
-            }
-        }
-        let body_a = xxh_body_fixture("1.2.3.4", 12, 3456, &history, &queue, false);
-        let mut bad_version = body_a.clone();
-        bad_version[0] = 0;
-        assert_eq!(
-            decode_native_body(NativeVariant::Xxh64, &bad_version)
-                .unwrap_err()
-                .kind,
-            NativeIssueKind::BadMagic
-        );
-        let mut bad_payload_header = body_a.clone();
-        let header_len = "1.2.3.4".len() + 1;
-        bad_payload_header[header_len + 2] = b'X';
-        assert!(decode_native_body(NativeVariant::Xxh64, &bad_payload_header).is_err());
-        let mut short_main = body_a.clone();
-        short_main[header_len..header_len + 2].copy_from_slice(&3u16.to_le_bytes());
-        assert!(decode_native_body(NativeVariant::Xxh64, &short_main).is_err());
-        let mut long_main = body_a;
-        long_main[header_len..header_len + 2].copy_from_slice(&u16::MAX.to_le_bytes());
-        assert!(decode_native_body(NativeVariant::Xxh64, &long_main).is_err());
-    }
-
-    #[test]
-    fn native_body_decoder_tracks_session_state_and_summary_aggregates() {
-        let history = vec![vec![1, 2, 3]];
-        let queue = vec![vec![4, 5]];
-        let body = md5_body_fixture(9, 4321, &history, &queue);
-        let (slot, container_bytes) = synthetic_slot_and_container(NativeVariant::Md5, &body);
-        let root = temp_root("native-body-session");
-        fs::write(root.join(format!("data{slot:03}.dat")), &container_bytes).expect("slot file");
-        let report = import_directory(&root).expect("directory imports");
-        let summary = report.body_summary();
-        assert_eq!(summary.slots, 1);
-        assert_eq!(summary.decoded, 1);
-        assert_eq!(summary.verified_fields, NATIVE_BODY_VERIFIED_FIELDS);
-        assert_eq!(summary.unknown_fields, 4);
-        assert_eq!(summary.unknown_bytes, body.len() - 5);
-        assert_eq!(summary.history_records, 1);
-        assert_eq!(summary.queue_records, 1);
-        let rendered = report.render();
-        assert!(rendered.contains("body_decoded=1"));
-        assert!(rendered.contains("body_verified_fields=2"));
-        assert!(rendered.contains(&format!("body_state_digest={:016x}", summary.digest)));
-        assert_eq!(report.render(), import_directory(&root).unwrap().render());
-
-        let session = crate::session::Session::new(1);
-        let imported = session
-            .import_native_saves(&root)
-            .expect("session imports native saves");
-        assert_eq!(imported.slots.len(), 1);
-        let first = session.diagnostics();
-        assert_eq!(first.native_body_decoded, 1);
-        assert_eq!(first.native_body_verified_fields, 2);
-        assert_eq!(first.native_body_unknown_fields, 4);
-        assert_eq!(first.native_body_unknown_bytes, body.len() - 5);
-        assert_ne!(first.native_body_state_hash, 0);
-        let states = session.native_body_states();
-        assert_eq!(states.get(&slot).map(|state| state.script_slot), Some(9));
-        assert_eq!(
-            states.get(&slot).map(|state| state.script_offset),
-            Some(4321)
-        );
-        let second = session.diagnostics();
-        assert_eq!(first.native_body_state_hash, second.native_body_state_hash);
-        let _ = session.close();
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn native_body_encoder_roundtrips_verified_fields_and_preserves_unknown_on_patch() {
-        for variant in [NativeVariant::Md5, NativeVariant::Xxh64] {
-            let position = NativeScriptPosition {
-                script_slot: 9,
-                script_offset: 4321,
-            };
-            let first = encode_native_body(variant, position).expect("body encodes");
-            let second = encode_native_body(variant, position).expect("body encodes");
-            let third = encode_native_body(variant, position).expect("body encodes");
-            assert_eq!(first, second, "encoded body is deterministic");
-            assert_eq!(second, third, "encoded body is deterministic");
-            let state = decode_native_body(variant, &first).expect("encoded body decodes");
-            assert_eq!(state.variant, variant);
-            assert_eq!(state.verified_fields, NATIVE_BODY_VERIFIED_FIELDS);
-            assert_eq!(state.script_slot, position.script_slot);
-            assert_eq!(state.script_offset, position.script_offset);
-            let (expected_history, expected_queue, expected_unknown_fields) = match variant {
-                NativeVariant::Md5 => (
-                    NATIVE_BODY_MD5_HISTORY_RECORDS,
-                    0,
-                    1 + NATIVE_BODY_MD5_HISTORY_RECORDS + 1,
-                ),
-                NativeVariant::Xxh64 => (
-                    0,
-                    NATIVE_BODY_XXH_QUEUE_RECORDS,
-                    1 + NATIVE_BODY_XXH_QUEUE_RECORDS + 1,
-                ),
-            };
-            assert_eq!(state.history_records, expected_history);
-            assert_eq!(state.queue_records, expected_queue);
-            assert_eq!(state.unknown_fields, expected_unknown_fields);
-            assert_eq!(state.unknown_bytes, first.len() - 5);
-            let original_unknown_bytes = state.unknown_bytes;
-
-            let updated = NativeScriptPosition {
-                script_slot: 12,
-                script_offset: 3456,
-            };
-            let patched = patch_native_body_script_position(variant, &first, updated)
-                .expect("verified fields patch");
-            assert_eq!(patched.len(), first.len());
-            let changed = first
-                .iter()
-                .zip(patched.iter())
-                .filter(|(left, right)| left != right)
-                .count();
-            assert!(changed > 0 && changed <= 5, "only verified fields change");
-            let state = decode_native_body(variant, &patched).expect("patched body decodes");
-            assert_eq!(state.script_slot, updated.script_slot);
-            assert_eq!(state.script_offset, updated.script_offset);
-            assert_eq!(state.unknown_bytes, original_unknown_bytes);
-            assert_eq!(
-                patch_native_body_script_position(variant, &first, updated)
-                    .expect("paste deterministic"),
-                patched
-            );
-
-            let info = default_info_for_variant(
-                variant,
-                "Probe Fixture Game",
-                [2026, 12, 20, 0, 6, 0, 0, 0],
-            )
-            .expect("default info has a title and legal date");
-            let encoded_info = encode_info(&info).expect("default info encodes");
-            let expected_len = match variant {
-                NativeVariant::Md5 => INFO_FILE_LEN,
-                NativeVariant::Xxh64 => EXTENDED_INFO_FILE_LEN,
-            };
-            assert_eq!(encoded_info.len(), expected_len);
-
-            assert!(
-                encode_native_body(
-                    variant,
-                    NativeScriptPosition {
-                        script_slot: u32::from(u16::MAX) + 1,
-                        script_offset: 0,
-                    },
-                )
-                .is_err()
-            );
-            assert!(decode_native_body(variant, &first[..first.len() - 1]).is_err());
-            assert!(
-                patch_native_body_script_position(variant, &first[..first.len() - 1], updated)
-                    .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn core_written_native_save_is_accepted_by_original_format() {
-        for variant in [NativeVariant::Md5, NativeVariant::Xxh64] {
-            let position = NativeScriptPosition {
-                script_slot: 7,
-                script_offset: 0x1234,
-            };
-            let body = encode_native_body(variant, position).expect("body encodes");
-            assert_eq!(
-                encode_native_body(variant, position).expect("deterministic body"),
-                body
-            );
-            match variant {
-                NativeVariant::Md5 => {
-                    let expected_len = NATIVE_BODY_MD5_MAIN_RECORD_LEN
-                        + 2
-                        + NATIVE_BODY_MD5_HISTORY_RECORD_LEN * NATIVE_BODY_MD5_HISTORY_RECORDS
-                        + 2
-                        + 1;
-                    assert_eq!(body.len(), expected_len);
-                    assert_eq!(
-                        usize::from(u16::from_le_bytes([body[0], body[1]])),
-                        NATIVE_BODY_MD5_MAIN_RECORD_LEN
-                    );
-                    let main_payload = &body[2..NATIVE_BODY_MD5_MAIN_RECORD_LEN];
-                    assert_eq!(main_payload.len(), NATIVE_BODY_MD5_MAIN_RECORD_LEN - 2);
-                    assert_eq!(
-                        u16::from_le_bytes([main_payload[0], main_payload[1]]),
-                        0,
-                        "count list is empty"
-                    );
-                    assert_eq!(
-                        u16::from_le_bytes([main_payload[2], main_payload[3]]),
-                        NATIVE_BODY_MD5_SCRIPT_STRINGS as u16,
-                        "string table count follows the original parser"
-                    );
-                    const SCRIPT_AT: usize = 4 + NATIVE_BODY_MD5_SCRIPT_STRINGS * 2;
-                    let script_at = SCRIPT_AT;
-                    const FIXED_TAIL_ZEROS: usize =
-                        NATIVE_BODY_MD5_MAIN_PREFIX_LEN - SCRIPT_AT - 11;
-                    assert!(main_payload[4..script_at].iter().all(|byte| *byte == 0));
-                    assert_eq!(
-                        u16::from_le_bytes([
-                            main_payload[script_at],
-                            main_payload[script_at + 1]
-                        ]),
-                        position.script_slot as u16
-                    );
-                    assert_eq!(
-                        main_payload[script_at + 2],
-                        (position.script_offset & 0xff) as u8
-                    );
-                    assert_eq!(
-                        main_payload[script_at + 3],
-                        ((position.script_offset >> 8) & 0xff) as u8
-                    );
-                    assert_eq!(
-                        main_payload[script_at + 4],
-                        ((position.script_offset >> 16) & 0xff) as u8
-                    );
-                    assert_eq!(&main_payload[script_at + 5..script_at + 11], &[0u8; 6]);
-                    assert_eq!(
-                        &main_payload[script_at + 11..NATIVE_BODY_MD5_MAIN_PREFIX_LEN],
-                        &[0u8; FIXED_TAIL_ZEROS]
-                    );
-                    assert!(
-                        main_payload[NATIVE_BODY_MD5_MAIN_PREFIX_LEN..]
-                            .iter()
-                            .all(|byte| *byte == 0),
-                        "remaining main record bytes stay deterministic zeros"
-                    );
-                    let history_at = NATIVE_BODY_MD5_MAIN_RECORD_LEN;
-                    assert_eq!(
-                        usize::from(u16::from_le_bytes([body[history_at], body[history_at + 1]])),
-                        NATIVE_BODY_MD5_HISTORY_RECORDS
-                    );
-                    let record_at = history_at + 2;
-                    assert_eq!(
-                        usize::from(u16::from_le_bytes([body[record_at], body[record_at + 1]])),
-                        NATIVE_BODY_MD5_HISTORY_RECORD_LEN
-                    );
-                    let history_payload_start = record_at + 2;
-                    let history_payload_len = NATIVE_BODY_MD5_HISTORY_RECORD_LEN - 2;
-                    let history_payload =
-                        &body[history_payload_start..history_payload_start + history_payload_len];
-                    assert_eq!(
-                        &history_payload[..NATIVE_BODY_MD5_HISTORY_PREFIX_LEN],
-                        &main_payload[..NATIVE_BODY_MD5_HISTORY_PREFIX_LEN],
-                        "history record repeats the parser prefix"
-                    );
-                    assert!(
-                        history_payload[NATIVE_BODY_MD5_HISTORY_PREFIX_LEN..]
-                            .iter()
-                            .all(|byte| *byte == 0)
-                    );
-                    let queue_at = record_at
-                        + NATIVE_BODY_MD5_HISTORY_RECORD_LEN * NATIVE_BODY_MD5_HISTORY_RECORDS;
-                    assert_eq!(u16::from_le_bytes([body[queue_at], body[queue_at + 1]]), 0);
-                    assert_eq!(body[queue_at + 2], 0);
-                    assert_eq!(queue_at + 3, body.len());
-
-                    let mut bad_count = body.clone();
-                    bad_count[4..6].copy_from_slice(&513u16.to_le_bytes());
-                    assert!(decode_native_body(variant, &bad_count).is_err());
-                    let mut bad_frames = body.clone();
-                    bad_frames[24] = 9;
-                    assert!(decode_native_body(variant, &bad_frames).is_err());
-                    let mut bad_scene_len = body.clone();
-                    bad_scene_len[26] = 0x55;
-                    assert!(decode_native_body(variant, &bad_scene_len).is_err());
-                    let mut bad_layer_len = body.clone();
-                    bad_layer_len[28] = 0x7d;
-                    assert!(decode_native_body(variant, &bad_layer_len).is_err());
-                    let mut bad_flags = body.clone();
-                    bad_flags[66..68].copy_from_slice(&u16::MAX.to_le_bytes());
-                    assert!(decode_native_body(variant, &bad_flags).is_err());
-                    let mut bad_history = body.clone();
-                    bad_history[record_at..record_at + 2].copy_from_slice(&65u16.to_le_bytes());
-                    assert!(decode_native_body(variant, &bad_history).is_err());
-                    let mut bad_queue = body.clone();
-                    bad_queue[queue_at..queue_at + 2].copy_from_slice(&1u16.to_le_bytes());
-                    assert!(decode_native_body(variant, &bad_queue).is_err());
-                    let mut bad_tail = body.clone();
-                    bad_tail[queue_at + 2] = 1;
-                    assert!(decode_native_body(variant, &bad_tail).is_err());
-                    let mut bad_main_len = body.clone();
-                    bad_main_len[0..2].copy_from_slice(&609u16.to_le_bytes());
-                    assert!(decode_native_body(variant, &bad_main_len).is_err());
-                    assert!(decode_native_body(variant, &body[..body.len() - 1]).is_err());
-                }
-                NativeVariant::Xxh64 => {
-                    let header_len = NATIVE_BODY_XXH_VERSION_TEXT.len() + 1;
-                    assert_eq!(&body[..header_len - 1], NATIVE_BODY_XXH_VERSION_TEXT);
-                    assert_eq!(body[header_len - 1], 0);
-                    let main_len = usize::from(u16::from_le_bytes([
-                        body[header_len],
-                        body[header_len + 1],
-                    ]));
-                    let expected_main = 2
-                        + NATIVE_BODY_SCRIPT_STRINGS_OFFSET
-                        + NATIVE_BODY_SCRIPT_STRINGS * 2
-                        + 11
-                        + NATIVE_BODY_XXH_MAIN_TAIL_LEN;
-                    assert_eq!(main_len, expected_main);
-                    assert_eq!(
-                        &body[header_len + 2..header_len + 2 + header_len],
-                        &body[..header_len],
-                        "payload version text matches the body header"
-                    );
-                    let main_end = header_len + main_len;
-                    assert_eq!(
-                        u16::from_le_bytes([body[main_end], body[main_end + 1]]),
-                        0,
-                        "history count"
-                    );
-                    assert_eq!(
-                        u16::from_le_bytes([body[main_end + 2], body[main_end + 3]]),
-                        0,
-                        "queue prefix"
-                    );
-                    assert_eq!(
-                        usize::from(u16::from_le_bytes([
-                            body[main_end + 4],
-                            body[main_end + 5]
-                        ])),
-                        NATIVE_BODY_XXH_QUEUE_RECORDS
-                    );
-                    let mut cursor = main_end + 6;
-                    for _ in 0..NATIVE_BODY_XXH_QUEUE_RECORDS {
-                        assert_eq!(
-                            usize::from(u16::from_le_bytes([
-                                body[cursor],
-                                body[cursor + 1]
-                            ])),
-                            NATIVE_BODY_XXH_QUEUE_RECORD_LEN
-                        );
-                        assert_eq!(
-                            &body[cursor + 2..cursor + 1 + header_len],
-                            NATIVE_BODY_XXH_VERSION_TEXT
-                        );
-                        cursor += NATIVE_BODY_XXH_QUEUE_RECORD_LEN;
-                    }
-                    assert_eq!(body[cursor], 0);
-                    assert_eq!(cursor + 1, body.len());
-                }
-            }
-
-            let state = decode_native_body(variant, &body).expect("encoded body decodes");
-            assert_eq!(state.script_slot, position.script_slot);
-            assert_eq!(state.script_offset, position.script_offset);
-            match variant {
-                NativeVariant::Md5 => {
-                    assert_eq!(state.history_records, NATIVE_BODY_MD5_HISTORY_RECORDS);
-                    assert_eq!(state.queue_records, 0);
-                    assert_eq!(
-                        state.unknown_fields,
-                        1 + NATIVE_BODY_MD5_HISTORY_RECORDS + 1
-                    );
-                }
-                NativeVariant::Xxh64 => {
-                    assert_eq!(state.history_records, 0);
-                    assert_eq!(state.queue_records, NATIVE_BODY_XXH_QUEUE_RECORDS);
-                    assert_eq!(
-                        state.unknown_fields,
-                        1 + NATIVE_BODY_XXH_QUEUE_RECORDS + 1
-                    );
-                }
-            }
-            assert_eq!(state.unknown_bytes, body.len() - 5);
-
-            for compression in [CompressionKind::Lzw, CompressionKind::Raw] {
-                let saved = encode_savedata_variant(&body, compression, variant)
-                    .expect("container encodes");
-                assert_eq!(&saved[..SAVEDATA_MAGIC.len()], SAVEDATA_MAGIC);
-                match variant {
-                    NativeVariant::Md5 => {
-                        if compression == CompressionKind::Raw {
-                            assert_eq!(saved.len(), NativeVariant::Md5.body_offset() + body.len());
-                        }
-                        assert_eq!(&saved[9..25], md5(&saved[25..]).as_slice());
-                    }
-                    NativeVariant::Xxh64 => {
-                        assert_eq!(
-                            &saved[9..17],
-                            xxh64(&saved[17..], 0).to_le_bytes().as_slice()
-                        );
-                    }
-                }
-                let tag_offset = variant.tag_offset();
-                let body_offset = variant.body_offset();
-                let expected_tag: &[u8] = match compression {
-                    CompressionKind::Raw => &RAW_TAG,
-                    CompressionKind::Lzw => LZW_TAG,
-                };
-                assert_eq!(&saved[tag_offset..body_offset], expected_tag);
-                let parsed = parse_savedata(&saved).expect("container parses");
-                assert_eq!(parsed.variant, variant);
-                assert_eq!(parsed.compression, compression);
-                assert_eq!(parsed.raw, body);
-
-                let mut corrupt_digest = saved.clone();
-                corrupt_digest[variant.digest_len() - 1] ^= 0x40;
-                assert!(parse_savedata(&corrupt_digest).is_err());
-                assert!(parse_savedata(&saved[..saved.len() - 1]).is_err());
-            }
-            assert!(
-                encode_native_body(
-                    variant,
-                    NativeScriptPosition {
-                        script_slot: 1,
-                        script_offset: 0x0100_0000,
-                    },
-                )
-                .is_err()
-            );
-            assert!(decode_native_body(variant, &body[..body.len() - 1]).is_err());
-
-            let info = default_info_for_variant(
-                variant,
-                "Probe Fixture Game",
-                [2026, 12, 20, 0, 6, 0, 0, 0],
-            )
-            .expect("info has a title and legal date");
-            let encoded_info = encode_info(&info).expect("info encodes");
-            match variant {
-                NativeVariant::Md5 => {
-                    assert_eq!(encoded_info.len(), INFO_FILE_LEN);
-                    assert_eq!(
-                        u32::from_le_bytes([encoded_info[0], encoded_info[1], encoded_info[2], encoded_info[3]]),
-                        INFO_DECLARED_LEN
-                    );
-                }
-                NativeVariant::Xxh64 => {
-                    assert_eq!(encoded_info.len(), EXTENDED_INFO_FILE_LEN);
-                    assert_eq!(
-                        u32::from_le_bytes([
-                            encoded_info[8],
-                            encoded_info[9],
-                            encoded_info[10],
-                            encoded_info[11]
-                        ]),
-                        3600
-                    );
-                    assert_eq!(
-                        u16::from_le_bytes([encoded_info[12], encoded_info[13]]),
-                        3
-                    );
-                    assert_eq!(
-                        u32::from_le_bytes([
-                            encoded_info[EXTENDED_INFO_FILE_LEN - 4],
-                            encoded_info[EXTENDED_INFO_FILE_LEN - 3],
-                            encoded_info[EXTENDED_INFO_FILE_LEN - 2],
-                            encoded_info[EXTENDED_INFO_FILE_LEN - 1]
-                        ]),
-                        EXTENDED_INFO_VERSION
-                    );
-                    assert_eq!(
-                        &encoded_info[..8],
-                        xxh64(&encoded_info[14..], 0).to_le_bytes().as_slice()
-                    );
-                }
-            }
-            assert_eq!(
-                decode_info(&encoded_info).expect("info decodes"),
-                info
-            );
-            let mut bad_info = encoded_info.clone();
-            bad_info[0] ^= 0x20;
-            assert!(parse_info(&bad_info).is_err());
-
-            let canvas = Canvas::new(4, 3).expect("thumbnail source");
-            let (width, height) = variant.thumbnail_size();
-            let thumbnail = encode_thumbnail_sized(&canvas, width, height)
-                .expect("thumbnail encodes");
-            let report = parse_thumbnail(&thumbnail).expect("thumbnail parses");
-            assert_eq!((report.width, report.height), (width, height));
-            assert_eq!(report.bit_depth, 8);
-            assert_eq!(report.color_type, 2);
-            assert_eq!(report.interlace, 0);
-            assert_eq!(report.chunks, report.idat_chunks + 2);
-            assert_eq!(
-                report.idat_chunks,
-                report.idat_bytes.div_ceil(NATIVE_IDAT_CHUNK_BYTES).max(1)
-            );
-            assert!(parse_thumbnail(&thumbnail[..thumbnail.len() - 1]).is_err());
-        }
-    }
-
-    fn original_info_acceptance(
+    fn ida_accepts_info(
         variant: NativeVariant,
-        info: &NativeInfo,
-        expected_title: &str,
+        bytes: &[u8],
+        title: &str,
         now_year: u16,
-    ) -> Result<(), &'static str> {
-        let title = info.texts.first().map(String::as_str).unwrap_or_default();
-        if title.is_empty() {
-            return Err("title_empty");
-        }
-        if title != expected_title {
-            return Err("title_mismatch");
-        }
-        let [year, month, _day, hour, minute, second, _millis, _millis_high] = info.trailer;
-        let year_ok = match variant {
-            NativeVariant::Md5 => year > 1969 && year <= now_year,
-            NativeVariant::Xxh64 => year >= 1970 && year <= now_year,
+        slot: u32,
+        has_dat: bool,
+        has_thm: bool,
+    ) -> bool {
+        let Ok(info) = decode_info(bytes) else {
+            return false;
         };
-        if !year_ok {
-            return Err("date_year_out_of_range");
+        let Some(parsed_title) = info.texts.first() else {
+            return false;
+        };
+        if !parsed_title.eq_ignore_ascii_case(title) {
+            return false;
         }
-        if month == 0 || month >= 13 || hour >= 24 || minute >= 60 || second >= 60 {
-            return Err("date_field_out_of_range");
+        let trailer = info.trailer;
+        if trailer[0] < 1970
+            || trailer[0] > now_year
+            || trailer[1] > 12
+            || trailer[3] >= 24
+            || trailer[4] >= 60
+            || trailer[5] >= 60
+        {
+            return false;
         }
-        match variant {
-            NativeVariant::Md5 => {
-                if info.kind != NativeInfoKind::Compact
-                    || info.declared_len != INFO_DECLARED_LEN
-                    || info.capacities
-                        != INFO_TEXT_FIELD_LENS
-                            .iter()
-                            .map(|value| *value as u16)
-                            .collect::<Vec<_>>()
-                    || info.group_count != 0
-                    || info.version.is_some()
-                {
-                    return Err("info_layout");
-                }
-            }
-            NativeVariant::Xxh64 => {
-                if info.kind != NativeInfoKind::Extended
-                    || info.declared_len != 3600
-                    || info.capacities != [128, 128, 1024, 128, 128, 1024, 1024]
-                    || info.group_count != 3
-                    || info.version != Some(EXTENDED_INFO_VERSION)
-                {
-                    return Err("info_layout");
-                }
-            }
+        if !has_dat {
+            return false;
         }
-        Ok(())
+        let thm_optional = match variant {
+            NativeVariant::Xxh64 => slot == 0,
+            NativeVariant::Md5 => slot == 0 || slot == 255,
+        };
+        thm_optional || has_thm
     }
 
     #[test]
-    fn core_written_save_is_accepted_by_original_format() {
-        let title = "Probe Fixture Game";
-        let trailer = [2026, 12, 20, 0, 6, 0, 0, 0];
-        let now_year = 2026u16;
-        assert_eq!(trailer_from_unix_micros(0), [1970, 1, 1, 0, 0, 0, 0, 0]);
-        assert_eq!(
-            trailer_from_unix_micros(946_684_800_000_999),
-            [2000, 1, 1, 0, 0, 0, 0, 0]
-        );
-        let host_trailer = system_time_trailer();
-        assert!(validate_native_slot_trailer(host_trailer).is_ok());
-        assert!(host_trailer[0] >= 1970);
-
+    fn native_savedata_validator_conditions_match_ida() {
         for variant in [NativeVariant::Md5, NativeVariant::Xxh64] {
-            assert!(default_info_for_variant(variant, "", trailer).is_err());
-            assert!(default_info_for_variant(variant, &"x".repeat(128), trailer).is_err());
-            assert!(default_info_for_variant(variant, title, [1969, 12, 20, 0, 6, 0, 0, 0]).is_err());
-            assert!(default_info_for_variant(variant, title, [2026, 0, 20, 0, 6, 0, 0, 0]).is_err());
-            assert!(default_info_for_variant(variant, title, [2026, 13, 20, 0, 6, 0, 0, 0]).is_err());
-            assert!(default_info_for_variant(variant, title, [2026, 12, 20, 24, 6, 0, 0, 0]).is_err());
-            assert!(default_info_for_variant(variant, title, [2026, 12, 20, 0, 60, 0, 0, 0]).is_err());
-            assert!(default_info_for_variant(variant, title, [2026, 12, 20, 0, 6, 60, 0, 0]).is_err());
-
-            let info = default_info_for_variant(variant, title, trailer)
-                .expect("generated new-slot info carries title and legal date");
-            assert_eq!(info.texts[0], title);
-            assert!(info.texts[1..].iter().all(String::is_empty));
-            assert_eq!(info.trailer, trailer);
-            assert_eq!(original_info_acceptance(variant, &info, title, now_year), Ok(()));
-
-            let blank = NativeInfo {
-                texts: vec![String::new(); info.texts.len()],
-                trailer: [0; 8],
-                ..info.clone()
-            };
-            assert_eq!(
-                original_info_acceptance(variant, &blank, title, now_year),
-                Err("title_empty"),
-                "the old blank default is rejected by the original title rule"
-            );
-            let mut wrong_title = info.clone();
-            wrong_title.texts[0] = "Other Product".to_string();
-            assert_eq!(
-                original_info_acceptance(variant, &wrong_title, title, now_year),
-                Err("title_mismatch")
-            );
-            let future = default_info_for_variant(variant, title, [2027, 1, 1, 0, 0, 0, 0, 0])
-                .expect("static calendar fields stay valid");
-            assert_eq!(
-                original_info_acceptance(variant, &future, title, now_year),
-                Err("date_year_out_of_range")
-            );
-
-            let encoded = encode_info(&info).expect("slot info encodes");
-            let trailer_bytes: Vec<u8> = trailer
-                .iter()
-                .flat_map(|value| value.to_le_bytes())
-                .collect();
-            match variant {
-                NativeVariant::Md5 => {
-                    assert_eq!(encoded.len(), INFO_FILE_LEN);
-                    assert_eq!(
-                        u32::from_le_bytes(encoded[0..4].try_into().expect("declared length")),
-                        INFO_DECLARED_LEN
-                    );
-                    assert_eq!(&encoded[4..4 + title.len()], title.as_bytes());
-                    assert_eq!(encoded[4 + title.len()], 0, "title is NUL terminated");
-                    let trailer_at = 4 + INFO_TEXT_FIELD_LENS.iter().sum::<usize>();
-                    assert_eq!(&encoded[trailer_at..trailer_at + INFO_TRAILER_LEN], trailer_bytes);
-                }
-                NativeVariant::Xxh64 => {
-                    assert_eq!(encoded.len(), EXTENDED_INFO_FILE_LEN);
-                    assert_eq!(
-                        &encoded[..EXTENDED_INFO_HASH_LEN],
-                        xxh64(&encoded[EXTENDED_INFO_HEADER_LEN..], 0)
-                            .to_le_bytes()
-                            .as_slice()
-                    );
-                    assert_eq!(
-                        u32::from_le_bytes(encoded[8..12].try_into().expect("declared length")),
-                        3600
-                    );
-                    assert_eq!(
-                        u16::from_le_bytes(encoded[12..14].try_into().expect("group count")),
-                        3
-                    );
-                    let fields_end = EXTENDED_INFO_FILE_LEN - EXTENDED_INFO_TAIL_LEN;
-                    assert_eq!(fields_end, 3612, "extended field area ends at 3612");
-                    let expected_capacities = [128u16, 128, 1024, 128, 128, 1024, 1024];
-                    let mut capacity_at = EXTENDED_INFO_HEADER_LEN;
-                    for capacity in expected_capacities {
-                        assert_eq!(
-                            u16::from_le_bytes(
-                                encoded[capacity_at..capacity_at + 2]
-                                    .try_into()
-                                    .expect("capacity")
-                            ),
-                            capacity
-                        );
-                        capacity_at += 2 + usize::from(capacity);
-                    }
-                    assert_eq!(capacity_at, fields_end);
-                    assert_eq!(&encoded[16..16 + title.len()], title.as_bytes());
-                    assert_eq!(encoded[16 + title.len()], 0, "title is NUL terminated");
-                    assert_eq!(&encoded[fields_end..fields_end + INFO_TRAILER_LEN], trailer_bytes);
-                    assert_eq!(
-                        u32::from_le_bytes(
-                            encoded[fields_end + INFO_TRAILER_LEN..EXTENDED_INFO_FILE_LEN]
-                                .try_into()
-                                .expect("version")
-                        ),
-                        EXTENDED_INFO_VERSION
-                    );
-
-                    let mut bad_digest = encoded.clone();
-                    bad_digest[0] ^= 1;
-                    assert_eq!(
-                        parse_info(&bad_digest).expect_err("digest").kind,
-                        NativeIssueKind::DigestMismatch
-                    );
-                    let mut bad_version = encoded.clone();
-                    bad_version[EXTENDED_INFO_FILE_LEN - 1] = 3;
-                    rehash_extended(&mut bad_version);
-                    assert_eq!(
-                        parse_info(&bad_version).expect_err("version").kind,
-                        NativeIssueKind::Unsupported
-                    );
-                    let mut bad_declared = encoded.clone();
-                    bad_declared[8] ^= 1;
-                    rehash_extended(&mut bad_declared);
-                    assert!(parse_info(&bad_declared).is_err());
-                    let mut bad_group = encoded.clone();
-                    bad_group[12] = 2;
-                    rehash_extended(&mut bad_group);
-                    assert!(parse_info(&bad_group).is_err());
-                    let mut bad_capacity = encoded.clone();
-                    bad_capacity[14] ^= 1;
-                    rehash_extended(&mut bad_capacity);
-                    assert!(parse_info(&bad_capacity).is_err());
-                    assert!(parse_info(&encoded[..EXTENDED_INFO_FILE_LEN - 1]).is_err());
-                    let compact_other = encode_info(
-                        &default_info_for_variant(NativeVariant::Md5, title, trailer)
-                            .expect("compact fixture info"),
-                    )
-                    .expect("compact fixture encodes");
-                    assert_eq!(compact_other.len(), INFO_FILE_LEN);
-                    assert_eq!(
-                        parse_info(&compact_other)
-                            .expect("compact fixture parses")
-                            .kind,
-                        NativeInfoKind::Compact
-                    );
-                }
-            }
-            let decoded = decode_info(&encoded).expect("encoded slot info decodes");
-            assert_eq!(decoded, info);
-            assert_eq!(original_info_acceptance(variant, &decoded, title, now_year), Ok(()));
-
-            let body = encode_native_body(variant, NativeScriptPosition::default())
-                .expect("core body encodes");
-            let container = encode_savedata_variant(&body, CompressionKind::Lzw, variant)
-                .expect("container encodes");
-            assert_eq!(&container[..SAVEDATA_MAGIC.len()], SAVEDATA_MAGIC);
-            match variant {
-                NativeVariant::Md5 => {
-                    assert_eq!(&container[9..25], md5(&container[25..]).as_slice());
-                    assert_eq!(&container[25..29], LZW_TAG);
-                    let mut bad_digest = container.clone();
-                    bad_digest[9] ^= 1;
-                    assert_eq!(
-                        parse_savedata(&bad_digest).expect_err("md5 digest").kind,
-                        NativeIssueKind::DigestMismatch
-                    );
-                }
-                NativeVariant::Xxh64 => {
-                    assert_eq!(
-                        &container[9..17],
-                        xxh64(&container[17..], 0).to_le_bytes().as_slice()
-                    );
-                    assert_eq!(&container[17..21], LZW_TAG);
-                    let mut bad_digest = container.clone();
-                    bad_digest[9] ^= 1;
-                    assert_eq!(
-                        parse_savedata(&bad_digest).expect_err("xxh64 digest").kind,
-                        NativeIssueKind::DigestMismatch
-                    );
-                }
-            }
-            let parsed = parse_savedata(&container).expect("container parses");
-            assert_eq!(parsed.variant, variant);
-            assert_eq!(parsed.compression, CompressionKind::Lzw);
-            assert_eq!(parsed.raw, body);
-
-            if variant == NativeVariant::Md5 {
-                let state = decode_native_body(variant, &body).expect("core body decodes");
-                assert_eq!(state.script_slot, 0);
-                assert_eq!(state.script_offset, 0);
-                assert_eq!(state.history_records, NATIVE_BODY_MD5_HISTORY_RECORDS);
-                assert_eq!(state.queue_records, 0);
-                assert_eq!(body[2..4], 0u16.to_le_bytes());
-                assert_eq!(
-                    u16::from_le_bytes([body[4], body[5]]),
-                    NATIVE_BODY_MD5_SCRIPT_STRINGS as u16
-                );
-                assert_eq!(md5_body_script_offset(&body).expect("script offset"), 14);
-                assert!(!is_old_core_md5_layout(&body));
-                let mut legacy = vec![0u8; 42];
-                legacy[0..2].copy_from_slice(&37u16.to_le_bytes());
-                legacy[22..24].copy_from_slice(&1u16.to_le_bytes());
-                legacy[26..28].copy_from_slice(&2u16.to_le_bytes());
-                legacy[28..31].copy_from_slice(&[0x34, 0x12, 0x00]);
-                legacy[36] = 8;
-                assert!(
-                    is_legacy_core_skeleton(variant, &legacy),
-                    "old core skeletons are still recognised for upgrade"
-                );
-                let mut legacy_full = vec![0u8; 944];
-                legacy_full[0..2].copy_from_slice(&(NATIVE_BODY_MD5_MAIN_RECORD_LEN as u16).to_le_bytes());
-                legacy_full[22..24].copy_from_slice(&1u16.to_le_bytes());
-                legacy_full[26..28].copy_from_slice(&3u16.to_le_bytes());
-                legacy_full[28..31].copy_from_slice(&[0x78, 0x56, 0x34]);
-                legacy_full[36] = 8;
-                legacy_full[607..609].copy_from_slice(&1u16.to_le_bytes());
-                legacy_full[609..611]
-                    .copy_from_slice(&(NATIVE_BODY_MD5_HISTORY_RECORD_LEN as u16).to_le_bytes());
-                assert!(is_legacy_core_skeleton(variant, &legacy_full));
-                let legacy_state =
-                    decode_native_body(variant, &legacy_full).expect("legacy full body decodes");
-                assert_eq!(legacy_state.script_slot, 3);
-                assert_eq!(legacy_state.script_offset, 0x34_5678);
-            }
-            assert!(!is_legacy_core_skeleton(variant, &body));
-
-            let canvas = Canvas::new(2, 2).expect("thumbnail canvas");
-            let (width, height) = variant.thumbnail_size();
-            match variant {
-                NativeVariant::Md5 => assert_eq!((width, height), (328, 184)),
-                NativeVariant::Xxh64 => assert_eq!((width, height), (320, 180)),
-            }
-            let draft = NativeSlotWrite {
-                slot: 1,
-                body,
-                compression: CompressionKind::Lzw,
+            let info = default_info_for_variant(
                 variant,
-                info: Some(info),
-                thumbnail: Some(canvas),
-            };
-            let slot = draft.encode_slot().expect("slot encodes");
-            assert_eq!(slot.names.data, "data001.dat");
-            assert_eq!(slot.names.info, "data001.info");
-            assert_eq!(slot.names.thumbnail, "data001.thm");
-            assert_eq!(slot.info.as_deref(), Some(encoded.as_slice()));
-            let thumbnail = slot.thumbnail.expect("thumbnail written");
-            let thumb_report = parse_thumbnail(&thumbnail).expect("thumbnail PNG parses");
-            assert_eq!((thumb_report.width, thumb_report.height), (width, height));
-            assert_eq!(thumb_report.bit_depth, 8);
-            assert_eq!(thumb_report.color_type, 2);
-            assert!(parse_thumbnail(&thumbnail[..thumbnail.len() - 1]).is_err());
+                "TITLE",
+                [2026, 12, 21, 1, 2, 3, 4, 0],
+            )
+            .expect("info");
+            let bytes = encode_info(&info).expect("info encodes");
+            assert!(ida_accepts_info(variant, &bytes, "TITLE", 2026, 1, true, true));
+            assert!(ida_accepts_info(variant, &bytes, "title", 2026, 1, true, true));
+            assert!(!ida_accepts_info(variant, &bytes, "OTHER", 2026, 1, true, true));
+            assert!(!ida_accepts_info(variant, &bytes, "TITLE", 2025, 1, true, true));
+            assert!(!ida_accepts_info(variant, &bytes, "TITLE", 2026, 1, false, true));
+            assert!(!ida_accepts_info(variant, &bytes, "TITLE", 2026, 1, true, false));
+            assert!(ida_accepts_info(variant, &bytes, "TITLE", 2026, 0, true, false));
+            assert_eq!(
+                ida_accepts_info(variant, &bytes, "TITLE", 2026, 255, true, false),
+                variant == NativeVariant::Md5
+            );
+
+            let mut bad_title = info.clone();
+            bad_title.texts[0] = "OTHER".to_string();
+            let bad_title = encode_info(&bad_title).expect("bad title encodes");
+            assert!(!ida_accepts_info(variant, &bad_title, "TITLE", 2026, 1, true, true));
+
+            for trailer in [
+                [1969, 12, 21, 1, 2, 3, 4, 0],
+                [2027, 12, 21, 1, 2, 3, 4, 0],
+                [2026, 13, 21, 1, 2, 3, 4, 0],
+                [2026, 12, 21, 24, 2, 3, 4, 0],
+                [2026, 12, 21, 1, 60, 3, 4, 0],
+                [2026, 12, 21, 1, 2, 60, 4, 0],
+            ] {
+                let mut bad = info.clone();
+                bad.trailer = trailer;
+                let bad = encode_info(&bad).expect("bad trailer encodes");
+                assert!(!ida_accepts_info(variant, &bad, "TITLE", 2026, 1, true, true));
+            }
+
+            let mut corrupt = bytes.clone();
+            corrupt[0] ^= 0x40;
+            assert!(!ida_accepts_info(variant, &corrupt, "TITLE", 2026, 1, true, true));
         }
+
+        let mut body = encode_savedata_variant(
+            &encode_native_body(
+                NativeVariant::Md5,
+                NativeScriptPosition {
+                    script_slot: 1,
+                    script_offset: 0,
+                },
+            )
+            .expect("body"),
+            CompressionKind::Lzw,
+            NativeVariant::Md5,
+        )
+        .expect("container");
+        let len = body.len();
+        body[len - 1] ^= 0x01;
+        assert!(parse_savedata(&body).is_err());
+
+        let position = NativeScriptPosition {
+            script_slot: 1,
+            script_offset: 0x100,
+        };
+        let body = encode_native_body(NativeVariant::Md5, position).expect("body");
+        for end in 0..body.len() {
+            assert!(decode_native_body(NativeVariant::Md5, &body[..end]).is_err());
+        }
+        assert!(decode_native_body(NativeVariant::Md5, &body).is_ok());
+        let mut bad = body.clone();
+        bad[0..2].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(decode_native_body(NativeVariant::Md5, &bad).is_err());
+        let mut bad = body.clone();
+        bad[2..4].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(decode_native_body(NativeVariant::Md5, &bad).is_err());
+        let body = encode_native_body(NativeVariant::Xxh64, position).expect("body");
+        for end in 0..body.len() {
+            assert!(decode_native_body(NativeVariant::Xxh64, &body[..end]).is_err());
+        }
+        assert!(decode_native_body(NativeVariant::Xxh64, &body).is_ok());
+    }
+
+    #[test]
+    fn version1_body_matches_the_full_record_shape() {
+        let position = NativeScriptPosition {
+            script_slot: 2,
+            script_offset: 0x4fa,
+        };
+        let body = encode_native_body(NativeVariant::Md5, position).expect("version-1 body encodes");
+        assert_eq!(
+            body.len(),
+            NATIVE_BODY_MD5_MAIN_RECORD_LEN
+                + 2
+                + NATIVE_BODY_MD5_HISTORY_RECORD_LEN
+                + 2
+                + 1
+        );
+        let mut cursor = 2usize;
+        let mut prefix_lengths = Vec::new();
+        for _ in 0..NATIVE_BODY_SEGMENTS {
+            let length = usize::from(u16::from_le_bytes([body[cursor], body[cursor + 1]]));
+            prefix_lengths.push(length);
+            cursor += 2 + length;
+        }
+        assert_eq!(
+            prefix_lengths,
+            [0, 4, 69, 0, 0, 0, 0, 5, 1, 66],
+            "recorded prefix segment lengths"
+        );
+        assert_eq!(cursor, 167, "prefix payloads end before count1");
+        assert_eq!(u16::from_le_bytes([body[167], body[168]]), 5, "count1");
+        assert_eq!(&body[179..181], &[2, 0], "script slot");
+        assert_eq!(&body[181..184], &[0xfa, 0x04, 0x00], "script offset u24");
+        assert_eq!(body[189], 8, "frame count");
+        assert_eq!((body[264], body[265]), (0, 0x54), "object table header");
+        assert_eq!((body[266], body[267]), (2, 0x7c), "layer table header");
+        assert_eq!(u16::from_le_bytes([body[607], body[608]]), 1);
+        assert_eq!(
+            u16::from_le_bytes([body[609], body[610]]),
+            NATIVE_BODY_MD5_HISTORY_RECORD_LEN as u16
+        );
+        assert_eq!(u16::from_le_bytes([body[941], body[942]]), 0);
+        assert_eq!(body[943], 0);
+        let state = decode_native_body(NativeVariant::Md5, &body).expect("version-1 decodes");
+        assert_eq!(state.script_position(), position);
+        assert_eq!(state.history_records, 1);
+        assert_eq!(state.queue_records, 0);
+    }
+
+    #[test]
+    fn version1_body_writes_script_build_count_and_reference_defaults() {
+        let position = NativeScriptPosition {
+            script_slot: 2,
+            script_offset: 0x636,
+        };
+        let body = encode_native_body_with_tables(
+            NativeVariant::Md5,
+            position,
+            NativeBodyTables {
+                script_build_count: Some(172),
+                ..NativeBodyTables::default()
+            },
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+        )
+        .expect("version-1 body encodes");
+        assert_eq!(body.len(), 944);
+        let at = md5_b_build_count_offset(&body).expect("build field offset");
+        assert_eq!(at, 560);
+        assert_eq!(&body[at..at + 2], &[0xac, 0x00]);
+        assert_eq!(body[522], 2, "scene mode default");
+        assert_eq!(&body[523..525], &[0x00, 0x3c], "scene scale 1.0 half");
+        assert_eq!(body[557], 0xff, "default sentinel byte");
+        assert_eq!(&body[562..564], &[0xff, 0xff], "default sentinel word");
+        assert_eq!(body[566], 2, "default mode byte");
+        let moved = NativeScriptPosition {
+            script_slot: 1,
+            script_offset: 0x48a,
+        };
+        let patched = patch_native_body_script_position_with_tables(
+            NativeVariant::Md5,
+            &body,
+            moved,
+            NativeBodyTables {
+                script_build_count: Some(140),
+                ..NativeBodyTables::default()
+            },
+        )
+        .expect("build count patches");
+        assert_eq!(&patched[at..at + 2], &[0x8c, 0x00]);
+        assert_eq!(
+            decode_native_body(NativeVariant::Md5, &patched)
+                .expect("patched body decodes")
+                .script_position(),
+            moved
+        );
+        assert_eq!(build_count_from_bytes(&[0x8c, 0x00, 0xac, 0x00], 0), Some(140));
+        assert_eq!(build_count_from_bytes(&[0x8c, 0x00, 0xac, 0x00], 2), Some(172));
+        assert_eq!(build_count_from_bytes(&[0x8c, 0x00], 2), None);
+    }
+
+    #[test]
+    fn version1_body_carries_reference_prefix_and_display_config() {
+        let position = NativeScriptPosition {
+            script_slot: 2,
+            script_offset: 0x68e,
+        };
+        let body = encode_native_body(NativeVariant::Md5, position)
+            .expect("version-1 body encodes");
+        assert_eq!(body.len(), 944, "main, history and queue records");
+        assert_eq!(u16::from_le_bytes([body[0], body[1]]), 607);
+
+        let mut cursor = 2usize;
+        let mut ranges = Vec::new();
+        for _ in 0..NATIVE_BODY_SEGMENTS {
+            let length = usize::from(u16::from_le_bytes([body[cursor], body[cursor + 1]]));
+            ranges.push((cursor + 2, length));
+            cursor += 2 + length;
+        }
+        let lengths: Vec<usize> = ranges.iter().map(|&(_, length)| length).collect();
+        assert_eq!(lengths, [0, 4, 69, 0, 0, 0, 0, 5, 1, 66]);
+        let (display_at, display_len) = ranges[9];
+        assert_eq!(display_len, 66);
+        let config: Vec<u16> = body[display_at..display_at + display_len]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        assert_eq!(config.len(), 33);
+        assert_eq!(config[0], 1920, "viewport width");
+        assert_eq!(config[1], 1080, "viewport height");
+        assert_eq!(config[2], 7, "display mode default");
+        assert!(config[3..].iter().all(|&value| value == 0));
+        assert_eq!(md5_b_build_count_offset(&body).expect("build offset"), 560);
+    }
+
+    #[test]
+    fn encoded_body_layouts_roundtrip_script_position_and_state() {
+        let position = NativeScriptPosition {
+            script_slot: 7,
+            script_offset: 0x123456,
+        };
+        let mut strings = BTreeMap::new();
+        let mut texts: [String; TEXT_SLOTS] = Default::default();
+        texts[0] = "title".to_string();
+        texts[1] = "localized".to_string();
+        strings.insert(NATIVE_BODY_STRING_VAR_BASE + 1, texts);
+        let layers = vec![NativeBodyLayer {
+            low: 2,
+            high: 5,
+            image: 42,
+            position: [10.0, 20.0],
+            scale: [1.0, 1.0],
+            opacity: 0.5,
+        }];
+        let a_body =
+            encode_native_body_with_state(NativeVariant::Xxh64, position, &strings, &layers)
+                .expect("extended body encodes");
+        let a_state = decode_native_body(NativeVariant::Xxh64, &a_body).expect("extended decodes");
+        assert_eq!(a_state.script_position(), position);
+        assert_eq!(
+            a_state.string_vars.get(&(NATIVE_BODY_STRING_VAR_BASE + 1)),
+            strings.get(&(NATIVE_BODY_STRING_VAR_BASE + 1))
+        );
+        assert_eq!(a_state.scene_layers, layers);
+        let moved = NativeScriptPosition {
+            script_slot: 11,
+            script_offset: 0x0abcde,
+        };
+        let patched = patch_native_body_script_position(
+            NativeVariant::Xxh64,
+            &a_body,
+            moved,
+        )
+        .expect("extended patch");
+        assert_eq!(
+            decode_native_body(NativeVariant::Xxh64, &patched)
+                .expect("patched decodes")
+                .script_position(),
+            moved
+        );
+        let container = encode_savedata_variant(
+            &a_body,
+            CompressionKind::Lzw,
+            NativeVariant::Xxh64,
+        )
+        .expect("extended container");
+        let parsed = parse_savedata(&container).expect("extended container parses");
+        assert_eq!(parsed.variant, NativeVariant::Xxh64);
+        assert_eq!(parsed.raw, a_body);
+
+        let b_body = encode_native_body(NativeVariant::Md5, position)
+            .expect("version-1 body encodes");
+        assert_eq!(b_body.len(), 944);
+        assert_eq!(u16::from_le_bytes([b_body[0], b_body[1]]), 607);
+        assert_eq!(u16::from_le_bytes([b_body[167], b_body[168]]), 5);
+        assert_eq!(b_body[189], 8);
+        assert_eq!((b_body[264], b_body[265]), (0, 0x54));
+        assert_eq!((b_body[266], b_body[267]), (2, 0x7c));
+        assert_eq!(u16::from_le_bytes([b_body[607], b_body[608]]), 1);
+        assert_eq!(u16::from_le_bytes([b_body[609], b_body[610]]), 332);
+        assert_eq!(u16::from_le_bytes([b_body[941], b_body[942]]), 0);
+        assert_eq!(b_body[943], 0);
+        let b_state = decode_native_body(NativeVariant::Md5, &b_body).expect("version-1 decodes");
+        assert_eq!(b_state.script_position(), position);
+        assert_eq!(b_state.history_records, 1);
+        assert_eq!(b_state.queue_records, 0);
+        let patched = patch_native_body_script_position(
+            NativeVariant::Md5,
+            &b_body,
+            moved,
+        )
+        .expect("version-1 patch");
+        assert_eq!(
+            decode_native_body(NativeVariant::Md5, &patched)
+                .expect("patched version-1 decodes")
+                .script_position(),
+            moved
+        );
+    }
+
+    #[test]
+    fn version1_body_exposes_build_count_and_detects_slot_mismatch() {
+        let position = NativeScriptPosition {
+            script_slot: 2,
+            script_offset: 0x636,
+        };
+        let body = encode_native_body_with_tables(
+            NativeVariant::Md5,
+            position,
+            NativeBodyTables {
+                script_build_count: Some(172),
+                ..NativeBodyTables::default()
+            },
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+        )
+        .expect("version-1 body encodes");
+        let state = decode_native_body(NativeVariant::Md5, &body).expect("version-1 body decodes");
+        assert_eq!(state.script_build_count, Some(172));
+        assert_eq!(state.script_build_count(), Some(172));
+        assert!(script_build_count_matches(&state, Some(172)));
+        assert!(!script_build_count_matches(&state, Some(140)));
+        assert!(script_build_count_matches(&state, None));
+
+        let patched = patch_native_body_script_position_with_tables(
+            NativeVariant::Md5,
+            &body,
+            position,
+            NativeBodyTables {
+                script_build_count: Some(140),
+                ..NativeBodyTables::default()
+            },
+        )
+        .expect("build count patches");
+        let patched_state =
+            decode_native_body(NativeVariant::Md5, &patched).expect("patched body decodes");
+        assert_eq!(patched_state.script_build_count(), Some(140));
+        assert!(!script_build_count_matches(&patched_state, Some(172)));
+
+        let zero = encode_native_body(NativeVariant::Md5, position).expect("zero build body");
+        let zero_state = decode_native_body(NativeVariant::Md5, &zero).expect("zero body decodes");
+        assert_eq!(zero_state.script_build_count(), Some(0));
+        assert!(!script_build_count_matches(&zero_state, Some(140)));
+
+        let a_body = encode_native_body(NativeVariant::Xxh64, position).expect("extended body");
+        let a_state = decode_native_body(NativeVariant::Xxh64, &a_body).expect("extended decodes");
+        assert_eq!(a_state.script_build_count(), None);
+        assert!(script_build_count_matches(&a_state, Some(140)));
+    }
+
+    #[test]
+    fn script_build_tables_are_one_based_and_return_none_past_end() {
+        use crate::fixtures::{PakEntry, PakPlan, build_pak};
+
+        let root = temp_root("build-tables");
+        let plan = PakPlan::new(
+            0x080b_0601,
+            vec![
+                PakEntry::new("_build_count", vec![0x8c, 0x00, 0xac, 0x00]),
+                PakEntry::new(
+                    "_build_time",
+                    vec![
+                        0x03, 0x00, 0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55,
+                    ],
+                ),
+                PakEntry::new("_varnum", var_num_fixture()),
+                PakEntry::new("fixture_script", vec![0x04, 0x00, 0x19, 0x00]),
+            ],
+        );
+        fs::write(root.join("TEST.PAK"), build_pak(&plan)).expect("synthetic pak writes");
+        let index = ResourceIndex::open(&root).expect("synthetic resource index opens");
+        assert_eq!(script_build_count(&index, 1), Some(140));
+        assert_eq!(script_build_count(&index, 2), Some(172));
+        assert_eq!(script_build_count(&index, 3), None);
+        assert_eq!(script_build_count(&index, 0), None);
+        assert_eq!(script_build_time(&index, 1), Some(0x1122_3344));
+        assert_eq!(script_build_time(&index, 2), Some(0x5566_7788));
+        assert_eq!(script_build_time(&index, 3), None);
+        assert_eq!(script_build_time(&index, 0), None);
+        let counts = script_var_counts(&index).expect("var counts");
+        assert_eq!(counts.byte_vars, 5);
+        assert_eq!(counts.short_vars, 3);
+        assert_eq!(counts.int_vars, 2);
+        assert_eq!(counts.flag_vars, 9);
+        assert_eq!(counts.two_bit_vars, 4);
+        assert_eq!(counts.four_bit_vars, 3);
+        assert_eq!(counts.array_records, 2);
+        assert_eq!(counts.high_flag_vars, 7);
+        assert_eq!(counts.high_byte_vars, 1);
+        assert_eq!(counts.high_u16_vars, 6);
+        let script_bytes = [0x04, 0x00, 0x19, 0x00];
+        assert_eq!(
+            script_script_handle(&index, 4),
+            Some(xxh64(&script_bytes, 0))
+        );
+        assert_eq!(script_script_handle(&index, 99), None);
+    }
+
+    fn a_body_var_segments(raw: &[u8]) -> Vec<Vec<u8>> {
+        let header_len = raw.iter().take(32).position(|&byte| byte == 0).unwrap() + 1;
+        let main_len = usize::from(u16::from_le_bytes([raw[header_len], raw[header_len + 1]]));
+        let main_end = header_len + main_len;
+        let mut cursor = header_len + 2;
+        cursor += raw[cursor..main_end]
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap()
+            + 1;
+        cursor += 1; // language count
+        let mut segments = Vec::new();
+        for _ in 0..NATIVE_BODY_SEGMENTS {
+            let length = usize::from(u16::from_le_bytes([raw[cursor], raw[cursor + 1]]));
+            cursor += 2;
+            segments.push(raw[cursor..cursor + length].to_vec());
+            cursor += length;
+        }
+        segments
+    }
+
+    #[test]
+    fn extended_body_roundtrips_handle_frames_and_route_flag_bits() {
+        let mut vars = BTreeMap::new();
+        for id in 6..=17u16 {
+            vars.insert(id, 1);
+        }
+        let counts = NativeVarCounts {
+            flag_vars: 487,
+            ..NativeVarCounts::default()
+        };
+        let mut frames = [NativeBodyFrame::default(); NATIVE_BODY_FRAME_SLOTS];
+        frames[0] = NativeBodyFrame {
+            slot: 6,
+            aux: 0,
+            offset: 1080,
+            build_time: 0x1122_3344,
+            handle: 0x8ad6_de00_c741_ef6b,
+        };
+        frames[1] = NativeBodyFrame {
+            slot: 281,
+            aux: 18,
+            offset: 170_014,
+            build_time: 0x5566_7788,
+            handle: 0x89a1_9bb3_eac7_e345,
+        };
+        let tables = NativeBodyTables {
+            script_build_time: Some(0x36f8_b942),
+            var_counts: Some(counts),
+            script_array_index: Some(2),
+            script_handle: Some(0x06f6_a45a_6f9f_cdf4),
+            script_frames: Some(frames),
+            ..NativeBodyTables::default()
+        };
+        let position = NativeScriptPosition {
+            script_slot: 7,
+            script_offset: 0x348e,
+        };
+        let body = encode_native_body_with_tables(
+            NativeVariant::Xxh64,
+            position,
+            tables,
+            &BTreeMap::new(),
+            &[],
+            &vars,
+        )
+        .expect("extended body encodes");
+        let segments = a_body_var_segments(&body);
+        assert_eq!(segments[5].len(), 61);
+        assert_eq!(&segments[5][..3], &[0xe0, 0xff, 0x01]);
+        let decoded =
+            decode_native_body(NativeVariant::Xxh64, &body).expect("extended body decodes");
+        assert_eq!(decoded.script_vars, vars);
+        assert_eq!(decoded.script_handle, Some(0x06f6_a45a_6f9f_cdf4));
+        assert_eq!(decoded.script_array_index, 2);
+        assert_eq!(decoded.script_frames.len(), NATIVE_BODY_FRAME_SLOTS);
+        assert_eq!(&decoded.script_frames[..2], &frames[..2]);
+        assert!(decoded.script_frames[2..].iter().all(|frame| *frame == NativeBodyFrame::default()));
+        assert!(script_script_handle_matches(
+            &decoded,
+            Some(0x06f6_a45a_6f9f_cdf4)
+        ));
+        assert!(!script_script_handle_matches(
+            &decoded,
+            Some(0x06f6_a45a_6f9f_cdf5)
+        ));
+
+        let patched = patch_native_body_script_position_with_tables(
+            NativeVariant::Xxh64,
+            &body,
+            position,
+            NativeBodyTables {
+                script_handle: Some(0x1234_5678_9abc_def0),
+                ..NativeBodyTables::default()
+            },
+        )
+        .expect("handle patches");
+        let patched_state =
+            decode_native_body(NativeVariant::Xxh64, &patched).expect("patched body decodes");
+        assert_eq!(patched_state.script_handle, Some(0x1234_5678_9abc_def0));
+        assert_eq!(&patched_state.script_frames[..2], &frames[..2]);
+    }
+
+    #[test]
+    fn extended_body_preserves_tail_and_trailer_on_reencode() {
+        let position = NativeScriptPosition {
+            script_slot: 7,
+            script_offset: 0x348e,
+        };
+        let base = encode_native_body_with_tables(
+            NativeVariant::Xxh64,
+            position,
+            NativeBodyTables {
+                script_build_time: Some(0x1111_2222),
+                script_handle: Some(0x3333_4444_5555_6666),
+                ..NativeBodyTables::default()
+            },
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+        )
+        .expect("base body encodes");
+        let (mut tail, mut trailer) =
+            a_preserved_tail_sections(&base).expect("base tail sections");
+        tail[0] ^= 0x5a;
+        // A valid trailer with one history record (3-byte payload) and one
+        // queue record (1-byte payload), followed by the conventional zero.
+        trailer.clear();
+        trailer.extend_from_slice(&1u16.to_le_bytes());
+        trailer.extend_from_slice(&5u16.to_le_bytes());
+        trailer.extend_from_slice(&[1, 2, 3]);
+        trailer.extend_from_slice(&1u16.to_le_bytes());
+        trailer.extend_from_slice(&3u16.to_le_bytes());
+        trailer.push(9);
+        trailer.push(0);
+        let reencoded = encode_native_body_with_tables(
+            NativeVariant::Xxh64,
+            position,
+            NativeBodyTables {
+                script_build_time: Some(0xaaaa_bbbb),
+                script_handle: Some(0xcccc_dddd_eeee_ffff),
+                script_tail: Some(tail.clone()),
+                script_trailer: Some(trailer.clone()),
+                ..NativeBodyTables::default()
+            },
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+        )
+        .expect("preserved body encodes");
+        let (tail2, trailer2) =
+            a_preserved_tail_sections(&reencoded).expect("reencoded tail sections");
+        assert_eq!(trailer2, trailer);
+        assert_eq!(tail2[0], tail[0]);
+        let build_at = a_tail_build_time_offset(&tail2, 0, tail2.len()).expect("build offset");
+        assert_eq!(&tail2[build_at..build_at + 4], &0xaaaa_bbbbu32.to_le_bytes());
+        assert_eq!(
+            &tail2[build_at + 4..build_at + 12],
+            &0xcccc_dddd_eeee_ffffu64.to_le_bytes()
+        );
+        assert_eq!(
+            decode_native_body(NativeVariant::Xxh64, &reencoded)
+                .expect("preserved body decodes")
+                .script_build_time(),
+            Some(0xaaaa_bbbb)
+        );
+    }
+
+    #[test]
+    fn extended_tail_typed_records_and_trailer_validate() {
+        let position = NativeScriptPosition {
+            script_slot: 7,
+            script_offset: 0x348e,
+        };
+        let base = encode_native_body_with_tables(
+            NativeVariant::Xxh64,
+            position,
+            NativeBodyTables::default(),
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+        )
+        .expect("base body encodes");
+        let (tail_raw, mut trailer_raw) =
+            a_preserved_tail_sections(&base).expect("base tail sections");
+        let mut parsed_tail = AExtendedTail::parse(&tail_raw, 0, tail_raw.len()).expect("tail parses");
+        assert_eq!(parsed_tail.to_bytes().expect("tail encodes"), tail_raw);
+        let object = AExtendedSceneObject {
+            script_offset: 0x031017,
+            trailing: [0x02, 0x00, 0x3c, 0x00, 0x00, 0x00],
+        };
+        let object_bytes = [
+            0x17, 0x10, 0x03, 0x02, 0x00, 0x3c, 0x00, 0x00, 0x00,
+        ];
+        parsed_tail.scene_objects.push(object);
+        assert_eq!(parsed_tail.scene_objects[0].script_offset, 0x031017);
+        let object_encoded = parsed_tail.to_bytes().expect("tail with object encodes");
+        let object_at = 6;
+        assert_eq!(&object_encoded[object_at..object_at + 9], &object_bytes);
+        parsed_tail.entries.push([0x9a, 0x34, 0x00, 0x51, 0x00]);
+        parsed_tail.entries.push([0x00, 0x00, 0x00, 0x00, 0x00]);
+        parsed_tail.trailing = vec![0xaa, 0xbb];
+        parsed_tail.build_time = 0x1234_5678;
+        parsed_tail.script_handle = 0x0102_0304_0506_0708;
+        let tail_bytes = parsed_tail.to_bytes().expect("typed tail encodes");
+        let parsed_again =
+            AExtendedTail::parse(&tail_bytes, 0, tail_bytes.len()).expect("typed tail reparses");
+        assert_eq!(parsed_again, parsed_tail);
+        assert_eq!(parsed_again.scene_objects.len(), 1);
+        assert_eq!(parsed_again.entries.len(), 2);
+        assert_eq!(parsed_again.trailing, vec![0xaa, 0xbb]);
+
+        trailer_raw.clear();
+        trailer_raw.extend_from_slice(&2u16.to_le_bytes());
+        trailer_raw.extend_from_slice(&6u16.to_le_bytes());
+        trailer_raw.extend_from_slice(&[1, 2, 3, 4]);
+        trailer_raw.extend_from_slice(&4u16.to_le_bytes());
+        trailer_raw.extend_from_slice(&[5, 6]);
+        trailer_raw.extend_from_slice(&2u16.to_le_bytes());
+        trailer_raw.extend_from_slice(&3u16.to_le_bytes());
+        trailer_raw.push(7);
+        trailer_raw.extend_from_slice(&4u16.to_le_bytes());
+        trailer_raw.extend_from_slice(&[8, 9]);
+        trailer_raw.push(0);
+        let trailer = AHistoryQueueTrailer::parse(&trailer_raw, 0).expect("trailer parses");
+        assert_eq!(trailer.history_record_lengths, vec![6, 4]);
+        assert_eq!(trailer.queue_record_lengths, vec![3, 4]);
+        assert_eq!(trailer.history_count(), 2);
+        assert_eq!(trailer.queue_count(), 2);
+
+        let body = encode_native_body_with_tables(
+            NativeVariant::Xxh64,
+            position,
+            NativeBodyTables {
+                script_tail: Some(tail_bytes.clone()),
+                script_trailer: Some(trailer_raw.clone()),
+                script_build_time: Some(0x1234_5678),
+                script_handle: Some(0x0102_0304_0506_0708),
+                ..NativeBodyTables::default()
+            },
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+        )
+        .expect("typed body encodes");
+        let state = decode_native_body(NativeVariant::Xxh64, &body).expect("typed body decodes");
+        assert_eq!(state.history_records, 2);
+        assert_eq!(state.queue_records, 2);
+        assert_eq!(state.script_build_time(), Some(0x1234_5678));
+        assert_eq!(state.script_handle, Some(0x0102_0304_0506_0708));
+        let (tail2, trailer2) = a_preserved_tail_sections(&body).expect("preserved sections");
+        assert_eq!(tail2, tail_bytes);
+        assert_eq!(trailer2, trailer_raw);
+
+        // Malformed record/truncation/count/tail cases are rejected.
+        let mut bad = trailer_raw.clone();
+        bad.pop();
+        assert!(AHistoryQueueTrailer::parse(&bad, 0).is_err());
+        let mut bad = trailer_raw.clone();
+        let last = bad.len() - 1;
+        bad[last] = 1;
+        assert!(AHistoryQueueTrailer::parse(&bad, 0).is_err());
+        let mut bad = trailer_raw.clone();
+        bad.extend_from_slice(&[0xde, 0xad]);
+        assert!(AHistoryQueueTrailer::parse(&bad, 0).is_err());
+        let mut bad = trailer_raw.clone();
+        bad[2..4].copy_from_slice(&1u16.to_le_bytes());
+        assert!(AHistoryQueueTrailer::parse(&bad, 0).is_err());
+        let bad_body = {
+            let mut bytes = body.clone();
+            let cut = bytes.len() - 1;
+            bytes[cut] = 1;
+            bytes
+        };
+        assert!(decode_native_body(NativeVariant::Xxh64, &bad_body).is_err());
+    }
+
+    #[test]
+    fn extended_body_roundtrips_local_varstr_pairs() {
+        let pairs = vec![
+            NativeBodyPair {
+                script_slot: 6,
+                text_id: 202,
+            },
+            NativeBodyPair::default(),
+            NativeBodyPair::default(),
+        ];
+        let body = encode_native_body_with_tables(
+            NativeVariant::Xxh64,
+            NativeScriptPosition {
+                script_slot: 7,
+                script_offset: 0x348e,
+            },
+            NativeBodyTables {
+                script_pairs: Some(pairs.clone()),
+                ..NativeBodyTables::default()
+            },
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+        )
+        .expect("pair body encodes");
+        let decoded =
+            decode_native_body(NativeVariant::Xxh64, &body).expect("pair body decodes");
+        assert_eq!(decoded.script_pairs, pairs);
+    }
+
+    #[test]
+    fn version1_body_maps_variable_banks_and_high_flags() {
+        let mut vars = BTreeMap::new();
+        vars.insert(8001, 0x026a);
+        vars.insert(6069, 1);
+        vars.insert(26001, 1);
+        vars.insert(26032, 1);
+        vars.insert(26034, 1);
+        let body = encode_native_body_with_tables(
+            NativeVariant::Md5,
+            NativeScriptPosition {
+                script_slot: 2,
+                script_offset: 0x636,
+            },
+            NativeBodyTables::default(),
+            &BTreeMap::new(),
+            &[],
+            &vars,
+        )
+        .expect("bank body encodes");
+        let prefix = parse_prefix_segments(&body);
+        assert_eq!(
+            prefix.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![0, 4, 69, 0, 0, 0, 0, 5, 1, 66]
+        );
+        assert_eq!(prefix[1], vec![0x6a, 0x02, 0x00, 0x00]);
+        assert_eq!(prefix[2][68], 1);
+        assert_eq!(prefix[7], vec![0x01, 0x00, 0x00, 0x80, 0x02]);
+        assert_eq!(&prefix[9][..6], &[0x80, 0x07, 0x38, 0x04, 0x07, 0x00]);
+        let decoded =
+            decode_native_body(NativeVariant::Md5, &body).expect("bank body decodes");
+        assert_eq!(decoded.script_vars.get(&8001), Some(&0x026a));
+        assert_eq!(decoded.script_vars.get(&6069), Some(&1));
+        assert_eq!(decoded.script_vars.get(&26001), Some(&1));
+        assert_eq!(decoded.script_vars.get(&26032), Some(&1));
+        assert_eq!(decoded.script_vars.get(&26034), Some(&1));
+        assert_eq!(decoded.script_vars.get(&30001), Some(&1920));
+        assert_eq!(decoded.script_vars.get(&30002), Some(&1080));
+        assert_eq!(decoded.script_vars.get(&30003), Some(&7));
+    }
+
+    fn parse_prefix_segments(raw: &[u8]) -> Vec<Vec<u8>> {
+        let mut cursor = 2usize;
+        let mut segments = Vec::new();
+        for _ in 0..NATIVE_BODY_SEGMENTS {
+            let length = usize::from(u16::from_le_bytes([raw[cursor], raw[cursor + 1]]));
+            cursor += 2;
+            segments.push(raw[cursor..cursor + length].to_vec());
+            cursor += length;
+        }
+        segments
+    }
+
+    #[test]
+    fn version1_body_roundtrips_string_vars() {
+        let mut strings = BTreeMap::new();
+        for (offset, text) in ["alpha", "beta"].into_iter().enumerate() {
+            let mut texts: [String; TEXT_SLOTS] = Default::default();
+            texts[0] = text.to_string();
+            strings.insert(NATIVE_BODY_STRING_VAR_BASE + offset as u16, texts);
+        }
+        let body = encode_native_body_with_tables(
+            NativeVariant::Md5,
+            NativeScriptPosition {
+                script_slot: 2,
+                script_offset: 0x636,
+            },
+            NativeBodyTables {
+                script_build_count: Some(172),
+                ..NativeBodyTables::default()
+            },
+            &strings,
+            &[],
+            &BTreeMap::new(),
+        )
+        .expect("string body encodes");
+        assert!(body.len() > NATIVE_BODY_MD5_MAIN_RECORD_LEN);
+        let decoded =
+            decode_native_body(NativeVariant::Md5, &body).expect("string body decodes");
+        assert_eq!(
+            decoded
+                .string_vars
+                .get(&NATIVE_BODY_STRING_VAR_BASE)
+                .and_then(|texts| texts.first())
+                .map(String::as_str),
+            Some("alpha")
+        );
+        assert_eq!(
+            decoded
+                .string_vars
+                .get(&(NATIVE_BODY_STRING_VAR_BASE + 1))
+                .and_then(|texts| texts.first())
+                .map(String::as_str),
+            Some("beta")
+        );
+        assert_eq!(decoded.script_build_count(), Some(172));
+    }
+
+    fn var_num_fixture() -> Vec<u8> {
+        let mut values = [0u16; 24];
+        values[0] = 5;
+        values[1] = 3;
+        values[2] = 2;
+        values[3] = 9;
+        values[4] = 4;
+        values[5] = 3;
+        values[10] = 2;
+        values[13] = 7;
+        values[14] = 1;
+        values[15] = 6;
+        values
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn extended_body_roundtrips_script_var_banks_and_build_time() {
+        let position = NativeScriptPosition {
+            script_slot: 7,
+            script_offset: 0x123456,
+        };
+        let counts = NativeVarCounts {
+            byte_vars: 3,
+            short_vars: 2,
+            int_vars: 3,
+            flag_vars: 10,
+            two_bit_vars: 2,
+            four_bit_vars: 3,
+            array_records: 2,
+            high_flag_vars: 9,
+            high_byte_vars: 2,
+            high_u16_vars: 3,
+        };
+        let mut vars = BTreeMap::new();
+        for id in [1u16, 6, 10] {
+            vars.insert(id, 1);
+        }
+        vars.insert(2001, 2);
+        vars.insert(2002, 1);
+        vars.insert(4001, 9);
+        vars.insert(4002, 5);
+        vars.insert(4003, 15);
+        vars.insert(6001, -5);
+        vars.insert(6002, 12);
+        vars.insert(8001, -300);
+        vars.insert(8002, 1234);
+        vars.insert(10001, 2000);
+        vars.insert(10002, -70_000);
+        vars.insert(20001, 77);
+        vars.insert(20002, -3);
+        vars.insert(26002, 1);
+        vars.insert(26009, 1);
+        vars.insert(28002, 200);
+        vars.insert(30001, 1920);
+        vars.insert(30003, 65_535);
+
+        let mut strings = BTreeMap::new();
+        let mut texts: [String; TEXT_SLOTS] = Default::default();
+        texts[0] = "alpha".to_string();
+        texts[1] = "beta".to_string();
+        strings.insert(NATIVE_BODY_STRING_VAR_BASE, texts);
+        let layers = vec![NativeBodyLayer {
+            low: 1,
+            high: 2,
+            image: 42,
+            position: [10.0, 20.0],
+            scale: [1.0, 0.5],
+            opacity: 0.5,
+        }];
+        let build_time = 0x1234_5678u32;
+        let tables = NativeBodyTables {
+            script_build_count: None,
+            script_build_time: Some(build_time),
+            var_counts: Some(counts),
+            script_array_index: Some(1),
+            ..NativeBodyTables::default()
+        };
+        let body = encode_native_body_with_tables(
+            NativeVariant::Xxh64,
+            position,
+            tables,
+            &strings,
+            &layers,
+            &vars,
+        )
+        .expect("extended body encodes");
+        let decoded =
+            decode_native_body(NativeVariant::Xxh64, &body).expect("extended body decodes");
+        assert_eq!(decoded.script_position(), position);
+        assert_eq!(decoded.script_build_time(), Some(build_time));
+        assert!(script_build_time_matches(&decoded, Some(build_time)));
+        assert!(!script_build_time_matches(&decoded, Some(build_time ^ 1)));
+        assert_eq!(decoded.script_array_index, 1);
+        assert_eq!(decoded.script_vars, vars);
+        assert_eq!(decoded.string_vars, strings);
+        assert_eq!(decoded.scene_layers, layers);
+
+        // Dynamic segment offsets follow the original layout formula:
+        // version(8)+main_len(2), inner version(8), languages(1), then ten
+        // u16 length-prefixed segments.
+        let expected_lengths = [
+            12usize,
+            4,
+            3,
+            2,
+            1,
+            2,
+            64,
+            2,
+            2,
+            6,
+        ];
+        let header_len = 8usize;
+        let main_end = header_len
+            + usize::from(u16::from_le_bytes([body[header_len], body[header_len + 1]]));
+        let mut cursor = header_len + 2;
+        cursor += body[cursor..main_end]
+            .iter()
+            .position(|&byte| byte == 0)
+            .expect("inner version terminator")
+            + 1;
+        let languages = usize::from(body[cursor]);
+        cursor += 1;
+        let mut segment_offsets = Vec::new();
+        for (index, expected) in expected_lengths.iter().enumerate() {
+            let length = usize::from(body_read_u16(&body, cursor, "segment length").unwrap());
+            assert_eq!(length, *expected, "segment {index}");
+            segment_offsets.push(cursor + 2);
+            cursor += 2 + length;
+        }
+        assert_eq!(segment_offsets[0], 21);
+        let path = &body[segment_offsets[0]..segment_offsets[0] + 12];
+        assert_eq!(
+            path.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| i32::from_le_bytes(*c))
+                .collect::<Vec<_>>(),
+            vec![2000, -70_000, 0]
+        );
+        // Flags: ids 1 and 6 map to bits 0 and 5 of segment 6.
+        let flags_at = segment_offsets[5];
+        assert_eq!(body[flags_at], 0b0010_0001);
+        // Byte bank: signed -5 and 12; high u16 bank: 1920 and 0 and 65535.
+        let bytes_at = segment_offsets[2];
+        assert_eq!(&body[bytes_at..bytes_at + 3], &[0xfb, 12, 0]);
+        let u16_at = segment_offsets[9];
+        let expected_u16_at = segment_offsets[0]
+            + expected_lengths[..9]
+                .iter()
+                .map(|length| 2 + length)
+                .sum::<usize>();
+        assert_eq!(u16_at, expected_u16_at);
+        // Skip pair/string/script/frames/scene/layer headers to the tail.
+        let pairs =
+            usize::from(body_read_u16(&body, cursor, "pair count").unwrap()).saturating_sub(1);
+        cursor += 2 + pairs * 4;
+        let string_groups = usize::from(body_read_u16(&body, cursor, "string count").unwrap());
+        cursor += 2;
+        for _ in 0..string_groups {
+            for _ in 0..languages {
+                let _ = read_utf16_nul(&body, &mut cursor, main_end, "test string").unwrap();
+            }
+        }
+        let script_at = cursor;
+        assert!(script_at > segment_offsets[9] + 10);
+        cursor += 11;
+        let frames = usize::from(body[script_at + 10]);
+        cursor += frames * NATIVE_BODY_FRAME_LEN + 2;
+        let scene_count = usize::from(body[cursor]);
+        let scene_len = usize::from(body[cursor + 1]);
+        cursor += 2 + scene_count * (1 + scene_len);
+        let layer_count = usize::from(body[cursor]);
+        let layer_len = usize::from(body[cursor + 1]);
+        cursor += 2 + layer_count * (2 + layer_len);
+        let build_at = a_tail_build_time_offset(&body, cursor, main_end).unwrap();
+        assert_eq!(
+            &body[build_at..build_at + 4],
+            &build_time.to_le_bytes()
+        );
+
+        let moved = NativeScriptPosition {
+            script_slot: 9,
+            script_offset: 0x0abcde,
+        };
+        let patched = patch_native_body_script_position_with_tables(
+            NativeVariant::Xxh64,
+            &body,
+            moved,
+            NativeBodyTables {
+                script_build_time: Some(0x2222_3333),
+                ..NativeBodyTables::default()
+            },
+        )
+        .expect("patched extended body");
+        let patched_state =
+            decode_native_body(NativeVariant::Xxh64, &patched).expect("patched decodes");
+        assert_eq!(patched_state.script_position(), moved);
+        assert_eq!(patched_state.script_build_time(), Some(0x2222_3333));
+        assert_eq!(patched_state.script_vars, vars);
+        assert_eq!(patched_state.script_array_index, 1);
+        assert_eq!(patched_state.string_vars, strings);
+        assert_eq!(patched_state.scene_layers, layers);
+    }
+
+    #[test]
+    fn core_native_draft_encodes_vm_ints_flags_and_build_time() {
+        use crate::save::SaveFile;
+
+        let position = NativeScriptPosition {
+            script_slot: 7,
+            script_offset: 0x1234,
+        };
+        let mut state = crate::vm::state::State::new();
+        state.set_int(6, 1);
+        state.set_int(6001, 7);
+        state.set_int(10001, 2000);
+        state.set_int(30001, 1920);
+        state.set_script_pair(1, 6, 202);
+        let scene = crate::scene::Scene::new();
+        let save = SaveFile::capture_with_position(
+            &state,
+            &scene,
+            thumbnail_canvas(2, 2),
+            Some(position),
+        );
+        let counts = NativeVarCounts {
+            byte_vars: 1,
+            int_vars: 1,
+            flag_vars: 6,
+            high_u16_vars: 1,
+            ..NativeVarCounts::default()
+        };
+        let build_time = 0x55aa_1234u32;
+        let draft = NativeSlotWrite::from_core_state_with_tables(
+            &save,
+            7,
+            NativeVariant::Xxh64,
+            extended_info_fixture(),
+            CompressionKind::Lzw,
+            NativeBodyTables {
+                script_build_time: Some(build_time),
+                var_counts: Some(counts),
+                ..NativeBodyTables::default()
+            },
+        )
+        .expect("core draft encodes");
+        let decoded =
+            decode_native_body(NativeVariant::Xxh64, &draft.body).expect("draft body decodes");
+        assert_eq!(decoded.script_position(), position);
+        assert_eq!(decoded.script_build_time(), Some(build_time));
+        assert_eq!(decoded.script_vars.get(&6), Some(&1));
+        assert_eq!(decoded.script_vars.get(&6001), Some(&7));
+        assert_eq!(decoded.script_vars.get(&10001), Some(&2000));
+        assert_eq!(decoded.script_vars.get(&30001), Some(&1920));
+        assert_eq!(decoded.script_pairs.len(), 3);
+        assert_eq!(
+            decoded.script_pairs[0],
+            NativeBodyPair {
+                script_slot: 6,
+                text_id: 202,
+            }
+        );
+        assert_eq!(
+            &decoded.script_pairs[1..],
+            &[NativeBodyPair::default(), NativeBodyPair::default()]
+        );
     }
 }

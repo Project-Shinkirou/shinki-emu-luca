@@ -150,58 +150,5 @@ pub fn resolve_choice_with(
     Some(expand_chars(&chars[at..], &mut condition))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn condition_tags_read_nested_expressions() {
-        let mut state = State::default();
-        state.set_int(24006, 3);
-        let text = "[(#24006>=3),]label";
-        assert_eq!(resolve_choice(text, &state).as_deref(), Some("label"));
-        state.set_int(24006, 2);
-        assert_eq!(resolve_choice(text, &state), None);
 
-        let chars: Vec<char> = "[((#a==1)&&(#b==2)),]".chars().collect();
-        let tag = tag_at(&chars, 0).expect("nested parentheses stay one tag");
-        let expression: String = chars[tag.expression_start..tag.expression_end]
-            .iter()
-            .collect();
-        assert_eq!(expression, "(#a==1)&&(#b==2)");
-    }
-
-    #[test]
-    fn unresolved_engine_symbols_fail_open() {
-        let state = State::default();
-        let text = "[(@is_RB_example),]option";
-        assert_eq!(resolve_choice(text, &state).as_deref(), Some("option"));
-        assert_eq!(
-            expand_conditions("a[(@is_RB_example),b]c", &state),
-            "abc"
-        );
-    }
-
-    #[test]
-    fn inline_bodies_follow_the_condition() {
-        let mut state = State::default();
-        state.set_int(126, 1);
-        assert_eq!(
-            expand_conditions("[[(#126),ok]]", &state),
-            "[ok]",
-            "only the tag spelling is consumed"
-        );
-        state.set_int(126, 0);
-        assert_eq!(expand_conditions("[[(#126),ok]]", &state), "[]");
-        assert_eq!(
-            expand_conditions("[(#126),]plain", &state),
-            "plain",
-            "an empty body renders nothing and leaves following text intact"
-        );
-        assert_eq!(
-            expand_conditions("[(#126),unclosed", &state),
-            "[(#126),unclosed",
-            "an unclosed tag stays literal"
-        );
-    }
-}

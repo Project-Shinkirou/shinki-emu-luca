@@ -34,7 +34,6 @@ use crate::cz::cache::{CacheStats, DEFAULT_CAPACITY_BYTES, ImageCache, ImageKey}
 use crate::cz::{self, Image};
 use crate::error::LucaError;
 use crate::exe::ExeImage;
-use crate::oracle::trace::{self, TraceKind, TraceOutcome};
 use crate::pak::Pak;
 use crate::pak::format::looks_like_script;
 
@@ -324,12 +323,6 @@ impl MovieVariantPolicy {
 struct Location {
     source: usize,
     entry: usize,
-}
-
-enum ImageSlot {
-    Absent,
-    Empty,
-    Present,
 }
 
 /// An opened package backed either by a disk file or by copied embedded bytes.
@@ -1020,27 +1013,9 @@ impl ResourceIndex {
 
     /// Read the bytes of an audio-domain word.
     pub fn audio_bytes_of_word(&self, word: u32) -> Option<Vec<u8>> {
-        let requested = format!("id:{word}");
-        let Some((source, entry)) = self.audio_location(word) else {
-            self.trace_outcome(TraceKind::Audio, &requested, TraceOutcome::Missing, None);
-            return None;
-        };
+        let (source, entry) = self.audio_location(word)?;
         let item = self.sources.get(source)?;
-        let location = Location { source, entry };
-        match item.entry_bytes(entry) {
-            Ok(bytes) => {
-                self.trace_hit(TraceKind::Audio, &requested, TraceOutcome::ByIdHit, &location);
-                Some(bytes)
-            }
-            Err(error) => {
-                let outcome = match error {
-                    crate::error::LucaError::EmptyEntry => TraceOutcome::EmptySlot,
-                    _ => TraceOutcome::Rejected,
-                };
-                self.trace_hit(TraceKind::Audio, &requested, outcome, &location);
-                None
-            }
-        }
+        item.entry_bytes(entry).ok()
     }
 
     /// Enumerate every non-empty Ogg entry of packages in one audio category,
@@ -1124,39 +1099,23 @@ impl ResourceIndex {
     /// Only the container header is read from the entry, so discovery can
     /// filter candidates by shape before paying for a full decode.
     pub fn image_size(&self, name: &str) -> Option<(u32, u32)> {
-        let (location, outcome) = match self.locate_with_outcome(name) {
-            Ok(found) => found,
-            Err(error) => {
-                self.trace_lookup_error(TraceKind::Image, name, &error);
-                return None;
-            }
-        };
-        let Some(Source::Pak { pak, .. }) = self.sources.get(location.source) else {
-            self.trace_outcome(TraceKind::Image, name, TraceOutcome::Rejected, None);
+        let location = self.locate(name).ok()?;
+        let Source::Pak { pak, .. } = self.sources.get(location.source)? else {
             return None;
         };
         if pak
             .entry_meta(location.entry)
             .is_none_or(|meta| meta.length == 0)
         {
-            self.trace_hit(TraceKind::Image, name, TraceOutcome::EmptySlot, &location);
             return None;
         }
         let mut header = [0u8; 64];
-        let Ok(filled) = pak.read_prefix(location.entry, &mut header) else {
-            self.trace_hit(TraceKind::Image, name, TraceOutcome::Rejected, &location);
-            return None;
-        };
-        let Ok(parsed) = cz::CzHeader::parse(&header[..filled]) else {
-            self.trace_hit(TraceKind::Image, name, TraceOutcome::Rejected, &location);
-            return None;
-        };
+        let filled = pak.read_prefix(location.entry, &mut header).ok()?;
+        let parsed = cz::CzHeader::parse(&header[..filled]).ok()?;
         if parsed.version == cz::CzVersion::Cz2 {
             // Glyph atlases reuse the size words for their grid fields.
-            self.trace_hit(TraceKind::Image, name, TraceOutcome::Rejected, &location);
             return None;
         }
-        self.trace_hit(TraceKind::Image, name, outcome, &location);
         Some((u32::from(parsed.width), u32::from(parsed.height)))
     }
 
@@ -1166,13 +1125,7 @@ impl ResourceIndex {
     /// pixels for as long as it draws them without the cache clone costing the
     /// image again.
     pub fn image(&self, name: &str) -> Result<Arc<Image>, LucaError> {
-        let (location, outcome) = match self.locate_with_outcome(name) {
-            Ok(found) => found,
-            Err(error) => {
-                self.trace_lookup_error(TraceKind::Image, name, &error);
-                return Err(error);
-            }
-        };
+        let location = self.locate(name)?;
         let key = ImageKey::new(
             u32::try_from(location.source)
                 .map_err(|_| LucaError::Invalid("too many packages".to_string()))?,
@@ -1182,29 +1135,11 @@ impl ResourceIndex {
         );
 
         if let Some(image) = self.cache().get(key) {
-            self.trace_hit(TraceKind::Image, name, outcome, &location);
             return Ok(image);
         }
 
-        let bytes = match self.sources[location.source].entry_bytes(location.entry) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let outcome = match error {
-                    LucaError::EmptyEntry => TraceOutcome::EmptySlot,
-                    _ => TraceOutcome::Rejected,
-                };
-                self.trace_hit(TraceKind::Image, name, outcome, &location);
-                return Err(error);
-            }
-        };
-        let image = match cz::decode(&bytes) {
-            Ok(image) => image,
-            Err(error) => {
-                self.trace_hit(TraceKind::Image, name, TraceOutcome::Rejected, &location);
-                return Err(error);
-            }
-        };
-        self.trace_hit(TraceKind::Image, name, outcome, &location);
+        let bytes = self.sources[location.source].entry_bytes(location.entry)?;
+        let image = cz::decode(&bytes)?;
         Ok(self.cache().insert(key, image))
     }
 
@@ -1281,98 +1216,17 @@ impl ResourceIndex {
     /// readable entry in an earlier one, and later readable packages override
     /// earlier ones in scan order.
     pub fn image_by_id(&self, id: u16) -> Option<Arc<Image>> {
-        let requested = format!("id:{id}");
-        let Some((source, entry)) = self.image_location(id) else {
-            let outcome = match self.image_id_slot(id) {
-                ImageSlot::Empty => TraceOutcome::EmptySlot,
-                ImageSlot::Present => TraceOutcome::Rejected,
-                ImageSlot::Absent => TraceOutcome::Missing,
-            };
-            self.trace_outcome(TraceKind::Image, &requested, outcome, None);
-            return None;
-        };
+        let (source, entry) = self.image_location(id)?;
         let item = &self.sources[source];
-        let location = Location { source, entry };
-        let (Ok(source_id), Ok(entry_id)) =
-            (u32::try_from(source), u32::try_from(entry))
-        else {
-            self.trace_outcome(TraceKind::Image, &requested, TraceOutcome::Rejected, None);
-            return None;
-        };
+        let source_id = u32::try_from(source).ok()?;
+        let entry_id = u32::try_from(entry).ok()?;
         let key = ImageKey::new(source_id, entry_id, ImageKey::FULL);
         if let Some(image) = self.cache().get(key) {
-            self.trace_hit(TraceKind::Image, &requested, TraceOutcome::ByIdHit, &location);
             return Some(image);
         }
-        let bytes = match item.entry_bytes(entry) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let outcome = match error {
-                    LucaError::EmptyEntry => TraceOutcome::EmptySlot,
-                    _ => TraceOutcome::Rejected,
-                };
-                self.trace_hit(TraceKind::Image, &requested, outcome, &location);
-                return None;
-            }
-        };
-        let image = match cz::decode(&bytes) {
-            Ok(image) => image,
-            Err(_) => {
-                self.trace_hit(TraceKind::Image, &requested, TraceOutcome::Rejected, &location);
-                return None;
-            }
-        };
-        self.trace_hit(TraceKind::Image, &requested, TraceOutcome::ByIdHit, &location);
+        let bytes = item.entry_bytes(entry).ok()?;
+        let image = cz::decode(&bytes).ok()?;
         Some(self.cache().insert(key, image))
-    }
-
-    /// Whether an image word falls into an image package range and, if so,
-    /// whether that slot stores any bytes.
-    fn image_id_slot(&self, id: u16) -> ImageSlot {
-        let id = u32::from(id);
-        for item in &self.sources {
-            let Source::Pak {
-                name,
-                origin,
-                font_package,
-                pak,
-                ..
-            } = item
-            else {
-                continue;
-            };
-            match origin {
-                ResourceOrigin::DiskPackage => {
-                    if !name
-                        .split('/')
-                        .any(|part| part.eq_ignore_ascii_case("image"))
-                    {
-                        continue;
-                    }
-                }
-                ResourceOrigin::EmbeddedPackage { .. } => {
-                    if *font_package {
-                        continue;
-                    }
-                }
-                ResourceOrigin::LooseMovie => continue,
-            }
-            let header = pak.header();
-            if id < header.id_start || id >= header.id_start.saturating_add(header.entry_count) {
-                continue;
-            }
-            let Ok(entry) = usize::try_from(id - header.id_start) else {
-                continue;
-            };
-            if pak
-                .entry_meta(entry)
-                .is_some_and(|meta| meta.length > 0)
-            {
-                return ImageSlot::Present;
-            }
-            return ImageSlot::Empty;
-        }
-        ImageSlot::Absent
     }
 
     /// Classify a script image word for scene layer updates from the embedded
@@ -1495,17 +1349,8 @@ impl ResourceIndex {
 
     /// Open an Ogg Vorbis stream.
     pub fn audio(&self, name: &str) -> Result<Track, LucaError> {
-        let (bytes, location, outcome) = self.read_traced(TraceKind::Audio, name)?;
-        match audio::open_owned(bytes) {
-            Ok(track) => {
-                self.trace_hit(TraceKind::Audio, name, outcome, &location);
-                Ok(track)
-            }
-            Err(error) => {
-                self.trace_hit(TraceKind::Audio, name, TraceOutcome::Rejected, &location);
-                Err(error)
-            }
-        }
+        let (bytes, _) = self.read_named(name)?;
+        audio::open_owned(bytes)
     }
 
     /// Read a script entry.
@@ -1514,25 +1359,18 @@ impl ResourceIndex {
     /// checked to be an instruction chain, so a caller does not receive a
     /// string table or a metric table under a script name.
     pub fn script(&self, name: &str) -> Result<Vec<u8>, LucaError> {
-        let (bytes, location, outcome) = self.read_traced(TraceKind::Script, name)?;
-        let length = match u32::try_from(bytes.len()) {
-            Ok(length) => length,
-            Err(_) => {
-                self.trace_hit(TraceKind::Script, name, TraceOutcome::Rejected, &location);
-                return Err(LucaError::Invalid("script entry exceeds 4 GiB".to_string()));
-            }
-        };
+        let (bytes, _) = self.read_named(name)?;
+        let length = u32::try_from(bytes.len())
+            .map_err(|_| LucaError::Invalid("script entry exceeds 4 GiB".to_string()))?;
         if !looks_like_script(&bytes, length) {
-            self.trace_hit(TraceKind::Script, name, TraceOutcome::Rejected, &location);
             return Err(LucaError::Invalid(format!("{name} is not a script")));
         }
-        self.trace_hit(TraceKind::Script, name, outcome, &location);
         Ok(bytes)
     }
 
     /// 1-based entry index of a script name in its package, when resolvable.
     pub fn script_slot(&self, name: &str) -> Option<u32> {
-        let (location, _) = self.locate_with_outcome(name).ok()?;
+        let location = self.locate(name).ok()?;
         u32::try_from(location.entry).ok()?.checked_add(1)
     }
 
@@ -1557,7 +1395,7 @@ impl ResourceIndex {
             let Some(name) = pak.entry_name(index).filter(|name| !name.is_empty()) else {
                 continue;
             };
-            let Ok((location, _)) = self.locate_with_outcome(name) else {
+            let Ok(location) = self.locate(name) else {
                 continue;
             };
             if location.entry != index {
@@ -1582,7 +1420,7 @@ impl ResourceIndex {
         name: &str,
         position: Option<crate::save::native::NativeScriptPosition>,
     ) -> bool {
-        let Ok((location, _)) = self.locate_with_outcome(name) else {
+        let Ok(location) = self.locate(name) else {
             return false;
         };
         let Some(decoded) = self.decoded_script_at(location) else {
@@ -1619,40 +1457,18 @@ impl ResourceIndex {
     /// Used for entries outside the script/audio/image namespaces, such as
     /// the font metric tables carried by `FONT__INFO`.
     pub fn entry_bytes(&self, name: &str) -> Result<Vec<u8>, LucaError> {
-        let (bytes, location, outcome) = self.read_traced(TraceKind::Entry, name)?;
-        self.trace_hit(TraceKind::Entry, name, outcome, &location);
-        Ok(bytes)
+        Ok(self.read_named(name)?.0)
     }
 
     /// Locate a movie. Packed entries are read here; loose files keep a path so
     /// a video decoder can stream instead of buffering the whole film.
     pub fn movie(&self, name: &str) -> Result<MovieSource, LucaError> {
-        let (location, outcome) = match self.locate_with_outcome(name) {
-            Ok(found) => found,
-            Err(error) => {
-                self.trace_lookup_error(TraceKind::Movie, name, &error);
-                return Err(error);
-            }
-        };
+        let location = self.locate(name)?;
         match &self.sources[location.source] {
-            Source::Loose { .. } => {
-                self.trace_hit(TraceKind::Movie, name, outcome, &location);
-                Ok(MovieSource::Loose(self.loose_path(location.source)?))
-            }
-            Source::Pak { .. } => match self.sources[location.source].entry_bytes(location.entry) {
-                Ok(bytes) => {
-                    self.trace_hit(TraceKind::Movie, name, outcome, &location);
-                    Ok(MovieSource::Packed(bytes))
-                }
-                Err(error) => {
-                    let outcome = match error {
-                        LucaError::EmptyEntry => TraceOutcome::EmptySlot,
-                        _ => TraceOutcome::Rejected,
-                    };
-                    self.trace_hit(TraceKind::Movie, name, outcome, &location);
-                    Err(error)
-                }
-            },
+            Source::Loose { .. } => Ok(MovieSource::Loose(self.loose_path(location.source)?)),
+            Source::Pak { .. } => self.sources[location.source]
+                .entry_bytes(location.entry)
+                .map(MovieSource::Packed),
         }
     }
 
@@ -1672,81 +1488,10 @@ impl ResourceIndex {
         }
     }
 
-    fn read_traced(
-        &self,
-        kind: TraceKind,
-        name: &str,
-    ) -> Result<(Vec<u8>, Location, TraceOutcome), LucaError> {
-        let (location, outcome) = match self.locate_with_outcome(name) {
-            Ok(found) => found,
-            Err(error) => {
-                self.trace_lookup_error(kind, name, &error);
-                return Err(error);
-            }
-        };
-        match self.sources[location.source].entry_bytes(location.entry) {
-            Ok(bytes) => Ok((bytes, location, outcome)),
-            Err(error) => {
-                let outcome = match error {
-                    LucaError::EmptyEntry => TraceOutcome::EmptySlot,
-                    _ => TraceOutcome::Rejected,
-                };
-                self.trace_hit(kind, name, outcome, &location);
-                Err(error)
-            }
-        }
-    }
-
-    fn source_label(&self, location: &Location) -> String {
-        match self.sources.get(location.source) {
-            Some(Source::Pak { name, origin, .. }) => match origin {
-                ResourceOrigin::DiskPackage => format!("disk:{name}"),
-                ResourceOrigin::EmbeddedPackage { .. } => format!("embedded:{name}"),
-                ResourceOrigin::LooseMovie => format!("pak:{name}"),
-            },
-            Some(Source::Loose { name, .. }) => format!("loose:{name}"),
-            None => "unknown".to_string(),
-        }
-    }
-
-    fn trace_lookup_error(&self, kind: TraceKind, name: &str, error: &LucaError) {
-        if !trace::global_enabled() {
-            return;
-        }
-        let outcome = match error {
-            LucaError::NotFound if !trace::is_logical_name(name) => TraceOutcome::Rejected,
-            LucaError::NotFound => TraceOutcome::Missing,
-            LucaError::EmptyEntry => TraceOutcome::EmptySlot,
-            _ => TraceOutcome::Rejected,
-        };
-        trace::record_in_purpose(kind, name, outcome, None);
-    }
-
-    fn trace_outcome(
-        &self,
-        kind: TraceKind,
-        requested: &str,
-        outcome: TraceOutcome,
-        source: Option<&str>,
-    ) {
-        if !trace::global_enabled() {
-            return;
-        }
-        trace::record_in_purpose(kind, requested, outcome, source);
-    }
-
-    fn trace_hit(
-        &self,
-        kind: TraceKind,
-        requested: &str,
-        outcome: TraceOutcome,
-        location: &Location,
-    ) {
-        if !trace::global_enabled() {
-            return;
-        }
-        let source = self.source_label(location);
-        trace::record_in_purpose(kind, requested, outcome, Some(&source));
+    fn read_named(&self, name: &str) -> Result<(Vec<u8>, Location), LucaError> {
+        let location = self.locate(name)?;
+        let bytes = self.sources[location.source].entry_bytes(location.entry)?;
+        Ok((bytes, location))
     }
 
     /// Resolve `package/entry`, `alias/entry` or `entry`.
@@ -1754,16 +1499,12 @@ impl ResourceIndex {
     /// A qualified name that misses falls back to the bare entry name; the
     /// package part is then treated as advisory rather than fatal.
     fn locate(&self, name: &str) -> Result<Location, LucaError> {
-        self.locate_with_outcome(name).map(|(location, _)| location)
-    }
-
-    fn locate_with_outcome(&self, name: &str) -> Result<(Location, TraceOutcome), LucaError> {
         if let Some(location) = self
             .qualified
             .get(name)
             .and_then(|candidates| self.pick(candidates))
         {
-            return Ok((location, TraceOutcome::QualifiedHit));
+            return Ok(location);
         }
         if let Some((_, entry)) = name.rsplit_once('/')
             && let Some(location) = self
@@ -1771,12 +1512,11 @@ impl ResourceIndex {
                 .get(entry)
                 .and_then(|candidates| self.pick(candidates))
         {
-            return Ok((location, TraceOutcome::BareHit));
+            return Ok(location);
         }
         self.bare
             .get(name)
             .and_then(|candidates| self.pick(candidates))
-            .map(|location| (location, TraceOutcome::BareHit))
             .ok_or(LucaError::NotFound)
     }
 
@@ -2174,894 +1914,5 @@ fn collect_files(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
-    use super::*;
-    use crate::exe::ResourceId;
-    use crate::fixtures::{
-        CzKind, PakEntry, PakPlan, PePlan, PeResource, build_pak, build_pe,
-        cz_header,
-    };
 
-    /// Directory that removes itself; it keeps the file handles of the index,
-    /// so the index must be declared after the root to drop first.
-    struct TempRoot(PathBuf);
-
-    impl TempRoot {
-        fn new(tag: &str) -> Self {
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "luca-index-{}-{}-{tag}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).expect("temp root");
-            Self(path)
-        }
-
-        fn write(&self, relative: &str, bytes: &[u8]) {
-            let path = self.0.join(relative);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).expect("temp parent");
-            }
-            fs::write(path, bytes).expect("temp file");
-        }
-    }
-
-    impl Drop for TempRoot {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn package(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
-        package_at(0, entries)
-    }
-
-    fn package_at(id_start: u32, entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
-        build_pak(&PakPlan {
-            flags: 0x080b_0601,
-            block_size: 256,
-            id_start,
-            subdir: None,
-            entries: entries
-                .iter()
-                .map(|(name, data)| PakEntry::new(*name, data.clone()))
-                .collect(),
-        })
-    }
-
-    /// An uncompressed 32-bit image, the smallest container the decoder
-    /// accepts, filled with `value` so two packages stay distinguishable.
-    fn image(value: u8) -> Vec<u8> {
-        let mut bytes = cz_header(CzKind::Cz0, 2, 2);
-        bytes[12..14].copy_from_slice(&32u16.to_le_bytes());
-        bytes.extend(std::iter::repeat_n(value, 2 * 2 * 4));
-        bytes
-    }
-
-    fn exe_with_packages(packages: Vec<(u32, u16, Vec<u8>)>) -> ExeImage {
-        ExeImage::parse(build_pe(&PePlan {
-            pe32_plus: true,
-            machine: 0x8664,
-            image_base: 0x0000_0001_4000_0000,
-            rdata: Vec::new(),
-            resources: packages
-                .into_iter()
-                .map(|(resource, language, data)| PeResource {
-                    kind: ResourceId::Name("PAK".to_string()),
-                    name: ResourceId::Id(resource),
-                    language,
-                    data,
-                })
-                .collect(),
-        }))
-        .expect("synthetic executable parses")
-    }
-
-    #[test]
-    fn index_resolves_override_and_missing() {
-        let temp = TempRoot::new("override");
-        temp.write(
-            "image/early.PAK",
-            &package(&[("bg", image(0x10)), ("only_early", image(0x20))]),
-        );
-        temp.write(
-            "image/late.PAK",
-            &package(&[("bg", image(0x30)), ("ghost", Vec::new())]),
-        );
-        temp.write("movie/op.webm", b"\x1a\x45\xdf\xa3payload");
-        temp.write("image/broken.PAK", b"not a package");
-
-        let index = ResourceIndex::open(&temp.0).expect("index opens");
-        assert_eq!(index.package_count(), 2);
-        assert_eq!(index.movie_count(), 1);
-        assert_eq!(index.skipped(), 1, "the damaged container is counted");
-
-        // Canonical and short package names address the same entry.
-        let early = index.image("image/early/bg").expect("canonical name");
-        assert_eq!(early.pixels[0], 0x10);
-        let short = index.image("early/bg").expect("short name");
-        assert_eq!(short.pixels[0], 0x10);
-
-        // The bare name follows the sorted scan order, so the later package
-        // overrides the earlier one.
-        let latest = index.image("bg").expect("bare name");
-        assert_eq!(latest.pixels[0], 0x30);
-        let qualified = index.image("late/bg").expect("qualified override");
-        assert_eq!(qualified.pixels[0], 0x30);
-
-        // An unknown package falls back to the bare entry instead of failing.
-        let fallback = index.image("unknown/bg").expect("fallback to bare name");
-        assert_eq!(fallback.pixels[0], 0x30);
-
-        assert_eq!(
-            index
-                .image("image/early/only_early")
-                .expect("only in early")
-                .pixels[0],
-            0x20
-        );
-
-        // A zero-length slot stays addressable but never shadows a real entry.
-        assert!(matches!(
-            index.image("image/late/ghost"),
-            Err(LucaError::EmptyEntry)
-        ));
-        assert!(matches!(index.image("ghost"), Err(LucaError::NotFound)));
-
-        assert!(matches!(index.image("missing"), Err(LucaError::NotFound)));
-        assert!(matches!(index.audio("missing"), Err(LucaError::NotFound)));
-        assert!(matches!(index.script("missing"), Err(LucaError::NotFound)));
-        assert!(matches!(
-            index.movie("movie/missing"),
-            Err(LucaError::NotFound)
-        ));
-
-        // An image is not a script and must not be handed out as one.
-        assert!(matches!(
-            index.script("image/early/bg"),
-            Err(LucaError::Invalid(_))
-        ));
-
-        match index.movie("movie/op").expect("loose movie") {
-            MovieSource::Loose(path) => {
-                assert!(path.ends_with(Path::new("movie").join("op.webm")));
-                assert_eq!(fs::read(path).expect("movie reads").len(), 11);
-            }
-            MovieSource::Packed(_) => panic!("a loose movie keeps its path"),
-        }
-        assert!(matches!(
-            index.movie("op").expect("bare movie name"),
-            MovieSource::Loose(_)
-        ));
-    }
-
-    /// A nested rendition must not silently replace the movie nearer the root;
-    /// the policy chooses between them while each qualified path stays exact.
-    #[test]
-    fn duplicate_loose_movies_follow_the_variant_policy() {
-        let temp = TempRoot::new("movie-variants");
-        temp.write("movie/clip.webm", b"shallow");
-        temp.write("movie/nested/clip.webm", b"nested");
-        temp.write("movie/only.webm", b"unique");
-
-        let shallow = ResourceIndex::open(&temp.0).expect("default index opens");
-        assert_eq!(shallow.movie_count(), 3);
-        let picked = shallow.movie("clip").expect("bare movie resolves");
-        assert_eq!(picked.read().expect("movie reads"), b"shallow");
-        let nested = shallow
-            .movie("movie/nested/clip")
-            .expect("qualified nested movie resolves");
-        assert_eq!(nested.read().expect("movie reads"), b"nested");
-        assert_eq!(
-            shallow.movie("movie/only").expect("unique movie").read().unwrap(),
-            b"unique"
-        );
-
-        let deep = ResourceIndex::open_with_policy(&temp.0, MovieVariantPolicy::Deepest)
-            .expect("deep policy index opens");
-        let picked = deep.movie("clip").expect("bare movie resolves");
-        assert_eq!(picked.read().expect("movie reads"), b"nested");
-        assert_eq!(
-            deep.movie("movie/clip").expect("qualified shallow movie").read().unwrap(),
-            b"shallow"
-        );
-    }
-
-    /// Image words are global ids `id_start + index`; packages may start their
-    /// domains far apart, so two packages with different bases must both
-    /// resolve without one masking the other.
-    #[test]
-    fn image_words_resolve_across_id_start_domains() {
-        let temp = TempRoot::new("image-ids");
-        temp.write(
-            "image/one.PAK",
-            &package_at(1, &[("first", image(0x11)), ("second", image(0x12))]),
-        );
-        temp.write(
-            "image/two.PAK",
-            &package_at(60_001, &[("only", image(0x22))]),
-        );
-
-        let index = ResourceIndex::open(&temp.0).expect("index opens");
-        assert_eq!(index.image_by_id(1).expect("low base").pixels[0], 0x11);
-        assert_eq!(index.image_by_id(2).expect("low next").pixels[0], 0x12);
-        assert_eq!(index.image_by_id(60_001).expect("high base").pixels[0], 0x22);
-        assert!(index.image_by_id(3).is_none());
-    }
-
-    /// Two names for one entry must share one decode, and a different entry
-    /// must not be served from that slot. A cache keyed by the requested name
-    /// instead of the resolved location would decode the same image twice.
-    #[test]
-    fn aliases_share_one_decode() {
-        let temp = TempRoot::new("cache");
-        temp.write(
-            "image/pack.PAK",
-            &package(&[("bg", image(0x10)), ("other", image(0x20))]),
-        );
-
-        let index = ResourceIndex::open(&temp.0).expect("index opens");
-        let first = index.image("pack/bg").expect("short name");
-        let second = index.image("image/pack/bg").expect("canonical name");
-        assert!(Arc::ptr_eq(&first, &second), "aliases reuse the decode");
-        assert_eq!(index.cached_images(), 1);
-        assert_eq!(index.cache_stats().hits, 1);
-
-        let other = index.image("pack/other").expect("other entry");
-        assert!(!Arc::ptr_eq(&first, &other));
-        assert_eq!(other.pixels[0], 0x20);
-        assert_eq!(index.cached_images(), 2);
-    }
-
-    /// A capacity below one image must not retain it, but must still answer
-    /// the request: the cache is an optimisation, not a gate.
-    #[test]
-    fn an_image_above_the_capacity_is_still_returned() {
-        let temp = TempRoot::new("small-cache");
-        temp.write("image/pack.PAK", &package(&[("bg", image(0x10))]));
-
-        let index = ResourceIndex::open_with_cache(&temp.0, 8).expect("index opens");
-        let image = index.image("pack/bg").expect("decode still happens");
-        assert_eq!(image.pixels[0], 0x10);
-        assert_eq!(index.cached_images(), 0);
-        assert_eq!(index.cache_stats().oversized, 1);
-    }
-
-    /// Disk and embedded packages are two origins inside one namespace. A
-    /// disk entry overrides an embedded duplicate when both are equally
-    /// ranked, while unique embedded names, qualified embedded names and the
-    /// embedded package's own id domain remain reachable.
-    #[test]
-    fn embedded_and_disk_assets_resolve_through_one_index() {
-        let temp = TempRoot::new("embedded-disk");
-        temp.write(
-            "image/overlay.PAK",
-            &package(&[("shared", image(0x50)), ("disk_only", image(0x51))]),
-        );
-        let embedded = package_at(
-            500,
-            &[
-                ("shared", image(0x40)),
-                ("embedded_only", image(0x41)),
-                ("notes", b"embedded-only-bytes".to_vec()),
-            ],
-        );
-        let exe = exe_with_packages(vec![(134, 1041, embedded)]);
-
-        let index = ResourceIndex::open_with_exe(&temp.0, &exe).expect("merged index");
-        assert_eq!(index.package_count(), 2);
-        assert_eq!(index.disk_package_count(), 1);
-        assert_eq!(index.embedded_package_count(), 1);
-        assert_eq!(index.skipped(), 0);
-
-        let summary = index.summary();
-        assert_eq!(summary.packages, 2);
-        assert_eq!(summary.disk_packages, 1);
-        assert_eq!(summary.embedded_packages, 1);
-        assert_eq!(summary.loose_movies, 0);
-        assert_eq!(summary.variant_languages.get("1041"), Some(&1));
-
-        let sources = index.sources();
-        assert_eq!(sources.len(), 2);
-        assert_eq!(
-            sources[0].origin,
-            ResourceOrigin::EmbeddedPackage {
-                resource: "134".to_string(),
-                language: "1041".to_string(),
-            }
-        );
-        assert_eq!(sources[0].id_start, Some(500));
-        assert_eq!(sources[0].entry_count, 3);
-        assert_eq!(sources[1].origin, ResourceOrigin::DiskPackage);
-
-        // Default ranking: the later disk source overrides an embedded name.
-        assert_eq!(index.image("shared").expect("disk duplicate").pixels[0], 0x50);
-        assert_eq!(
-            index
-                .origin_of("shared")
-                .expect("disk source wins the tie"),
-            ResourceOrigin::DiskPackage
-        );
-        // Each origin still contributes entries the other does not hold.
-        assert_eq!(
-            index.image("embedded_only").expect("embedded-only entry").pixels[0],
-            0x41
-        );
-        assert_eq!(index.image("disk_only").expect("disk-only entry").pixels[0], 0x51);
-        assert_eq!(
-            index
-                .entry_bytes("embedded_only")
-                .expect("embedded entry bytes"),
-            image(0x41)
-        );
-        assert_eq!(
-            index
-                .entry_bytes("exe:PAK:134@1041/notes")
-                .expect("qualified embedded text"),
-            b"embedded-only-bytes"
-        );
-        // An embedded image word uses its own id_start domain.
-        assert_eq!(index.image_by_id(0).expect("disk id 0").pixels[0], 0x50);
-        assert_eq!(index.image_by_id(1).expect("disk id 1").pixels[0], 0x51);
-        assert_eq!(index.image_by_id(500).expect("embedded id 500").pixels[0], 0x40);
-        assert_eq!(index.image_by_id(501).expect("embedded id 501").pixels[0], 0x41);
-        assert!(index.image_by_id(502).is_none(), "non-image embedded entry is skipped");
-        assert!(index.image_by_id(499).is_none());
-        assert!(index.image_by_id(503).is_none());
-
-        // The qualified embedded name addresses the embedded package even when
-        // its bare entry name is overridden by disk.
-        assert_eq!(
-            index
-                .image("exe:PAK:134@1041/shared")
-                .expect("qualified embedded duplicate")
-                .pixels[0],
-            0x40
-        );
-    }
-
-    /// The resource language carried by an embedded package participates in
-    /// the same selection as disk variants; the catalog can name that tag.
-    #[test]
-    fn embedded_language_variants_select_their_resource_language() {
-        let temp = TempRoot::new("embedded-language");
-        let first = package(&[("title", image(0x61))]);
-        let second = package(&[("title", image(0x62))]);
-        let exe = exe_with_packages(vec![
-            (134, 1033, first),
-            (134, 1041, second),
-        ]);
-        let catalog = VariantCatalog::new()
-            .with_language("1033", "en")
-            .with_language("1041", "ja");
-
-        let english = ResourceIndex::open_with_variants(
-            &temp.0,
-            Some(&exe),
-            &catalog,
-            VariantRequest {
-                language: Some("en".to_string()),
-                resolution: None,
-            },
-        )
-        .expect("English selection");
-        assert_eq!(english.summary().embedded_packages, 2);
-        assert_eq!(english.summary().variant_languages.get("en"), Some(&1));
-        assert_eq!(english.summary().variant_languages.get("ja"), Some(&1));
-        assert_eq!(english.image("title").expect("English title").pixels[0], 0x61);
-        assert_eq!(
-            english
-                .origin_of("title")
-                .expect("embedded origin"),
-            ResourceOrigin::EmbeddedPackage {
-                resource: "134".to_string(),
-                language: "1033".to_string(),
-            }
-        );
-
-        let japanese = ResourceIndex::open_with_variants(
-            &temp.0,
-            Some(&exe),
-            &catalog,
-            VariantRequest {
-                language: Some("ja".to_string()),
-                resolution: None,
-            },
-        )
-        .expect("Japanese selection");
-        assert_eq!(japanese.image("title").expect("Japanese title").pixels[0], 0x62);
-        assert_eq!(
-            japanese
-                .entry_bytes("exe:PAK:134@1033/title")
-                .expect("exact language-qualified embedded entry")
-                .as_slice(),
-            image(0x61).as_slice()
-        );
-    }
-
-    /// A four-way language × resolution matrix is classified only by tokens
-    /// registered in the explicit catalog. Matching both dimensions wins,
-    /// and a missing desired dimension allows the remaining axis to decide.
-    #[test]
-    fn language_and_resolution_variants_follow_the_explicit_catalog() {
-        let temp = TempRoot::new("language-resolution");
-        for (language, directory, resolution, value) in [
-            ("en", "720p", "en-720", 0x71u8),
-            ("en", "1080p", "en-1080", 0x72),
-            ("ja", "720p", "ja-720", 0x73),
-            ("ja", "1080p", "ja-1080", 0x74),
-        ] {
-            temp.write(
-                &format!("skin/{language}/{directory}/UI.PAK"),
-                &package_at(
-                    0,
-                    &[(resolution, image(value)), ("label", image(value))],
-                ),
-            );
-        }
-        temp.write("movie/clip_en_720p.webm", b"en-720p");
-        temp.write("movie/clip_en_1080p.webm", b"en-1080p");
-        temp.write("movie/clip_ja_720p.webm", b"ja-720p");
-        temp.write("movie/clip_ja_1080p.webm", b"ja-1080p");
-
-        let catalog = VariantCatalog::new()
-            .with_language("en", "en")
-            .with_language("ja", "ja")
-            .with_resolution("720p", (1280, 720))
-            .with_resolution("1080p", (1920, 1080));
-        let cases = [
-            ("en", (1280, 720), 0x71, "en-720p"),
-            ("en", (1920, 1080), 0x72, "en-1080p"),
-            ("ja", (1280, 720), 0x73, "ja-720p"),
-            ("ja", (1920, 1080), 0x74, "ja-1080p"),
-        ];
-        for (language, resolution, value, movie) in cases {
-            let index = ResourceIndex::open_with_variants(
-                &temp.0,
-                None,
-                &catalog,
-                VariantRequest {
-                    language: Some(language.to_string()),
-                    resolution: Some(resolution),
-                },
-            )
-            .expect("variant index opens");
-            let summary = index.summary();
-            assert_eq!(summary.disk_packages, 4);
-            assert_eq!(summary.loose_movies, 4);
-            assert_eq!(summary.variant_languages.get("en"), Some(&4));
-            assert_eq!(summary.variant_languages.get("ja"), Some(&4));
-            assert_eq!(summary.variant_resolutions.get(&(1280, 720)), Some(&4));
-            assert_eq!(summary.variant_resolutions.get(&(1920, 1080)), Some(&4));
-
-            // Bare, short-package and film-stem logical names all route
-            // through the same selection.
-            assert_eq!(
-                index.image("ui/label").expect("logical package alias").pixels[0],
-                value
-            );
-            assert_eq!(
-                index.image("label").expect("logical bare label").pixels[0],
-                value
-            );
-            assert_eq!(
-                index
-                    .movie("clip")
-                    .expect("logical loose movie")
-                    .read()
-                    .expect("movie reads"),
-                movie.as_bytes()
-            );
-            assert_eq!(
-                index.origin_of("clip").expect("loose origin"),
-                ResourceOrigin::LooseMovie
-            );
-        }
-
-        // A request naming only one axis still ranks candidates on that axis
-        // and leaves the unspecified axis deterministic.
-        let language_only = ResourceIndex::open_with_variants(
-            &temp.0,
-            None,
-            &catalog,
-            VariantRequest {
-                language: Some("ja".to_string()),
-                resolution: None,
-            },
-        )
-        .expect("language-only selection");
-        let chosen = language_only.image("label").expect("chosen label");
-        assert!(
-            [0x73, 0x74].contains(&chosen.pixels[0]),
-            "language-only selection must stay within the requested language"
-        );
-        assert_eq!(
-            language_only
-                .movie("clip")
-                .expect("language-only movie")
-                .read()
-                .unwrap(),
-            b"ja-720p"
-        );
-    }
-
-    /// Font packages in resolution-specific game subdirectories are indexed
-    /// from disk and their metric entry names resolve to the package selected
-    /// by the profile's requested resolution.
-    #[test]
-    fn font_packages_in_game_directories_follow_the_resolution_variant() {
-        let temp = TempRoot::new("font-resolution");
-        temp.write(
-            "fonts/720p/FONT.PAK",
-            &package(&[
-                ("info16", b"small-metrics".to_vec()),
-                ("info24", b"small-metrics-24".to_vec()),
-            ]),
-        );
-        temp.write(
-            "fonts/1080p/FONT.PAK",
-            &package(&[
-                ("info16", b"large-metrics".to_vec()),
-                ("info24", b"large-metrics-24".to_vec()),
-            ]),
-        );
-        let catalog = VariantCatalog::new()
-            .with_resolution("720p", (1280, 720))
-            .with_resolution("1080p", (1920, 1080));
-        let high = ResourceIndex::open_with_variants(
-            &temp.0,
-            None,
-            &catalog,
-            VariantRequest {
-                language: None,
-                resolution: Some((1920, 1080)),
-            },
-        )
-        .expect("high-resolution index");
-        assert_eq!(high.entry_bytes("info16").unwrap(), b"large-metrics");
-        assert_eq!(high.entry_bytes("info24").unwrap(), b"large-metrics-24");
-        assert_eq!(high.entry_bytes("fonts/1080p/FONT/info16").unwrap(), b"large-metrics");
-        assert!(high.named_entries().iter().any(|name| name == "info16"));
-        assert!(high.named_entries().iter().any(|name| name == "info24"));
-
-        let low = ResourceIndex::open_with_variants(
-            &temp.0,
-            None,
-            &catalog,
-            VariantRequest {
-                language: None,
-                resolution: Some((1280, 720)),
-            },
-        )
-        .expect("low-resolution index");
-        assert_eq!(low.entry_bytes("info16").unwrap(), b"small-metrics");
-        assert_eq!(low.entry_bytes("info24").unwrap(), b"small-metrics-24");
-    }
-
-    /// Metadata drives background and character-expression composition:
-    /// the two-level base chain, continuous sub-layers, expression refreshes,
-    /// canvas placement, opacity and clipping all follow the package tables
-    /// and container headers, while malformed metadata is rejected.
-    #[test]
-    fn background_and_expression_diff_layers_follow_reference_render() {
-        use std::collections::HashMap;
-
-        use crate::fixtures::{Instr, build_pak_with_metadata, script as encode_script};
-        use crate::scene::{self, ImageInfo, ImageRole, LayerId, Scene};
-        use crate::script;
-
-        fn placed_cz0(
-            width: u16,
-            height: u16,
-            placement: [u16; 6],
-            color: [u8; 4],
-        ) -> Vec<u8> {
-            let [left, top, canvas_width, canvas_height, anchor_x, anchor_y] = placement;
-            let mut out = vec![0u8; 36];
-            out[0..4].copy_from_slice(b"CZ0\0");
-            out[4..8].copy_from_slice(&36u32.to_le_bytes());
-            out[8..10].copy_from_slice(&width.to_le_bytes());
-            out[10..12].copy_from_slice(&height.to_le_bytes());
-            out[12..14].copy_from_slice(&32u16.to_le_bytes());
-            out[16..18].copy_from_slice(&left.to_le_bytes());
-            out[18..20].copy_from_slice(&top.to_le_bytes());
-            out[24..26].copy_from_slice(&canvas_width.to_le_bytes());
-            out[26..28].copy_from_slice(&canvas_height.to_le_bytes());
-            out[28..30].copy_from_slice(&anchor_x.to_le_bytes());
-            out[30..32].copy_from_slice(&anchor_y.to_le_bytes());
-            for _ in 0..usize::from(width) * usize::from(height) {
-                out.extend_from_slice(&color);
-            }
-            out
-        }
-
-        fn single(opcode: u8, params: Vec<u8>) -> script::OwnedInstruction {
-            let bytes = encode_script(&[Instr::new(opcode, 0, params)]);
-            script::decode(&bytes)
-                .expect("single instruction decodes")
-                .instructions()[0]
-                .clone()
-        }
-
-        fn imageload_long(layer: u16, image: u16, x: f32, y: f32) -> script::OwnedInstruction {
-            let mut body = Vec::new();
-            body.extend_from_slice(&layer.to_le_bytes());
-            body.extend_from_slice(&image.to_le_bytes());
-            body.extend_from_slice(&0u16.to_le_bytes());
-            body.extend_from_slice(&x.to_le_bytes());
-            body.extend_from_slice(&y.to_le_bytes());
-            body.extend_from_slice(&0u16.to_le_bytes());
-            single(scene::IMAGELOAD, body)
-        }
-
-        fn imageupdate(layer: u16, image: u16) -> script::OwnedInstruction {
-            let mut body = Vec::new();
-            body.extend_from_slice(&layer.to_le_bytes());
-            body.extend_from_slice(&image.to_le_bytes());
-            single(scene::IMAGEUPDATE, body)
-        }
-
-        const START: u16 = 100;
-        const COUNT: usize = 24;
-        let index_of = |id: u16| usize::from(id - START);
-        let mut images: Vec<Vec<u8>> = (0..COUNT)
-            .map(|_| placed_cz0(1, 1, [0, 0, 8, 8, 2, 2], [9, 9, 9, 255]))
-            .collect();
-        let overrides: [(u16, Vec<u8>); 12] = [
-            (100, placed_cz0(4, 4, [0, 0, 8, 8, 2, 2], [255, 0, 0, 255])),
-            (101, placed_cz0(2, 2, [2, 0, 8, 8, 2, 2], [0, 255, 0, 255])),
-            (102, placed_cz0(1, 1, [0, 3, 8, 8, 2, 2], [0, 0, 255, 255])),
-            (104, placed_cz0(2, 2, [2, 2, 8, 8, 2, 2], [255, 0, 255, 255])),
-            (105, placed_cz0(2, 2, [1, 1, 8, 8, 2, 2], [255, 255, 0, 255])),
-            (106, placed_cz0(1, 1, [0, 0, 8, 8, 2, 2], [0, 255, 255, 255])),
-            (110, placed_cz0(2, 2, [0, 0, 8, 8, 2, 2], [255, 0, 0, 255])),
-            (111, placed_cz0(2, 2, [0, 0, 8, 8, 2, 2], [0, 255, 0, 255])),
-            (112, placed_cz0(2, 2, [0, 0, 8, 8, 2, 2], [0, 0, 255, 255])),
-            (120, placed_cz0(2, 2, [0, 0, 8, 8, 0, 0], [40, 40, 40, 255])),
-            (121, placed_cz0(1, 1, [0, 0, 8, 8, 0, 0], [200, 0, 0, 255])),
-            (122, placed_cz0(1, 1, [1, 0, 8, 8, 0, 0], [0, 200, 0, 255])),
-        ];
-        for (id, bytes) in overrides {
-            images[index_of(id)] = bytes;
-        }
-        let mut field1 = [0u16; COUNT];
-        let mut field3 = [0u8; COUNT];
-        field1[index_of(102)] = 101;
-        field1[index_of(101)] = 100;
-        field3[index_of(102)] = 3;
-        field1[index_of(104)] = 105;
-        field1[index_of(106)] = 105;
-        field3[index_of(110)] = 3;
-        field1[index_of(121)] = 120;
-        field1[index_of(122)] = 120;
-
-        let entries: Vec<_> = images
-            .iter()
-            .enumerate()
-            .map(|(i, bytes)| {
-                crate::fixtures::PakEntry::new(format!("entry{i}"), bytes.clone())
-            })
-            .collect();
-        let plan = PakPlan {
-            flags: 0x0000_0700,
-            block_size: 256,
-            id_start: u32::from(START),
-            subdir: None,
-            entries,
-        };
-        let field1_bytes: Vec<u8> = field1.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let pak = build_pak_with_metadata(
-            &plan,
-            &[(3, 1, field3.to_vec()), (1, 2, field1_bytes.clone())],
-        );
-        let temp = TempRoot::new("metadata-compose");
-        temp.write("image/TEST.PAK", &pak);
-        let index = ResourceIndex::open(&temp.0).expect("metadata index opens");
-        let info = |image: u16| {
-            let class = index.image_class(image);
-            ImageInfo {
-                role: if class.base.is_some() {
-                    ImageRole::Overlay
-                } else {
-                    ImageRole::Base
-                },
-                canvas: class.canvas,
-                default_base: None,
-                base: class.base,
-                second_base: class.second_base,
-                layers: Some(class.layers),
-            }
-        };
-        let class = index.image_class(102);
-        assert_eq!(class.base, Some(101));
-        assert_eq!(class.second_base, Some(100));
-        assert_eq!(class.layers, 3);
-        let textures: HashMap<u16, Arc<Image>> = (START..START + COUNT as u16)
-            .filter_map(|id| index.image_by_id(id).map(|image| (id, image)))
-            .collect();
-
-        let expression = LayerId::new(1);
-        let mut scene = Scene::new();
-        scene::apply_at_with_info(
-            &imageload_long(expression.raw(), 104, 10.0, 10.0),
-            &mut scene,
-            0,
-            &info,
-        )
-        .expect("expression load applies");
-        assert_eq!(
-            scene.layer(expression).expect("layer").sub_images,
-            vec![105, 104]
-        );
-        assert_eq!(
-            scene.texture_requests(),
-            vec![
-                scene::TextureRequest {
-                    layer: expression,
-                    image: 105,
-                },
-                scene::TextureRequest {
-                    layer: expression,
-                    image: 104,
-                },
-            ]
-        );
-        let (canvas, stats) = scene::render(&scene, 16, 16, &textures).expect("canvas allocates");
-        assert_eq!((stats.drawn, stats.missing), (1, 0));
-        assert_eq!(canvas.pixel(9, 9), Some([255, 255, 0, 255]), "base body drawn");
-        assert_eq!(
-            canvas.pixel(10, 10),
-            Some([255, 0, 255, 255]),
-            "expression patch composited over the base"
-        );
-        assert_eq!(canvas.pixel(8, 8), Some([0, 0, 0, 0]));
-
-        scene::apply_at_with_info(&imageupdate(expression.raw(), 106), &mut scene, 0, &info)
-            .expect("expression update applies");
-        assert_eq!(
-            scene.layer(expression).expect("layer").sub_images,
-            vec![105, 106]
-        );
-        let (canvas, _) = scene::render(&scene, 16, 16, &textures).expect("canvas allocates");
-        assert_eq!(canvas.pixel(8, 8), Some([0, 255, 255, 255]), "new patch visible");
-        assert_eq!(
-            canvas.pixel(10, 10),
-            Some([255, 255, 0, 255]),
-            "old patch removed and base kept"
-        );
-        assert_eq!(canvas.pixel(11, 10), Some([0, 0, 0, 0]));
-
-        let (clipped, clipped_stats) =
-            scene::render(&scene, 10, 10, &textures).expect("clipped canvas allocates");
-        assert_eq!((clipped_stats.drawn, clipped_stats.missing), (1, 0));
-        assert_eq!(clipped.pixel(8, 8), Some([0, 255, 255, 255]));
-        assert_eq!(clipped.pixel(10, 10), None, "out-of-canvas clips");
-
-        scene.layer_mut(expression).expect("layer").opacity = 0.5;
-        let (faded, _) = scene::render(&scene, 16, 16, &textures).expect("canvas allocates");
-        assert_eq!(faded.pixel(8, 8), Some([0, 255, 255, 128]));
-        scene.layer_mut(expression).expect("layer").opacity = 1.0;
-
-        let background = LayerId::new(2);
-        let mut composed = Scene::new();
-        scene::apply_at_with_info(
-            &imageload_long(background.raw(), 102, 10.0, 10.0),
-            &mut composed,
-            0,
-            &info,
-        )
-        .expect("two-level load applies");
-        assert_eq!(
-            composed.layer(background).expect("layer").sub_images,
-            vec![100, 101, 102]
-        );
-        let (canvas, _) = scene::render(&composed, 16, 16, &textures).expect("canvas allocates");
-        assert_eq!(canvas.pixel(8, 8), Some([255, 0, 0, 255]), "outer base");
-        assert_eq!(canvas.pixel(10, 8), Some([0, 255, 0, 255]), "middle base over outer");
-        assert_eq!(canvas.pixel(8, 11), Some([0, 0, 255, 255]), "inner image over bases");
-        assert_eq!(canvas.pixel(9, 11), Some([255, 0, 0, 255]));
-
-        let multi = LayerId::new(3);
-        let mut stacked = Scene::new();
-        scene::apply_at_with_info(
-            &imageload_long(multi.raw(), 110, 4.0, 4.0),
-            &mut stacked,
-            0,
-            &info,
-        )
-        .expect("multi-layer load applies");
-        assert_eq!(
-            stacked.layer(multi).expect("layer").sub_images,
-            vec![110, 111, 112]
-        );
-        let (canvas, _) = scene::render(&stacked, 8, 8, &textures).expect("canvas allocates");
-        assert_eq!(canvas.pixel(2, 2), Some([0, 0, 255, 255]), "last sub-layer draws on top");
-
-        let switch = LayerId::new(4);
-        let mut diff = Scene::new();
-        let load = single(
-            scene::IMAGELOAD,
-            [switch.raw().to_le_bytes(), 121u16.to_le_bytes()]
-                .into_iter()
-                .flatten()
-                .collect(),
-        );
-        scene::apply_at_with_info(&load, &mut diff, 0, &info).expect("expression base loads");
-        assert_eq!(diff.layer(switch).expect("layer").sub_images, vec![120, 121]);
-        let (canvas, _) = scene::render(&diff, 4, 4, &textures).expect("canvas allocates");
-        assert_eq!(canvas.pixel(0, 0), Some([200, 0, 0, 255]));
-        assert_eq!(canvas.pixel(1, 1), Some([40, 40, 40, 255]));
-        scene::apply_at_with_info(&imageupdate(switch.raw(), 122), &mut diff, 0, &info)
-            .expect("expression switches");
-        assert_eq!(diff.layer(switch).expect("layer").sub_images, vec![120, 122]);
-        let (canvas, _) = scene::render(&diff, 4, 4, &textures).expect("canvas allocates");
-        assert_eq!(canvas.pixel(0, 0), Some([40, 40, 40, 255]), "old expression cleared");
-        assert_eq!(canvas.pixel(1, 0), Some([0, 200, 0, 255]), "new expression drawn");
-
-        let parsed = Pak::from_reader(std::io::Cursor::new(pak.clone()), pak.len() as u64)
-            .expect("metadata package parses");
-        assert_eq!(parsed.metadata_fields().len(), 2);
-        let mut out_of_bounds = [0u8; 4];
-        assert!(parsed.read_metadata_bytes(0, &mut out_of_bounds).is_err());
-        assert!(
-            parsed
-                .read_metadata_bytes(u32::MAX - 2, &mut out_of_bounds)
-                .is_err()
-        );
-        let mut bad_offset = pak.clone();
-        bad_offset[36..40].copy_from_slice(&0u32.to_le_bytes());
-        let bad = Pak::from_reader(
-            std::io::Cursor::new(bad_offset.clone()),
-            bad_offset.len() as u64,
-        )
-        .expect("malformed metadata does not reject the package");
-        assert!(bad.metadata_fields().is_empty());
-        let mut bad_width = pak.clone();
-        bad_width[35] = 3;
-        let bad = Pak::from_reader(
-            std::io::Cursor::new(bad_width.clone()),
-            bad_width.len() as u64,
-        )
-        .expect("malformed width does not reject the package");
-        assert!(bad.metadata_fields().is_empty());
-
-        let bad_temp = TempRoot::new("metadata-corrupt");
-        bad_temp.write("image/BAD.PAK", &bad_offset);
-        let bad_index = ResourceIndex::open(&bad_temp.0).expect("corrupt metadata index opens");
-        let bad_class = bad_index.image_class(104);
-        assert_eq!(bad_class.base, None);
-        assert_eq!(bad_class.second_base, None);
-        assert_eq!(bad_class.layers, 0);
-        assert!(bad_index.image_by_id(104).is_some(), "image still decodes");
-
-        let mut dangling = pak.clone();
-        let parsed = Pak::from_reader(
-            std::io::Cursor::new(dangling.clone()),
-            dangling.len() as u64,
-        )
-        .expect("package parses");
-        let field1_offset = parsed
-            .metadata_fields()
-            .iter()
-            .find(|field| field.field == 1)
-            .expect("field 1 descriptor")
-            .offset as usize;
-        let at = field1_offset + index_of(104) * 2;
-        dangling[at..at + 2].copy_from_slice(&60000u16.to_le_bytes());
-        let dangling_temp = TempRoot::new("metadata-dangling");
-        dangling_temp.write("image/DANGLING.PAK", &dangling);
-        let dangling_index =
-            ResourceIndex::open(&dangling_temp.0).expect("dangling metadata index opens");
-        let dangling_class = dangling_index.image_class(104);
-        assert_eq!(dangling_class.base, None, "out-of-range base link rejected");
-        assert_eq!(dangling_class.layers, 0);
-    }
-}

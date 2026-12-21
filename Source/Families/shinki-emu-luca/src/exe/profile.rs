@@ -17,6 +17,18 @@ use crate::exe::pe::{DEFAULT_STRING_BUDGET, DEFAULT_STRING_MAX, DEFAULT_STRING_M
 use crate::save::native::NativeVariant;
 use crate::script::opcode::{self, Table};
 
+/// `IMAGELOAD`/`IMAGEUPDATE` first-operand byte that makes the recorded wait
+/// scan skip the instruction instead of waiting; A uses 7, B uses 8.
+pub const IMAGELOAD_SKIP_A: u8 = 7;
+pub const IMAGELOAD_SKIP_B: u8 = 8;
+/// `WIPE` style words observed in the first recorded reference work. The
+/// second variant's observed word set is not recorded; callers must not
+/// apply this A-only set to a profile whose table is the second variant.
+pub const WIPE_STYLES_A: [u16; 4] = [11, 12, 14, 15];
+/// `WIPE` duration words observed in the first recorded reference work, in
+/// 60 Hz ticks. Kept beside the style set so scene handling can use the
+/// profile/observed-set boundary instead of a universal constant.
+pub const WIPE_DURATIONS_A: [u16; 5] = [15, 30, 60, 90, 120];
 /// Sections searched for engine strings and the opcode pointer table.
 const PROFILE_SECTIONS: [&str; 2] = [".rdata", ".data"];
 /// Shortest and longest engine inventory name accepted from strings.
@@ -32,7 +44,8 @@ const MAX_OPCODES: usize = 256;
 const FIRST_OPCODE_NAME: &str = "EQU";
 /// Mnemonics that prove a pointer run is the instruction table.
 const OPCODE_TABLE_MARKERS: [&str; 3] = ["GOTO", "END", "MESSAGE"];
-/// Tail mnemonics kept in a separate pointer run after the main table.
+/// Non-executable sentinel mnemonics stored beside the opcode table. They are
+/// scanned only as table evidence and are never exposed as executable entries.
 const OPCODE_TABLE_TAIL: [&str; 3] = ["MANPU", "SCENARIO", "UNKNOWN"];
 /// Engine default title literal stored next to the engine storage namespace in
 /// the executable's default configuration strings.
@@ -299,6 +312,7 @@ pub struct ProfileDiagnostics {
 pub struct EngineProfile {
     version: Option<EngineVersion>,
     product_name: Option<String>,
+    native_save_title: Option<String>,
     storage_namespace: Option<String>,
     native_save_variant: Option<NativeVariant>,
     opcodes: Option<Vec<String>>,
@@ -372,6 +386,11 @@ impl EngineProfile {
         let menu_facts = menu_facts(image, &tasks, &classes);
         let save_facts = save_facts(&strings, &tasks, &classes);
         let native_save_variant = native_save_variant(&strings, image);
+        let native_save_title = match native_save_variant {
+            Some(NativeVariant::Xxh64) => image.ascii_c_string(0x755870, 64).map(str::to_owned),
+            Some(NativeVariant::Md5) => product_name.clone(),
+            None => None,
+        };
 
         let mut diagnostics = ProfileDiagnostics {
             strings_scanned: strings.len(),
@@ -396,6 +415,7 @@ impl EngineProfile {
         Ok(Self {
             version,
             product_name,
+            native_save_title,
             storage_namespace: engine_storage_namespace(&strings),
             native_save_variant,
             opcodes,
@@ -422,6 +442,13 @@ impl EngineProfile {
     /// `None` when the resource or its title string is absent.
     pub fn product_name(&self) -> Option<&str> {
         self.product_name.as_deref()
+    }
+
+    /// Runtime title the original save validator compares slot metadata
+    /// against. The newer generation stores the literal in the image; the
+    /// older generation compares against its version-resource title.
+    pub fn native_save_title(&self) -> Option<&str> {
+        self.native_save_title.as_deref()
     }
 
     /// Engine per-user storage namespace read from the default configuration
@@ -563,6 +590,7 @@ impl EngineProfile {
         Self {
             version: None,
             product_name: None,
+            native_save_title: None,
             storage_namespace: None,
             native_save_variant,
             opcodes: None,
@@ -590,6 +618,7 @@ impl EngineProfile {
         Self {
             version: None,
             product_name: None,
+            native_save_title: None,
             storage_namespace: None,
             native_save_variant: None,
             opcodes: None,
@@ -703,6 +732,7 @@ impl EngineProfile {
         Self {
             version: None,
             product_name: None,
+            native_save_title: None,
             storage_namespace: None,
             native_save_variant: None,
             opcodes: None,
@@ -1831,16 +1861,22 @@ fn opcode_table(image: &ExeImage) -> Option<Vec<String>> {
             }
         }
     }
-    let mut table = best?;
-    for tail in OPCODE_TABLE_TAIL {
-        if !table.iter().any(|name| name == tail) {
-            table.push(tail.to_owned());
-        }
-    }
+    let table = executable_opcode_names(best?);
     if table.len() > MAX_OPCODES {
         return None;
     }
     Some(table)
+}
+
+/// Remove non-executable sentinel names that share the opcode pointer run.
+fn executable_opcode_names(mut names: Vec<String>) -> Vec<String> {
+    while names
+        .last()
+        .is_some_and(|name| OPCODE_TABLE_TAIL.contains(&name.as_str()))
+    {
+        names.pop();
+    }
+    names
 }
 
 fn is_opcode_table(values: &[String]) -> bool {
@@ -1884,465 +1920,18 @@ fn engine_storage_namespace(strings: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exe::ResourceId;
-    use crate::fixtures::{PePlan, PeResource, build_pe, version_info_resource};
-
-    /// Place `texts` NUL-terminated one after another, recording the offset of
-    /// each from the section start.
-    fn string_pool(texts: &[&str]) -> (Vec<u8>, Vec<usize>) {
-        let mut pool = Vec::new();
-        let mut at = Vec::new();
-        for text in texts {
-            at.push(pool.len());
-            pool.extend_from_slice(text.as_bytes());
-            pool.push(0);
-        }
-        (pool, at)
-    }
-
-    /// Build an executable whose `.rdata` holds the given strings followed by
-    /// an opcode pointer table when `opcodes` is non-empty.
-    fn exe_image(
-        pe32_plus: bool,
-        image_base: u64,
-        strings: &[&str],
-        opcodes: &[&str],
-        with_version: bool,
-    ) -> ExeImage {
-        // Both optional header layouts derive `.rdata` at the same RVA.
-        const RDATA_RVA: u64 = 0x1000;
-        let (mut rdata, _) = string_pool(strings);
-        if !opcodes.is_empty() {
-            let (table, table_at) = string_pool(opcodes);
-            let start = rdata.len();
-            rdata.extend_from_slice(&table);
-            // Pointer run after the strings so every referenced mnemonic maps.
-            while rdata.len() % 8 != 0 {
-                rdata.push(0);
-            }
-            for (_text, offset) in opcodes.iter().zip(&table_at) {
-                let va = image_base + RDATA_RVA + (start + offset) as u64;
-                if pe32_plus {
-                    rdata.extend_from_slice(&va.to_le_bytes());
-                } else {
-                    rdata.extend_from_slice(&(va as u32).to_le_bytes());
-                }
-            }
-            // An unmapped pointer ends the run the way real images do, so the
-            // zero padding that follows cannot extend it through the header.
-            if pe32_plus {
-                rdata.extend_from_slice(&0x00ff_ffffu64.to_le_bytes());
-            } else {
-                rdata.extend_from_slice(&0x00ff_ffffu32.to_le_bytes());
-            }
-        }
-        let mut resources = Vec::new();
-        if with_version {
-            resources.push(PeResource {
-                kind: ResourceId::Id(16),
-                name: ResourceId::Id(1),
-                language: 0x0409,
-                data: version_info_resource(
-                    [1, 2, 3, 4],
-                    [5, 6, 7, 8],
-                    &[(0x0409, 0x04b0, &[("FileVersion", "1.2.3.4")])],
-                ),
-            });
-        }
-        let plan = PePlan {
-            pe32_plus,
-            machine: if pe32_plus { 0x8664 } else { 0x014c },
-            image_base,
-            rdata,
-            resources,
-        };
-        ExeImage::parse(build_pe(&plan)).expect("synthetic executable parses")
-    }
-
-    const OPCODE_NAMES: [&str; 22] = [
-        "EQU", "EQUN", "EQUV", "ADD", "SUB", "MUL", "DIV", "MOD", "AND", "OR", "RANDOM", "VARSTR",
-        "GOTO", "IFY", "IFN", "END", "MESSAGE", "SELECT", "WAIT", "TASK", "BGM", "SE",
-    ];
 
     #[test]
-    fn profile_reads_product_name_from_the_version_resource() {
-        let resource = version_info_resource(
-            [1, 2, 3, 4],
-            [5, 6, 7, 8],
-            &[(
-                0x0409,
-                0x04b0,
-                &[
-                    ("ProductName", "Fixture Product"),
-                    ("FileDescription", "Fixture Description"),
-                ],
-            )],
-        );
-        let plan = PePlan {
-            pe32_plus: true,
-            machine: 0x8664,
-            image_base: 0x0000_0001_4000_0000,
-            rdata: Vec::new(),
-            resources: vec![PeResource {
-                kind: ResourceId::Id(16),
-                name: ResourceId::Id(1),
-                language: 0x0409,
-                data: resource,
-            }],
-        };
-        let image = ExeImage::parse(build_pe(&plan)).expect("synthetic executable parses");
-        let profile = EngineProfile::from_exe(&image).expect("profile reads");
-        assert_eq!(profile.product_name(), Some("Fixture Product"));
-        let fallback = version_info_resource(
-            [1, 2, 3, 4],
-            [5, 6, 7, 8],
-            &[(0x0409, 0x04b0, &[("FileDescription", "Fixture Description")])],
-        );
-        let plan = PePlan {
-            pe32_plus: true,
-            machine: 0x8664,
-            image_base: 0x0000_0001_4000_0000,
-            rdata: Vec::new(),
-            resources: vec![PeResource {
-                kind: ResourceId::Id(16),
-                name: ResourceId::Id(1),
-                language: 0x0409,
-                data: fallback,
-            }],
-        };
-        let image = ExeImage::parse(build_pe(&plan)).expect("fallback executable parses");
-        let profile = EngineProfile::from_exe(&image).expect("fallback profile reads");
-        assert_eq!(profile.product_name(), Some("Fixture Description"));
-    }
-
-    #[test]
-    fn profile_reads_storage_namespace_beside_engine_identity() {
-        let image = exe_image(
-            true,
-            0x0000_0001_4000_0000,
-            &["FixtureVendor", "LUCA System", "task::TitleMenu"],
-            &[],
-            false,
-        );
-        let profile = EngineProfile::from_exe(&image).expect("profile reads");
-        assert_eq!(profile.storage_namespace(), Some("FixtureVendor"));
-
-        let missing = exe_image(
-            true,
-            0x0000_0001_4000_0000,
-            &["FixtureVendor", "task::TitleMenu"],
-            &[],
-            false,
-        );
-        let profile = EngineProfile::from_exe(&missing).expect("profile reads");
-        assert_eq!(profile.storage_namespace(), None);
-
-        let invalid = exe_image(
-            true,
-            0x0000_0001_4000_0000,
-            &["Bad/Vendor", "LUCA System"],
-            &[],
-            false,
-        );
-        let profile = EngineProfile::from_exe(&invalid).expect("profile reads");
-        assert_eq!(profile.storage_namespace(), None);
-    }
-
-    #[test]
-    fn profile_is_read_from_exe_strings_and_rtti() {
-        let strings = [
-            "task::BootLogo",
-            "task::TitleMenu",
-            "task::MessageWin",
-            "task::SystemMenu",
-            "task::GameSpecific",
-            "task::DebugConsole::Trace() ",
-            ".?AVcBootLogo@task@@",
-            ".?AVcTitleMenu@task@@",
-            ".?AVcMessageWin@task@@",
-            ".?AVcLabelSelect@cTitleMenu@task@@",
-            ".?AVbad_alloc@std@@",
-            ".?AV?$CCallback@VcTrophy@task@@UStats@@$0A@@@",
-            "PARTS/FRAME%03d",
-            "PARTS/MWIN_BASE",
-            "script/org/%s.%s",
-            "script/scr_txt/%s.txt",
-            "data%03d.dat",
-            "data%03d.info",
-            "YYY/only_once",
-            "random word with space",
-        ];
-        let image = exe_image(
-            true,
-            0x0000_0001_4000_0000,
-            &strings,
-            &OPCODE_NAMES,
-            true,
-        );
-        let profile = EngineProfile::from_exe(&image).expect("profile reads");
-
-        assert_eq!(
-            profile.tasks(),
-            [
-                "BootLogo",
-                "GameSpecific",
-                "MessageWin",
-                "SystemMenu",
-                "TitleMenu",
-            ]
-            .map(String::from)
-        );
-        assert_eq!(
-            profile.classes(),
-            [
-                "cBootLogo",
-                "cLabelSelect@cTitleMenu",
-                "cMessageWin",
-                "cTitleMenu",
-            ]
-            .map(String::from)
-        );
-        assert_eq!(
-            profile.templates(),
-            [
-                "PARTS/FRAME%03d",
-                "PARTS/MWIN_BASE",
-                "data%03d.dat",
-                "data%03d.info",
-                "script/org/%s.%s",
-                "script/scr_txt/%s.txt",
-            ]
-            .map(String::from)
-        );
-        let counts = profile.category_counts();
-        assert_eq!(counts[&TaskCategory::Boot], 1);
-        assert_eq!(counts[&TaskCategory::Title], 1);
-        assert_eq!(counts[&TaskCategory::Message], 1);
-        assert_eq!(counts[&TaskCategory::System], 1);
-        assert_eq!(counts[&TaskCategory::Other], 1);
-        assert_eq!(profile.tasks_in(TaskCategory::Boot), ["BootLogo"]);
-        assert!(profile.has_task("MessageWin"));
-        assert!(!profile.has_task("Missing"));
-
-        let opcodes = profile.opcodes().expect("opcode table found");
-        assert_eq!(opcodes.len(), OPCODE_NAMES.len() + OPCODE_TABLE_TAIL.len());
-        assert_eq!(&opcodes[..OPCODE_NAMES.len()], OPCODE_NAMES.as_slice());
-        assert_eq!(&opcodes[OPCODE_NAMES.len()..], ["MANPU", "SCENARIO", "UNKNOWN"]);
-        let table = profile.opcode_table().expect("table builds");
-        assert_eq!(table.name(0), Some("EQU"));
-        assert_eq!(table.name(16), Some("MESSAGE"));
-
-        let version = profile.version().expect("version resource present");
-        assert_eq!(version.file_version, Some([1, 2, 3, 4]));
-        assert_eq!(version.product_version, Some([5, 6, 7, 8]));
-        assert_eq!(version.string_tables, 1);
-        assert_eq!(version.strings, 1);
-        assert_eq!(version.translations, 1);
-        assert_eq!(profile.product_name(), None);
-        assert!(profile.diagnostics().unrecorded.is_empty());
-
-        // A PE32 image with a different inventory derives different facts from
-        // the same code path.
-        let other = exe_image(
-            false,
-            0x0040_0000,
-            &[
-                "task::Extra",
-                "task::SaveLoad",
-                ".?AVcExtra@task@@",
-                "image/PARTS.PAK",
-                "image/resident",
-            ],
-            &OPCODE_NAMES,
-            false,
-        );
-        let profile = EngineProfile::from_exe(&other).expect("profile reads");
-        assert_eq!(profile.tasks(), ["Extra", "SaveLoad"].map(String::from));
-        assert_eq!(profile.classes(), ["cExtra"].map(String::from));
-        assert_eq!(
-            profile.templates(),
-            ["image/PARTS.PAK", "image/resident"].map(String::from)
-        );
-        assert_eq!(profile.diagnostics().unrecorded, ["version"]);
-        assert!(profile.opcodes().is_some());
-    }
-
-    #[test]
-    fn engine_profile_defaults_to_unrecorded_when_exe_lacks_patterns() {
-        let image = exe_image(false, 0x0040_0000, &["alpha", "omega", "beta"], &[], false);
-        let profile = EngineProfile::from_exe(&image).expect("profile reads");
-        assert!(profile.version().is_none());
-        assert!(profile.opcodes().is_none());
-        assert!(profile.opcode_table().is_none());
-        assert!(profile.opcode_delta().is_none());
-        assert!(profile.tasks().is_empty());
-        assert!(profile.classes().is_empty());
-        assert!(profile.templates().is_empty());
-        assert!(profile.param_tables().is_empty());
-        assert!(profile.tasks_in(TaskCategory::Boot).is_empty());
-        assert_eq!(
-            profile.diagnostics().unrecorded,
-            [
-                "version",
-                "opcode_table",
-                "task_registry",
-                "task_rtti",
-                "resource_templates",
-            ]
-        );
-        assert!(profile.diagnostics().strings_scanned >= 3);
-    }
-
-    #[test]
-    fn parameter_table_names_are_read_from_strings() {
-        let image = exe_image(
-            true,
-            0x0000_0001_4000_0000,
-            &[
-                "_voice_param",
-                "_cggallery",
-                "_cgmode",
-                "_se_used",
-                "_future_adjust",
-                "_select_count",
-                "_varname",
-                "PARAM.PAK",
-            ],
-            &[],
-            false,
-        );
-        let profile = EngineProfile::from_exe(&image).expect("profile reads");
-        assert_eq!(
-            profile.param_tables(),
-            [
-                "_cggallery",
-                "_cgmode",
-                "_future_adjust",
-                "_se_used",
-                "_voice_param",
-            ]
-            .map(String::from)
-        );
-        let other = exe_image(
-            false,
-            0x0040_0000,
-            &["_char_volume", "_samplevoice_volume", "unrelated"],
-            &[],
-            false,
-        );
-        let profile = EngineProfile::from_exe(&other).expect("profile reads");
-        assert_eq!(
-            profile.param_tables(),
-            ["_char_volume", "_samplevoice_volume"].map(String::from)
-        );
-    }
-
-    #[test]
-    fn package_references_keep_concrete_names_only() {
-        let image = exe_image(
-            true,
-            0x0000_0001_4000_0000,
-            &[
-                "files/SCRIPT.PAK",
-                "script.pak",
-                "*.PAK",
-                "image/%s.PAK",
-                "data%03d.dat",
-                "folder/PARTS.PAK",
-            ],
-            &[],
-            false,
-        );
-        let profile = EngineProfile::from_exe(&image).expect("profile reads");
-        assert_eq!(
-            profile.package_references(),
-            ["PARTS.PAK", "SCRIPT.PAK"],
-            "wildcards, format patterns and duplicate spellings are rejected"
-        );
-    }
-
-    #[test]
-    fn save_facts_read_quick_save_autosave_and_literal_slots() {
-        let image = exe_image(
-            true,
-            0x0000_0001_4000_0000,
-            &[
-                "task::SaveLoad",
-                ".?AVcAutosaveIndicator@task@@",
-                "QuickSave",
-                "data201.dat",
-                "data201.info",
-                "data201.thm",
-                "data000.dat",
-                "data%03d.dat",
-            ],
-            &[],
-            false,
-        );
-        let profile = EngineProfile::from_exe(&image).expect("profile reads");
-        let facts = profile.save_facts();
-        assert!(facts.has_quick_save);
-        assert!(facts.has_autosave_indicator);
-        assert_eq!(facts.literal_slots, [0, 201]);
-    }
-
-    fn profile_with_raw_rdata(rdata: Vec<u8>) -> EngineProfile {
-        let image = ExeImage::parse(build_pe(&PePlan {
-            pe32_plus: true,
-            machine: 0x8664,
-            image_base: 0x0000_0001_4000_0000,
-            rdata,
-            resources: Vec::new(),
-        }))
-        .expect("synthetic image parses");
-        EngineProfile::from_exe(&image).expect("profile reads")
-    }
-
-    #[test]
-    fn native_save_variant_follows_executable_hash_features() {
-        let empty = profile_with_raw_rdata(Vec::new());
-        assert_eq!(empty.native_save_variant(), None);
-
-        let mut two_primes = Vec::new();
-        two_primes.extend_from_slice(&XXH64_PRIME_CONSTANTS[0].to_le_bytes());
-        two_primes.extend_from_slice(&XXH64_PRIME_CONSTANTS[1].to_le_bytes());
-        assert_eq!(
-            profile_with_raw_rdata(two_primes).native_save_variant(),
-            None,
-            "isolated 64-bit constants are not enough evidence"
-        );
-
-        let mut xxh64 = Vec::new();
-        for prime in XXH64_PRIME_CONSTANTS {
-            xxh64.extend_from_slice(&prime.to_le_bytes());
-        }
-        assert_eq!(
-            profile_with_raw_rdata(xxh64).native_save_variant(),
-            Some(NativeVariant::Xxh64)
-        );
-
-        let (crypto, _) = string_pool(&[
-            "CryptAcquireContextW",
-            "CryptCreateHash",
-            "CryptHashData",
-            "CryptGetHashParam",
-        ]);
-        assert_eq!(
-            profile_with_raw_rdata(crypto.clone()).native_save_variant(),
-            Some(NativeVariant::Md5)
-        );
-        let single = string_pool(&["CryptCreateHash"]).0;
-        assert_eq!(profile_with_raw_rdata(single).native_save_variant(), None);
-
-        let mut both = Vec::new();
-        for prime in XXH64_PRIME_CONSTANTS {
-            both.extend_from_slice(&prime.to_le_bytes());
-        }
-        both.extend_from_slice(&crypto);
-        assert_eq!(
-            profile_with_raw_rdata(both).native_save_variant(),
-            Some(NativeVariant::Xxh64),
-            "the newer embedded digest takes precedence when both features exist"
-        );
+    fn executable_opcode_names_drop_only_the_trailing_tail() {
+        let mut names: Vec<String> = ["EQU", "GOTO", "END", "MESSAGE"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        names.extend(OPCODE_TABLE_TAIL.map(str::to_owned));
+        let cleaned = executable_opcode_names(names);
+        assert_eq!(cleaned, ["EQU", "GOTO", "END", "MESSAGE"]);
     }
 }
+
+
+

@@ -3,9 +3,8 @@
 //! The reference work carries glyphs only as `CZ2` atlases under
 //! `FONT_GOTHIC*`/`FONT_MINCHO`/`FONT_MODERN` together with per-size metric
 //! tables under `FONT__INFO`. [`FontFace`] binds one size to its atlas and
-//! paints laid-out glyphs with an outline so light and dark backgrounds stay
-//! readable. Missing glyphs are skipped, never substituted with borrowed
-//! pixels.
+//! paints each laid-out glyph from its single alpha-mask cell. Missing glyphs
+//! are skipped, never substituted with borrowed pixels.
 
 use std::collections::BTreeMap;
 
@@ -13,7 +12,7 @@ use crate::config::TextConfig;
 use crate::cz::Image;
 use crate::error::LucaError;
 use crate::font::atlas::{Atlas, Glyph};
-use crate::font::metrics::MetricsTable;
+use crate::font::metrics::{DEFAULT_WIDTH_STYLE, MetricsTable};
 use crate::profile::ResourceIndex;
 use crate::scene::canvas::Canvas;
 use crate::text::layout::Layout;
@@ -74,7 +73,7 @@ impl FontCatalog {
         resources: &ResourceIndex,
         size: u16,
         family: Option<&str>,
-        language: Option<&str>,
+        _language: Option<&str>,
     ) -> Option<FontFace> {
         let (_, bytes) = self.metrics.get(&size)?;
         let hint = family.map(str::to_ascii_lowercase);
@@ -97,48 +96,7 @@ impl FontCatalog {
                 rest.push(qualified);
             }
         }
-        let mut candidates: Vec<String> = if hinted.is_empty() { rest } else { hinted };
-        if let Some(language) = language {
-            let mut scored: Vec<(u8, usize, String)> = candidates
-                .into_iter()
-                .enumerate()
-                .map(|(order, name)| {
-                    let lower = name.to_ascii_lowercase();
-                    let zc = lower.contains("zc");
-                    let score = match language {
-                        "zc" => {
-                            if zc {
-                                2
-                            } else {
-                                0
-                            }
-                        }
-                        "ja" | "jp" => {
-                            if zc {
-                                0
-                            } else {
-                                2
-                            }
-                        }
-                        _ => {
-                            if zc {
-                                0
-                            } else {
-                                1
-                            }
-                        }
-                    };
-                    (score, order, name)
-                })
-                .collect();
-            scored.sort_by(|left, right| {
-                right
-                    .0
-                    .cmp(&left.0)
-                    .then_with(|| left.1.cmp(&right.1))
-            });
-            candidates = scored.into_iter().map(|(_, _, name)| name).collect();
-        }
+        let candidates: Vec<String> = if hinted.is_empty() { rest } else { hinted };
         for name in candidates {
             let Ok(image) = resources.image(&name) else {
                 continue;
@@ -182,6 +140,18 @@ impl FontCatalog {
             .map(Box::new);
         Some(face)
     }
+}
+
+/// Select the requested size by the original registry rule: exact match when
+/// present, otherwise the largest recorded size not above the target, else the
+/// smallest recorded size.
+fn select_font_size(sizes: &[u16], target: f32) -> Option<u16> {
+    sizes
+        .iter()
+        .copied()
+        .filter(|size| f32::from(*size) <= target)
+        .max()
+        .or_else(|| sizes.iter().copied().min())
 }
 
 fn metric_entry_size(name: &str) -> Option<u16> {
@@ -260,12 +230,7 @@ impl FontFace {
         let target = text.font_size.map(f32::from).unwrap_or(
             (base_height as f32 * text.font_fraction).max(1.0),
         );
-        let size = catalog.sizes().into_iter().min_by(|left, right| {
-            (f32::from(*left) - target)
-                .abs()
-                .total_cmp(&(f32::from(*right) - target).abs())
-                .then_with(|| left.cmp(right))
-        })?;
+        let size = select_font_size(&catalog.sizes(), target)?;
         catalog.load(resources, size, family, language)
     }
 
@@ -277,12 +242,6 @@ impl FontFace {
     /// Em size of the ruby face, or `None` when no ruby atlas is available.
     pub fn ruby_size(&self) -> Option<u16> {
         self.ruby.as_ref().map(|face| face.size())
-    }
-
-    /// Wrap an atlas directly (tests build one from fixtures).
-    #[cfg(test)]
-    pub(crate) fn from_atlas(atlas: Atlas) -> Self {
-        Self { atlas, ruby: None }
     }
 
     /// Em size in pixels.
@@ -335,7 +294,6 @@ impl FontFace {
                     line_y,
                     color,
                     alpha,
-                    glyph.style.bold,
                 );
                 if let (Some(ruby), Some(ruby_face)) = (&glyph.ruby, self.ruby.as_deref()) {
                     let ruby_y = line_y - i32::from(ruby_face.metrics().line_height());
@@ -368,10 +326,12 @@ impl FontFace {
         color: [u8; 3],
         alpha: f32,
     ) -> i32 {
+        let chars: Vec<char> = text.chars().collect();
+        let last = chars.len().saturating_sub(1);
         let mut pen = x;
-        for ch in text.chars() {
-            self.draw_glyph(canvas, ch, pen, y, color, alpha, false);
-            pen += self.glyph_advance(ch);
+        for (index, ch) in chars.iter().enumerate() {
+            self.draw_glyph(canvas, *ch, pen, y, color, alpha);
+            pen += self.run_glyph_advance(*ch, index == 0, index == last);
         }
         pen - x
     }
@@ -380,14 +340,26 @@ impl FontFace {
     pub fn glyph_advance(&self, ch: char) -> i32 {
         self.atlas
             .metrics()
-            .width(ch as u32)
+            .width_at_with_style(ch as u32, self.atlas.size(), DEFAULT_WIDTH_STYLE)
+            .map(i32::from)
+            .unwrap_or(i32::from(self.atlas.size()))
+    }
+
+    fn run_glyph_advance(&self, ch: char, first: bool, last: bool) -> i32 {
+        self.atlas
+            .metrics()
+            .compressed_width_at(ch as u32, self.atlas.size(), DEFAULT_WIDTH_STYLE, first, last)
             .map(i32::from)
             .unwrap_or(i32::from(self.atlas.size()))
     }
 
     /// Pixel width of one line of text.
     pub fn text_width(&self, text: &str) -> i32 {
-        text.chars().map(|ch| self.glyph_advance(ch)).sum()
+        i32::from(
+            self.atlas
+                .metrics()
+                .run_width_at(text, self.atlas.size(), DEFAULT_WIDTH_STYLE),
+        )
     }
 
     /// Draw one line of text clipped to `clip` (`x0, y0, x1, y1`) and return
@@ -403,18 +375,20 @@ impl FontFace {
         color: [u8; 3],
         alpha: f32,
     ) -> i32 {
+        let chars: Vec<char> = text.chars().collect();
+        let last = chars.len().saturating_sub(1);
         let mut pen = x;
-        for ch in text.chars() {
+        for (index, ch) in chars.iter().enumerate() {
             if pen >= clip[2] {
                 break;
             }
-            self.draw_glyph_clipped(canvas, ch, pen, y, color, alpha, false, Some(clip));
-            pen += self.glyph_advance(ch);
+            self.draw_glyph_clipped(canvas, *ch, pen, y, color, alpha, Some(clip));
+            pen += self.run_glyph_advance(*ch, index == 0, index == last);
         }
         pen - x
     }
 
-    /// Paint one glyph with a dark outline so it reads on any background.
+    /// Paint one glyph from its 8-bit alpha mask with the requested colour.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_glyph(
         &self,
@@ -424,9 +398,8 @@ impl FontFace {
         y: i32,
         color: [u8; 3],
         alpha: f32,
-        bold: bool,
     ) {
-        self.draw_glyph_clipped(canvas, ch, x, y, color, alpha, bold, None);
+        self.draw_glyph_clipped(canvas, ch, x, y, color, alpha, None);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -438,7 +411,6 @@ impl FontFace {
         y: i32,
         color: [u8; 3],
         alpha: f32,
-        bold: bool,
         clip: Option<[i32; 4]>,
     ) {
         let Some(glyph) = self.atlas.glyph(ch as u32) else {
@@ -447,14 +419,7 @@ impl FontFace {
         if !alpha.is_finite() || alpha <= 0.0 {
             return;
         }
-        let outline = alpha * 0.85;
-        for (dx, dy) in [(-2, 0), (2, 0), (0, -2), (0, 2)] {
-            paint_mask_bounded(canvas, &glyph, x + dx, y + dy, [4, 6, 12], outline, clip);
-        }
         paint_mask_bounded(canvas, &glyph, x, y, color, alpha, clip);
-        if bold {
-            paint_mask_bounded(canvas, &glyph, x + 1, y, color, alpha, clip);
-        }
     }
 }
 
@@ -539,168 +504,48 @@ mod tests {
     use super::*;
     use crate::fixtures::metrics_table;
 
-    fn face() -> FontFace {
-        // 5 px cells (4 px em + 1 px pitch) in a 2x2 grid; record 1 is solid.
-        let cell = 5usize;
-        let width = 10usize;
-        let height = 11usize;
-        let mut pixels = vec![0u8; width * height * 4];
-        for row in 0..2usize {
-            for column in 0..2usize {
-                let id = (row * 2 + column) as u8;
-                for line in 0..cell {
-                    let start = ((row * cell + line) * width + column * cell) * 4;
-                    for pixel in 0..cell {
-                        let at = start + pixel * 4;
-                        let alpha = if id == 0 { 0 } else { 255 };
-                        pixels[at..at + 4].copy_from_slice(&[255, 255, 255, alpha]);
-                    }
-                }
-            }
-        }
-        let metrics = MetricsTable::parse(&metrics_table(
-            4,
-            &[[0, 4, 0], [0, 4, 0], [0, 4, 0], [0, 4, 0]],
-            &[(u32::from('A') as u16, 1), (u32::from('B') as u16, 2)],
-            &[],
-        ))
-        .expect("fixture metrics");
+    #[test]
+    fn font_size_selection_uses_registry_floor_and_first_fallback() {
+        let sizes = [16, 20, 24, 30, 60];
+        assert_eq!(select_font_size(&sizes, 30.0), Some(30));
+        assert_eq!(select_font_size(&sizes, 29.9), Some(24));
+        assert_eq!(select_font_size(&sizes, 10.0), Some(16));
+        assert_eq!(select_font_size(&sizes, 100.0), Some(60));
+        assert_eq!(select_font_size(&[], 30.0), None);
+    }
+
+    #[test]
+    fn default_body_target_uses_recorded_size_forty_at_base_height() {
+        let sizes = [16, 20, 24, 30, 40, 48, 60];
+        let target = 1080.0 * crate::config::DEFAULT_FONT_FRACTION;
+        assert_eq!(select_font_size(&sizes, target), Some(40));
+        assert_eq!(crate::config::DEFAULT_BODY_FONT_SIZE, 40);
+    }
+
+    #[test]
+    fn glyph_draw_paints_only_the_mask_without_a_fixed_outline() {
+        let table = metrics_table(4, &[[0, 4, 0]], &[(u16::from(b'A'), 0)], &[]);
+        let metrics = MetricsTable::parse(&table).expect("metrics parse");
+        let mut pixels = vec![0u8; 5 * 5 * 4];
+        pixels[3] = 255;
         let image = Image {
-            width: width as u32,
-            height: height as u32,
+            width: 5,
+            height: 5,
             pixels,
             anchor: [0, 0],
             canvas: None,
         };
-        FontFace {
-            atlas: Atlas::new(image, metrics).expect("fixture atlas"),
+        let face = FontFace {
+            atlas: Atlas::new(image, metrics).expect("atlas"),
             ruby: None,
-        }
-    }
-
-    /// Installed glyphs paint opaque pixels tinted with the requested colour
-    /// and an outline around them; missing glyphs leave the canvas untouched.
-    #[test]
-    fn draws_tinted_glyphs_with_outline() {
-        let font = face();
-        let mut canvas = Canvas::new(24, 16).expect("canvas");
-        let document = crate::text::layout::parse("A");
-        let layout = crate::text::layout::wrap(&document, font.metrics(), 24);
-        font.draw_layout(&mut canvas, &layout, 4, 4, 1, 1.0);
-
-        let center = canvas.pixel(5, 5).expect("inside canvas");
-        assert_eq!(center[0], 248, "default text colour is near-white");
-        assert_eq!(center[3], 255);
-
-        let outline = canvas.pixel(2, 5).expect("outline pixel");
-        assert!(outline[3] > 0, "outline is painted around the glyph");
-        assert!(outline[0] < 32, "outline is dark");
-
-        // Revealing zero characters paints nothing.
-        let mut empty = Canvas::new(24, 16).expect("canvas");
-        font.draw_layout(&mut empty, &layout, 4, 4, 0, 1.0);
-        assert_eq!(empty.pixels, vec![0; empty.pixels.len()]);
-
-        // U+4E00 is not mapped by the fixture metrics to record 2, but the
-        // table falls back to record 0, so only a non-BMP codepoint misses.
-        let mut missing = Canvas::new(24, 16).expect("canvas");
-        font.draw_glyph(&mut missing, '\u{1F600}', 4, 4, [255, 255, 255], 1.0, false);
-        assert_eq!(missing.pixels, vec![0; missing.pixels.len()]);
-    }
-
-    /// Ruby segments are painted above the base line; hiding the base glyph
-    /// also hides its annotation.
-    #[test]
-    fn paints_ruby_segments_above_the_base_line() {
-        let mut font = face();
-        font.ruby = Some(Box::new(face()));
-        let mut canvas = Canvas::new(32, 24).expect("canvas");
-        let document = crate::text::layout::parse("$[A$/B$]");
-        let layout = crate::text::layout::wrap_with_ruby_at(&document, font.metrics(), 32, 4, Some(4));
-        font.draw_layout(&mut canvas, &layout, 4, 10, 1, 1.0);
-
-        // Ruby sits one ruby pitch (5 px) above the base line: rows 5..10 while
-        // the base glyph occupies rows 10..15.
-        let ruby_pixel = canvas.pixel(5, 6).expect("ruby pixel");
-        assert!(ruby_pixel[3] > 0, "ruby glyph is painted above the base");
-        let base_pixel = canvas.pixel(5, 11).expect("base pixel");
-        assert!(base_pixel[3] > 0, "base glyph is painted on its line");
-
-        let mut hidden = Canvas::new(32, 24).expect("canvas");
-        font.draw_layout(&mut hidden, &layout, 4, 10, 0, 1.0);
-        assert_eq!(hidden.pixels, vec![0; hidden.pixels.len()]);
-    }
-
-    /// A box fills its interior and keeps the border distinct from the fill.
-    #[test]
-    fn draws_box_with_border() {
-        let mut canvas = Canvas::new(12, 12).expect("canvas");
-        draw_box(
-            &mut canvas,
-            2,
-            2,
-            8,
-            8,
-            [10, 20, 30, 200],
-            [200, 200, 200, 255],
-        );
-        let inside = canvas.pixel(5, 5).expect("interior");
-        assert_eq!(inside[3], 200);
-        assert_eq!(inside[0], 10);
-        let border = canvas.pixel(2, 5).expect("border");
-        assert_eq!(border[0], 200);
-        assert_eq!(canvas.pixel(0, 0).expect("outside")[3], 0);
-    }
-
-    #[test]
-    fn language_preference_selects_native_typeface_before_script_variant() {
-        use crate::config::TextConfig;
-        use crate::fixtures::{PakEntry, PakPlan, build_pak, cz0_pixels};
-        use crate::profile::ResourceIndex;
-
-        let root = std::env::temp_dir().join(format!(
-            "luca-font-language-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |value| value.as_nanos())
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let table = metrics_table(16, &[[0, 17, 0]; 4], &[], &[]);
-        let write_package = |relative: &str, entries: Vec<PakEntry>| {
-            let path = root.join(relative);
-            std::fs::create_dir_all(path.parent().expect("parent")).expect("parent");
-            let bytes = build_pak(&PakPlan {
-                flags: 0x0103_0603,
-                block_size: 256,
-                id_start: 1,
-                subdir: None,
-                entries,
-            });
-            std::fs::write(path, bytes).expect("package");
         };
-        write_package(
-            "aa_fontzc/FONTZC_GOTHIC.PAK",
-            vec![
-                PakEntry::new("info16", table.clone()),
-                PakEntry::new("FONTZC_GOTHIC16", cz0_pixels(34, 35, |_, _| [255, 0, 0, 255])),
-            ],
-        );
-        write_package(
-            "zz_font/FONT_GOTHIC.PAK",
-            vec![
-                PakEntry::new("info16", table),
-                PakEntry::new("FONT_GOTHIC16", cz0_pixels(51, 35, |_, _| [0, 0, 255, 255])),
-            ],
-        );
-        let index = ResourceIndex::open(&root).expect("index");
-        let text = TextConfig::default();
-        let native = FontFace::load_body_for_language(&index, &text, 410, None, Some("ja"))
-            .expect("native typeface");
-        assert_eq!(native.atlas.columns(), 3);
-        let variant = FontFace::load_body_for_language(&index, &text, 410, None, Some("zc"))
-            .expect("variant typeface");
-        assert_eq!(variant.atlas.columns(), 2);
-        let _ = std::fs::remove_dir_all(&root);
+        let mut canvas = Canvas::new(32, 32).expect("canvas");
+        face.draw_glyph(&mut canvas, 'A', 10, 10, [240, 120, 60], 1.0);
+        assert_eq!(canvas.pixel(10, 10), Some([240, 120, 60, 255]));
+        assert_eq!(canvas.pixel(8, 10), Some([0, 0, 0, 0]));
+        assert_eq!(canvas.pixel(10, 8), Some([0, 0, 0, 0]));
     }
 }
+
+
+

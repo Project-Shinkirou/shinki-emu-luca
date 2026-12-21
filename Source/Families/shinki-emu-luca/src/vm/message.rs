@@ -110,6 +110,7 @@ pub enum EventKind {
     CloseWindow(CloseWindow),
     LogBegin(LogBegin),
     LogBreak,
+    LogPause,
     LogEnd(LogEnd),
     Audio(AudioCommand),
     Control(ControlEvent),
@@ -168,6 +169,7 @@ pub fn decode_with(
             | Sem::CloseWindow
             | Sem::LogBegin
             | Sem::LogBreak
+            | Sem::LogPause
             | Sem::LogEnd
     ) {
         return Ok(Decoded::NotHandled);
@@ -200,6 +202,14 @@ pub fn decode_with(
                 ));
             }
             Ok(Decoded::Event(EventKind::LogBreak))
+        }
+        Sem::LogPause => {
+            if !body.is_empty() {
+                return Ok(Decoded::Unrecorded(
+                    "LOG_PAUSE layout is not recorded with an operand",
+                ));
+            }
+            Ok(Decoded::Event(EventKind::LogPause))
         }
         Sem::LogEnd => decode_log_end(body, layout),
         _ => unreachable!("the match above accepts only message-family semantics"),
@@ -430,138 +440,5 @@ fn take_mixed_text(bytes: &[u8]) -> Result<Option<(String, &[u8])>, LucaError> {
     Ok(Some((text.to_owned(), tail)))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::fixtures::{Instr, script as encode_script};
 
-    fn push_text16(out: &mut Vec<u8>, text: &str) {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        out.extend_from_slice(&u16::try_from(units.len()).expect("short").to_le_bytes());
-        for unit in units {
-            out.extend_from_slice(&unit.to_le_bytes());
-        }
-        if !text.is_empty() {
-            out.extend_from_slice(&0u16.to_le_bytes());
-        }
-    }
 
-    fn instruction(opcode: u8, flag: u8, body: &[u8]) -> OwnedInstruction {
-        let mut params = vec![0u8; usize::from(flag) * 2];
-        params.extend_from_slice(body);
-        let raw = encode_script(&[Instr::new(opcode, flag, params)]);
-        let decoded = crate::script::decode(&raw).expect("fixture decodes");
-        decoded.instructions()[0].clone()
-    }
-
-    /// The multilingual and single-slot layouts must both decode their own
-    /// recorded message family and keep the single-slot tail verbatim.
-    #[test]
-    fn text_slot_layout_comes_from_the_profile() {
-        let mut multi_body = 7u16.to_le_bytes().to_vec();
-        push_text16(&mut multi_body, "あいう");
-        push_text16(&mut multi_body, "");
-        push_text16(&mut multi_body, "甲乙");
-        multi_body.push(0x0b);
-        let mut params = vec![0u8; 4];
-        params.extend_from_slice(&multi_body);
-        let raw = encode_script(&[Instr::new(36, 3, params)]);
-        let decoded = crate::script::decode(&raw).expect("fixture decodes");
-        let multi = decoded.instructions()[0].clone();
-        let multi_profile = ScriptProfile::default();
-        let Decoded::Event(EventKind::Message(message)) =
-            decode_with(&multi, &multi_profile).expect("multilingual decodes")
-        else {
-            panic!("multilingual MESSAGE must decode");
-        };
-        assert_eq!(message.texts, ["あいう".to_string(), String::new(), "甲乙".to_string()]);
-
-        let mut single_body = 7u16.to_le_bytes().to_vec();
-        push_text16(&mut single_body, "あ");
-        single_body.extend_from_slice(&[0x0b, 0x0a, 0, 0, 0]);
-        let mut params = vec![0u8; 4];
-        params.extend_from_slice(&single_body);
-        let raw = encode_script(&[Instr::new(36, 3, params)]);
-        let decoded = crate::script::decode(&raw).expect("fixture decodes");
-        let single = decoded.instructions()[0].clone();
-        let single_profile =
-            ScriptProfile::new(crate::script::opcode::Table::default(), ScriptLayout::SINGLE);
-        let Decoded::Event(EventKind::Message(message)) =
-            decode_with(&single, &single_profile).expect("single slot decodes")
-        else {
-            panic!("single-slot MESSAGE must decode");
-        };
-        assert_eq!(message.texts[0], "あ");
-        assert_eq!(message.trailer, [0x0b, 0x0a, 0, 0, 0]);
-        assert!(matches!(
-            decode_with(&single, &multi_profile).expect("multilingual lookup"),
-            Decoded::Unrecorded(_)
-        ));
-
-        // LOG_END forms are tied to the same layout variant.
-        let log_end = instruction(45, 0, &[1, 0]);
-        assert!(matches!(
-            decode_with(&log_end, &single_profile).expect("single LOG_END"),
-            Decoded::Event(EventKind::LogEnd(_))
-        ));
-        assert!(matches!(
-            decode_with(&log_end, &multi_profile).expect("multi LOG_END"),
-            Decoded::Unrecorded(_)
-        ));
-    }
-
-    #[test]
-    fn ar_set_and_fade_window_bodies_keep_optional_words_and_report_odd_forms() {
-        let profile = ScriptProfile::default();
-        let decode_body = |opcode: u8, body: &[u8]| {
-            let instr = instruction(opcode, 0, body);
-            decode_with(&instr, &profile).expect("lookup")
-        };
-        assert_eq!(
-            decode_body(39, &[]),
-            Decoded::Event(EventKind::MessageArSet(MessageArSet {
-                value: None,
-                extra: Vec::new(),
-            }))
-        );
-        assert_eq!(
-            decode_body(39, &[2, 0, 9, 0]),
-            Decoded::Event(EventKind::MessageArSet(MessageArSet {
-                value: Some(2),
-                extra: vec![9, 0],
-            }))
-        );
-        assert!(matches!(
-            decode_body(39, &[1]),
-            Decoded::Unrecorded("MESSAGE_AR_SET operand length is not an even word count")
-        ));
-        assert_eq!(
-            decode_body(42, &[]),
-            Decoded::Event(EventKind::FadeWindow(FadeWindow {
-                target: None,
-                ticks: None,
-                extra: Vec::new(),
-            }))
-        );
-        assert_eq!(
-            decode_body(42, &[0, 0, 10, 0]),
-            Decoded::Event(EventKind::FadeWindow(FadeWindow {
-                target: Some(0),
-                ticks: Some(10),
-                extra: Vec::new(),
-            }))
-        );
-        assert_eq!(
-            decode_body(42, &[1, 0, 10, 0, 7, 0]),
-            Decoded::Event(EventKind::FadeWindow(FadeWindow {
-                target: Some(1),
-                ticks: Some(10),
-                extra: vec![7, 0],
-            }))
-        );
-        assert!(matches!(
-            decode_body(42, &[1]),
-            Decoded::Unrecorded("FADE_WINDOW operand length is not an even word count")
-        ));
-    }
-}

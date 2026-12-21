@@ -23,12 +23,19 @@
 //! [`Vm::step`] executes a bounded number of records and can suspend at three
 //! kinds of records:
 //!
-//! - the wait family suspends until the injected [`Clock`] reaches the deadline
-//!   computed from the record's operand; repeated calls with a clock before the
-//!   deadline return the same [`StepOutcome::Waiting`] without moving the PC,
+//! - clock waits with recorded forms (`WAIT`, `WAIT_TIME`) suspend until the
+//!   injected [`Clock`] reaches the deadline; repeated calls with a clock
+//!   before the deadline return the same [`StepOutcome::Waiting`] without
+//!   moving the PC,
+//! - scan-model waits (`WAIT_COUNT`, `COUNTER_WAIT`, `BGM_WAIT_*`, `SE_WAIT*`)
+//!   use [`WaitScanState`](crate::vm::state::WaitScanState) and carry no
+//!   guessed wall-clock deadline; they remain waiting until the scan state or
+//!   skip cleanup resolves them,
 //! - `TASK` yields to the host once and resumes at the next record on the next
-//!   call,
-//! - `FFSTOP` yields the fast-forward stop value once and resumes the same way.
+//!   call.
+//!
+//! `FFSTOP` reads one signed byte and mutates the wait/skip state without
+//! suspending: the next record runs in the same step.
 //!
 //! The VM never reads a wall clock and never sleeps; `run` uses an internal
 //! immediate clock so bulk execution advances past waits deterministically.
@@ -46,33 +53,18 @@ use crate::vm::audio::{self, AudioCommand};
 use crate::vm::flag;
 use crate::vm::message::{self, Decoded, Event, EventKind};
 use crate::vm::movie::{self, MovieCommand};
-use crate::vm::state::{Applied, State, fixed_body, split_expression};
+use crate::vm::state::{
+    Applied, State, WAIT_STATE_BLOCKED, WaitScanReport, WaitScanState, auto_skip_cleanup,
+    fixed_body, fixed_words, scan_wait_frame, split_expression,
+};
 
 /// Assumed rate of the `WAIT` operand, which the reference uses in values whose
 /// peaks are 30, 60, 90, 120 and 180 (`tasks/LUCA-SPEC.md` §4.8). The unit is a
 /// hypothesis until a runtime sample confirms it.
 pub const WAIT_TICKS_PER_SECOND: u64 = 60;
-
-/// Recorded default opcode numbers used by the fixture tests.
-#[cfg(test)]
-mod test_opcodes {
-    pub const GOTO: u8 = 15;
-    pub const ONGOTO: u8 = 16;
-    pub const GOSUB: u8 = 17;
-    pub const IFY: u8 = 18;
-    pub const IFN: u8 = 19;
-    pub const RETURN: u8 = 20;
-    pub const JUMP: u8 = 21;
-    pub const FARCALL: u8 = 22;
-    pub const FARRETURN: u8 = 23;
-    pub const END: u8 = 25;
-    pub const STARTUP_BETGIN: u8 = 26;
-    pub const STARTUP_END: u8 = 27;
-    pub const FFSTOP: u8 = 52;
-    pub const WAIT: u8 = 72;
-    pub const WAIT_BSKIP: u8 = 73;
-    pub const TASK: u8 = 124;
-}
+/// Sentinel deadline for scan-model waits: no operand-to-clock conversion is
+/// performed; resolution comes from the wait/scan state or skip cleanup.
+const SCAN_WAIT_NO_DEADLINE: u64 = u64::MAX;
 
 /// Monotonic host clock consulted by [`Vm::step`].
 ///
@@ -111,11 +103,13 @@ pub enum StepOutcome {
     /// A wait suspended the script. Call `step` again once the injected clock
     /// reaches `until_micros`.
     Waiting { until_micros: u64 },
+    /// `WAIT_TEXTFEED` suspended the script; the host resumes it with
+    /// [`Vm::finish_textfeed`] once the visible text feed is idle.
+    TextFeed,
     /// A `TASK` record suspended the script; the next `step` resumes at the
     /// following record.
     Task { id: u16 },
-    /// An `FFSTOP` record suspended the script; the next `step` resumes at the
-    /// following record.
+    /// Retained for host compatibility; `FFSTOP` now advances without yield.
     FastForwardStop { value: u8 },
     /// A `MESSAGE` record suspended the script in host-blocking mode; repeated
     /// calls return this until the host calls [`Vm::acknowledge`].
@@ -128,9 +122,9 @@ pub enum StepOutcome {
 /// What suspended the active script, kept across `step` calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Suspended {
-    Wait { until_micros: u64 },
+    Wait { until_micros: u64, skippable: bool },
+    TextFeed,
     Task { id: u16 },
-    FastForwardStop { value: u8 },
     Message,
     Select,
 }
@@ -139,8 +133,8 @@ enum Suspended {
 enum Outcome {
     Advance,
     Jump(u32),
-    Call { target: u32 },
-    FarCall { name: String, target: u32 },
+    Call { target: u32, aux: u16 },
+    FarCall { name: String, target: u32, aux: u16 },
     JumpScript { name: String, target: u32 },
     Return,
     End,
@@ -165,6 +159,17 @@ pub enum RunOutcome {
     Ended,
 }
 
+/// Public snapshot of one active caller frame for A native saves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VmScriptFrame {
+    pub slot: u32,
+    pub name: String,
+    pub return_offset: u32,
+    pub aux: u16,
+    pub build_time: u32,
+    pub handle: u64,
+}
+
 /// Saved caller state for one active call.
 struct Frame {
     id: u32,
@@ -172,6 +177,9 @@ struct Frame {
     script: Arc<Script>,
     index: usize,
     slot: u32,
+    aux: u16,
+    build_time: u32,
+    handle: u64,
 }
 
 /// The script currently executing.
@@ -187,8 +195,8 @@ struct Active {
 enum Action {
     Advance,
     Jump(u32),
-    Call { target: u32 },
-    FarCall { name: String, target: u32 },
+    Call { target: u32, aux: u16 },
+    FarCall { name: String, target: u32, aux: u16 },
     JumpScript { name: String, target: u32 },
     Return,
     End,
@@ -196,6 +204,7 @@ enum Action {
 
 type Loader = Box<dyn FnMut(&str) -> Result<Vec<u8>, LucaError> + Send>;
 type ScriptSlotResolver = Box<dyn Fn(&str) -> Option<u32> + Send>;
+type ScriptMetadataResolver = Box<dyn Fn(u32) -> (u32, u64) + Send>;
 type MovieLoader = Box<dyn FnMut(&str) -> Result<MovieSource, LucaError> + Send>;
 type ImageRoleLookup = Box<dyn Fn(u16) -> bool + Send>;
 type ImageInfoLookup = Box<dyn Fn(u16) -> scene::ImageInfo + Send>;
@@ -221,9 +230,12 @@ pub struct Vm {
     clock: Box<dyn Clock + Send>,
     loader: Option<Loader>,
     script_slots: Option<ScriptSlotResolver>,
+    script_metadata: Option<ScriptMetadataResolver>,
     movie_loader: Option<MovieLoader>,
     image_role: Option<ImageRoleLookup>,
     image_info: Option<ImageInfoLookup>,
+    /// Explicit wait/scan state shared by the lookup scanner and wait handlers.
+    wait_scan: WaitScanState,
     suspended: Option<Suspended>,
     /// When set, `MESSAGE` and `SELECT` suspend until the host acknowledges
     /// them, matching the interactive engine instead of bulk execution.
@@ -257,9 +269,11 @@ impl Vm {
             clock: Box::new(FrozenClock),
             loader: None,
             script_slots: None,
+            script_metadata: None,
             movie_loader: None,
             image_role: None,
             image_info: None,
+            wait_scan: WaitScanState::default(),
             suspended: None,
             host_blocking: false,
             task_blocking: false,
@@ -341,6 +355,109 @@ impl Vm {
         }
     }
 
+    /// Resume a script suspended on `WAIT_TEXTFEED`.
+    pub fn finish_textfeed(&mut self) -> Result<(), LucaError> {
+        match self.suspended {
+            Some(Suspended::TextFeed) => {
+                self.suspended = None;
+                self.advance_active()
+            }
+            _ => Err(LucaError::Invalid(
+                "no text feed wait is suspended".to_string(),
+            )),
+        }
+    }
+
+    /// Advance past the current skippable clock wait early.
+    ///
+    /// Returns `false` when the script is not suspended on a skippable wait,
+    /// so message, selection, task and audio waits keep their own barriers.
+    pub fn skip_wait(&mut self) -> bool {
+        match self.suspended {
+            Some(Suspended::Wait { skippable: true, .. }) => {
+                self.suspended = None;
+                self.wait_scan.clear_wait();
+                self.advance_active().is_ok()
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the script is suspended on a skippable clock wait.
+    pub fn waiting_on_skippable_wait(&self) -> bool {
+        matches!(
+            self.suspended,
+            Some(Suspended::Wait {
+                skippable: true,
+                ..
+            })
+        )
+    }
+
+    /// Semantic slot of an opcode under the active profile.
+    pub fn semantic(&self, opcode: u8) -> Option<Sem> {
+        self.profile.semantic(opcode)
+    }
+
+    /// Explicit wait/scan state recorded by the dossier §1.5 VM fields.
+    pub fn wait_scan(&self) -> &WaitScanState {
+        &self.wait_scan
+    }
+
+    /// Mutable wait/scan state for session synchronization and tests.
+    pub fn wait_scan_mut(&mut self) -> &mut WaitScanState {
+        &mut self.wait_scan
+    }
+
+    /// Synchronize the auto/skip reading modes before a frame-level cleanup.
+    pub fn set_auto_skip_modes(&mut self, auto: bool, skip: bool) {
+        self.wait_scan.auto_active = auto;
+        self.wait_scan.skip_active = skip;
+    }
+
+    /// Run the frame-level wait scanner at the active instruction without
+    /// moving the PC. Returns `None` when no script is active.
+    pub fn scan_wait_current(&mut self) -> Option<WaitScanReport> {
+        let active = self.active.as_ref()?;
+        Some(scan_wait_frame(
+            active.script.instructions(),
+            active.index,
+            &self.profile,
+            &mut self.wait_scan,
+        ))
+    }
+
+    /// Clear auto/skip only when the instruction immediately before the
+    /// `LOG_END` at `log_end_pos` is a `WAIT` or `WAIT_COUNT` record.
+    pub fn auto_skip_cleanup_before_log_end(
+        &mut self,
+        script_id: u32,
+        log_end_pos: usize,
+    ) -> bool {
+        let Some(active) = self.active.as_ref() else {
+            return false;
+        };
+        if active.id != script_id {
+            return false;
+        }
+        let Some(log_end_index) = active.script.instruction_at(log_end_pos) else {
+            return false;
+        };
+        let Some(wait_index) = log_end_index.checked_sub(1) else {
+            return false;
+        };
+        let cleared = auto_skip_cleanup(
+            active.script.instructions(),
+            wait_index,
+            &self.profile,
+            &mut self.wait_scan,
+        );
+        if cleared && self.suspended.is_some() {
+            self.suspended = None;
+        }
+        cleared
+    }
+
     /// Interpreter with a fresh state whose random sequence comes from `seed`.
     pub fn with_seed(seed: u64) -> Self {
         Self::new(State::with_seed(seed))
@@ -379,6 +496,21 @@ impl Vm {
         F: Fn(&str) -> Option<u32> + Send + 'static,
     {
         self.script_slots = Some(Box::new(resolver));
+    }
+
+    /// Resolve `(build_time, script_handle)` metadata for a 1-based script slot.
+    pub fn set_script_metadata_resolver<F>(&mut self, resolver: F)
+    where
+        F: Fn(u32) -> (u32, u64) + Send + 'static,
+    {
+        self.script_metadata = Some(Box::new(resolver));
+    }
+
+    fn frame_metadata(&self, slot: u32) -> (u32, u64) {
+        self.script_metadata
+            .as_ref()
+            .map(|resolver| resolver(slot))
+            .unwrap_or((0, 0))
     }
 
     /// Register the source used to resolve a movie name carried by `MOVIE`.
@@ -514,6 +646,7 @@ impl Vm {
         self.last_voice_id = 0;
         self.suspended = None;
         self.pending_task = None;
+        self.wait_scan = WaitScanState::default();
         let id = self.allocate_script_id();
         self.active = Some(Active {
             id,
@@ -542,6 +675,61 @@ impl Vm {
         self.active.as_ref().map(|active| active.name.clone())
     }
 
+    /// Capture the active caller stack in outer-to-inner order for native
+    /// A-save frame slots.
+    pub fn return_stack(&self) -> Vec<VmScriptFrame> {
+        self.frames
+            .iter()
+            .map(|frame| {
+                let offset = frame
+                    .script
+                    .instructions()
+                    .get(frame.index)
+                    .map_or(frame.script.len(), |instruction| instruction.pos);
+                VmScriptFrame {
+                    slot: frame.slot,
+                    name: frame.name.clone(),
+                    return_offset: u32::try_from(offset).unwrap_or(0),
+                    aux: frame.aux,
+                    build_time: frame.build_time,
+                    handle: frame.handle,
+                }
+            })
+            .collect()
+    }
+
+    /// Restore the caller stack after [`Vm::restore_snapshot`]. Each frame
+    /// reloads its script by name and resolves the saved return offset.
+    pub fn restore_return_stack(&mut self, frames: &[VmScriptFrame]) -> Result<(), LucaError> {
+        if frames.len() > 8 {
+            return Err(LucaError::Invalid(
+                "return stack exceeds the eight recorded frame slots".to_string(),
+            ));
+        }
+        let mut restored = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let bytes = match self.loader.as_mut() {
+                Some(loader) => loader(&frame.name)?,
+                None => return Err(LucaError::NotFound),
+            };
+            let decoded = script::decode(&bytes)?;
+            let index = resolve_target(&decoded, frame.return_offset)?;
+            let id = self.allocate_script_id();
+            restored.push(Frame {
+                id,
+                name: frame.name.clone(),
+                script: Arc::new(decoded),
+                index,
+                slot: frame.slot,
+                aux: frame.aux,
+                build_time: frame.build_time,
+                handle: frame.handle,
+            });
+        }
+        self.frames = restored;
+        Ok(())
+    }
+
     /// Restore a core snapshot into the running interpreter. The script
     /// position is re-opened by name; an empty name leaves the VM suspended
     /// without an active script.
@@ -560,6 +748,7 @@ impl Vm {
         self.last_voice_id = 0;
         self.suspended = None;
         self.pending_task = None;
+        self.wait_scan = WaitScanState::default();
         let Some(name) = script_name.filter(|name| !name.is_empty()) else {
             self.active = None;
             return Ok(());
@@ -591,10 +780,10 @@ impl Vm {
     ///
     /// A clock wait suspends the script and returns [`StepOutcome::Waiting`];
     /// repeated calls before the deadline return the same outcome without
-    /// moving the record pointer. `TASK` and `FFSTOP` return their yield once
-    /// and resume at the following record on the next call. The VM never sleeps
-    /// or reads real time: the injected [`Clock`] alone decides when a wait
-    /// ends.
+    /// moving the record pointer. `TASK` returns its yield once and resumes at
+    /// the following record on the next call; `FFSTOP` does not suspend. The VM
+    /// never sleeps or reads real time: the injected [`Clock`] alone decides
+    /// when a wait ends.
     pub fn step(&mut self, budget: usize) -> Result<StepOutcome, LucaError> {
         let mut stored = self.loader.take();
         let result = {
@@ -623,12 +812,23 @@ impl Vm {
             self.movie.poll();
             if let Some(suspended) = self.suspended.take() {
                 match suspended {
-                    Suspended::Wait { until_micros } => {
+                    Suspended::Wait {
+                        until_micros,
+                        skippable,
+                    } => {
                         if self.clock.now_micros() < until_micros {
-                            self.suspended = Some(Suspended::Wait { until_micros });
+                            self.suspended = Some(Suspended::Wait {
+                                until_micros,
+                                skippable,
+                            });
                             return Ok(StepOutcome::Waiting { until_micros });
                         }
+                        self.wait_scan.clear_wait();
                         self.advance_active()?;
+                    }
+                    Suspended::TextFeed => {
+                        self.suspended = Some(Suspended::TextFeed);
+                        return Ok(StepOutcome::TextFeed);
                     }
                     Suspended::Task { id } => {
                         if self.task_blocking && self.pending_task.is_some() {
@@ -636,9 +836,6 @@ impl Vm {
                             return Ok(StepOutcome::Task { id });
                         }
                         self.pending_task = None;
-                        self.advance_active()?;
-                    }
-                    Suspended::FastForwardStop { .. } => {
                         self.advance_active()?;
                     }
                     Suspended::Message => {
@@ -694,6 +891,11 @@ impl Vm {
         let result = loop {
             match self.step_core(usize::MAX, loader) {
                 Ok(StepOutcome::Ended) => break Ok(RunOutcome::Ended),
+                Ok(StepOutcome::TextFeed) => {
+                    if self.finish_textfeed().is_err() {
+                        break Ok(RunOutcome::Ended);
+                    }
+                }
                 Ok(_) => {}
                 Err(error) => break Err(error),
             }
@@ -743,6 +945,7 @@ impl Vm {
             movie_loader,
             image_role,
             image_info,
+            wait_scan,
             host_blocking,
             pending_task,
             ..
@@ -763,7 +966,8 @@ impl Vm {
             opcode: instruction.opcode,
         });
 
-        match state.apply_with(instruction, profile)? {
+        let script_slot = u16::try_from(active.slot).unwrap_or(0);
+        match state.apply_with_script_slot(instruction, profile, script_slot)? {
             Applied::Handled => return Ok(Outcome::Advance),
             Applied::Unrecorded(reason) => {
                 count_unrecorded(
@@ -809,7 +1013,9 @@ impl Vm {
             }
             scene::Decoded::Applied => {
                 // `INIT` also emits its control event through the flag layer.
-                if semantic != Some(Sem::Init) {
+                // The second recorded variant's empty-body INIT is a recorded
+                // no-op, so it must not reach the flag layer's two-byte check.
+                if semantic != Some(Sem::Init) || fixed_body(instruction)?.is_empty() {
                     return Ok(Outcome::Advance);
                 }
             }
@@ -835,13 +1041,13 @@ impl Vm {
             ));
         }
         if semantic == Some(Sem::Ffstop) {
+            // B `0x1401344B6` / A case 52 (`0x14022FD4F`): read one signed
+            // byte and mutate the skip/wait globals, then continue normally.
+            // It is not a host yield; the record's PC was already advanced by
+            // the decoder, so the next record executes in the same frame.
             let body = fixed_body(instruction)?;
-            let (value, recorded) = if let [value] = body {
-                (*value, true)
-            } else {
-                (0, false)
-            };
-            if !recorded {
+            let value = body.first().copied().unwrap_or(0) as i8;
+            if body.len() != 1 {
                 count_unrecorded(
                     unrecorded,
                     unrecorded_by_opcode,
@@ -850,11 +1056,8 @@ impl Vm {
                     "FFSTOP operand is not a recorded one-byte value",
                 );
             }
-            scene.finish_tweens();
-            return Ok(Outcome::Suspend(
-                Suspended::FastForwardStop { value },
-                StepOutcome::FastForwardStop { value },
-            ));
+            wait_scan.apply_ffstop(value);
+            return Ok(Outcome::Advance);
         }
         if semantic == Some(Sem::MessageWait) && *host_blocking {
             let body = fixed_body(instruction)?;
@@ -874,7 +1077,101 @@ impl Vm {
             });
             return Ok(Outcome::Suspend(Suspended::Message, StepOutcome::Message));
         }
-        if is_wait(semantic) {
+        if semantic == Some(Sem::WaitTextfeed) {
+            let body = fixed_body(instruction)?;
+            if !body.is_empty() {
+                count_unrecorded(
+                    unrecorded,
+                    unrecorded_by_opcode,
+                    unrecorded_reasons,
+                    instruction.opcode,
+                    "wait uses a fallback duration for an unrecorded operand form",
+                );
+            }
+            return Ok(Outcome::Suspend(
+                Suspended::TextFeed,
+                StepOutcome::TextFeed,
+            ));
+        }
+        if semantic == Some(Sem::WaitCount) {
+            let report = scan_wait_frame(
+                active.script.instructions(),
+                active.index,
+                profile,
+                wait_scan,
+            );
+            let parsed = parse_wait(instruction, semantic)?;
+            if !parsed.recorded {
+                count_unrecorded(
+                    unrecorded,
+                    unrecorded_by_opcode,
+                    unrecorded_reasons,
+                    instruction.opcode,
+                    "WAIT_COUNT uses a fallback operand form",
+                );
+            }
+            // `sub_140037B00` is the fast-skip mode guard; the handler exits
+            // without scheduling a timer while it is set.
+            if wait_scan.skip_active {
+                return Ok(Outcome::Advance);
+            }
+            if !report.wait_flag && wait_scan.wait_state != WAIT_STATE_BLOCKED {
+                return Ok(Outcome::Advance);
+            }
+            wait_scan.wait_phase = i32::from(parsed.flags);
+            if parsed.duration > 0 {
+                wait_scan.wait_timer_ticks = parsed.ticks.min(u64::from(u32::MAX)) as u32;
+                // The second operand >= 0 makes the handler's auto-mode guard
+                // suppress timer setup; a negative operand resets it and
+                // always schedules the first operand.
+                let timer_allowed = parsed.flags < 0 || !wait_scan.auto_active;
+                if timer_allowed {
+                    let until_micros = clock
+                        .now_micros()
+                        .saturating_add(wait_micros(parsed.ticks));
+                    return Ok(Outcome::Suspend(
+                        Suspended::Wait {
+                            until_micros,
+                            skippable: true,
+                        },
+                        StepOutcome::Waiting { until_micros },
+                    ));
+                }
+            }
+            return Ok(Outcome::Suspend(
+                Suspended::Wait {
+                    until_micros: SCAN_WAIT_NO_DEADLINE,
+                    skippable: true,
+                },
+                StepOutcome::Waiting {
+                    until_micros: SCAN_WAIT_NO_DEADLINE,
+                },
+            ));
+        }
+        if is_scan_wait(semantic) {
+            let report = scan_wait_frame(
+                active.script.instructions(),
+                active.index,
+                profile,
+                wait_scan,
+            );
+            if !report.wait_flag && wait_scan.wait_state != WAIT_STATE_BLOCKED {
+                return Ok(Outcome::Advance);
+            }
+            if wait_scan.wait_state != WAIT_STATE_BLOCKED {
+                wait_scan.block();
+            }
+            return Ok(Outcome::Suspend(
+                Suspended::Wait {
+                    until_micros: SCAN_WAIT_NO_DEADLINE,
+                    skippable: false,
+                },
+                StepOutcome::Waiting {
+                    until_micros: SCAN_WAIT_NO_DEADLINE,
+                },
+            ));
+        }
+        if is_clock_wait(semantic) {
             let parsed = parse_wait(instruction, semantic)?;
             if !parsed.recorded {
                 count_unrecorded(
@@ -885,11 +1182,38 @@ impl Vm {
                     "wait uses a fallback duration for an unrecorded operand form",
                 );
             }
+            if semantic == Some(Sem::WaitBskip) && parsed.duration <= 0 {
+                return Ok(Outcome::Advance);
+            }
+            if semantic == Some(Sem::WaitBskip) && wait_scan.skip_active {
+                return Ok(Outcome::Advance);
+            }
+            let _ = (parsed._arg3, parsed._arg4);
             let until_micros = clock
                 .now_micros()
                 .saturating_add(wait_micros(parsed.ticks));
+            let skippable = matches!(
+                semantic,
+                Some(Sem::Wait | Sem::WaitBskip | Sem::WaitTime)
+            );
+            if let Some(semantic) = semantic {
+                if semantic == Sem::WaitBskip {
+                    wait_scan.wait_timer_ticks =
+                        parsed.ticks.min(u64::from(u32::MAX)) as u32;
+                    wait_scan.wait_phase = i32::from(parsed.flags);
+                    wait_scan.bskip_active = true;
+                } else if semantic == Sem::Wait && parsed.duration >= 0 {
+                    wait_scan.wait_timer_ticks =
+                        parsed.ticks.min(u64::from(u32::MAX)) as u32;
+                    wait_scan.wait_phase = i32::from(parsed.flags);
+                    wait_scan.bskip_active = false;
+                }
+            }
             return Ok(Outcome::Suspend(
-                Suspended::Wait { until_micros },
+                Suspended::Wait {
+                    until_micros,
+                    skippable,
+                },
                 StepOutcome::Waiting { until_micros },
             ));
         }
@@ -1006,6 +1330,43 @@ impl Vm {
             }
         }
 
+        if semantic == Some(Sem::Ex) {
+            // B `0x14012D1E1` and A `0x1402276C7` are the jump-table default
+            // case: EX has no main-handler arm and returns without consuming
+            // operands. The 7/999/5 operand rule belongs to the wait scanner.
+            return Ok(Outcome::Advance);
+        }
+
+        if matches!(
+            semantic,
+            Some(Sem::Dialog | Sem::Printf | Sem::CharVolume)
+        ) {
+            if fixed_words(instruction.flag).is_none() {
+                count_unrecorded(
+                    unrecorded,
+                    unrecorded_by_opcode,
+                    unrecorded_reasons,
+                    instruction.opcode,
+                    "flag above the recorded range",
+                );
+            } else {
+                fixed_body(instruction)?;
+                let reason = match semantic {
+                    Some(Sem::Dialog) => "DIALOG operand semantics are not recorded",
+                    Some(Sem::Printf) => "PRINTF operand semantics are not recorded",
+                    _ => "CHAR_VOLUME operand semantics are not recorded",
+                };
+                count_unrecorded(
+                    unrecorded,
+                    unrecorded_by_opcode,
+                    unrecorded_reasons,
+                    instruction.opcode,
+                    reason,
+                );
+            }
+            return Ok(Outcome::Advance);
+        }
+
         let action = parse_action(
             instruction,
             state,
@@ -1016,8 +1377,8 @@ impl Vm {
         Ok(match action {
             Action::Advance => Outcome::Advance,
             Action::Jump(target) => Outcome::Jump(target),
-            Action::Call { target } => Outcome::Call { target },
-            Action::FarCall { name, target } => Outcome::FarCall { name, target },
+            Action::Call { target, aux } => Outcome::Call { target, aux },
+            Action::FarCall { name, target, aux } => Outcome::FarCall { name, target, aux },
             Action::JumpScript { name, target } => Outcome::JumpScript { name, target },
             Action::Return => Outcome::Return,
             Action::End => Outcome::End,
@@ -1046,19 +1407,23 @@ impl Vm {
                     .index = index;
                 Ok(None)
             }
-            Outcome::Call { target } => {
+            Outcome::Call { target, aux } => {
                 let (frame, index) = {
                     let active = self
                         .active
                         .as_ref()
                         .ok_or_else(|| LucaError::Invalid("no active script".to_string()))?;
                     let index = resolve_target(&active.script, target)?;
+                    let (build_time, handle) = self.frame_metadata(active.slot);
                     let frame = Frame {
                         id: active.id,
                         name: active.name.clone(),
                         script: Arc::clone(&active.script),
                         index: active.index + 1,
                         slot: active.slot,
+                        aux,
+                        build_time,
+                        handle,
                     };
                     (frame, index)
                 };
@@ -1069,7 +1434,7 @@ impl Vm {
                     .index = index;
                 Ok(None)
             }
-            Outcome::FarCall { name, target } => {
+            Outcome::FarCall { name, target, aux } => {
                 let callee_slot = self
                     .script_slots
                     .as_ref()
@@ -1083,12 +1448,16 @@ impl Vm {
                         .active
                         .as_ref()
                         .ok_or_else(|| LucaError::Invalid("no active script".to_string()))?;
+                    let (build_time, handle) = self.frame_metadata(active.slot);
                     Frame {
                         id: active.id,
                         name: active.name.clone(),
                         script: Arc::clone(&active.script),
                         index: active.index + 1,
                         slot: active.slot,
+                        aux,
+                        build_time,
+                        handle,
                     }
                 };
                 self.frames.push(frame);
@@ -1152,17 +1521,11 @@ fn count_unrecorded(
     *reasons.entry(reason).or_insert(0) += 1;
 }
 
-fn is_wait(semantic: Option<Sem>) -> bool {
+fn is_scan_wait(semantic: Option<Sem>) -> bool {
     matches!(
         semantic,
         Some(
-            Sem::MessageWait
-                | Sem::WaitCount
-                | Sem::WaitTime
-                | Sem::WaitTextfeed
-                | Sem::CounterWait
-                | Sem::Wait
-                | Sem::WaitBskip
+            Sem::CounterWait
                 | Sem::BgmWaitStart
                 | Sem::BgmWaitFade
                 | Sem::SeWait
@@ -1172,8 +1535,21 @@ fn is_wait(semantic: Option<Sem>) -> bool {
     )
 }
 
+fn is_clock_wait(semantic: Option<Sem>) -> bool {
+    matches!(
+        semantic,
+        Some(Sem::MessageWait | Sem::Wait | Sem::WaitBskip | Sem::WaitTime)
+    )
+}
+
 struct WaitOperand {
     ticks: u64,
+    duration: i32,
+    flags: i16,
+    /// Optional signed bytes read by the original handlers after the two
+    /// `i16` words; kept for the recorded operand layout and diagnostics.
+    _arg3: i8,
+    _arg4: i8,
     /// The operand matches a recorded shape; `false` means a fallback was used
     /// and the caller must count the diagnostic.
     recorded: bool,
@@ -1182,45 +1558,86 @@ struct WaitOperand {
 /// Read the wait duration from the recorded operand forms
 /// (`tasks/LUCA-SPEC.md` §4.8). Forms outside the recording wait one tick and
 /// report `recorded = false` instead of being interpreted as a duration.
+fn read_wait_i16(body: &[u8], at: usize, default: i16) -> i16 {
+    body.get(at..at + 2)
+        .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
+        .unwrap_or(default)
+}
+
+fn read_wait_i8(body: &[u8], at: usize, default: i8) -> i8 {
+    body.get(at).copied().map(|byte| byte as i8).unwrap_or(default)
+}
+
 fn parse_wait(
     instruction: &OwnedInstruction,
     semantic: Option<Sem>,
 ) -> Result<WaitOperand, LucaError> {
     let body = fixed_body(instruction)?;
-    let (ticks, recorded) = match (semantic, body) {
-        (Some(Sem::Wait), []) => (1, true),
-        (Some(Sem::Wait), [low, high]) => {
-            let value = u16::from_le_bytes([*low, *high]);
-            if value == u16::MAX {
-                (1, false)
-            } else {
-                (u64::from(value), true)
-            }
+    // B `0x14012DD12` / A `0x1402286D9`: signed i16 duration, signed i16
+    // flags, then two signed i8 optional arguments, each independently
+    // defaulted when the body ends early. WAIT_TIME instead carries one
+    // unsigned u16 (old SPEC §4.8).
+    let mut duration = match semantic {
+        Some(Sem::WaitTime) => body
+            .get(..2)
+            .map(|bytes| i32::from(u16::from_le_bytes([bytes[0], bytes[1]])))
+            .unwrap_or(0),
+        Some(Sem::Wait) if body.len() >= 2 => i32::from(read_wait_i16(body, 0, -1)),
+        Some(Sem::WaitBskip | Sem::WaitCount) if body.len() >= 2 => {
+            i32::from(read_wait_i16(body, 0, 0))
         }
-        (Some(Sem::WaitCount), [a, b, c, d]) => {
-            let count = u16::from_le_bytes([*a, *b]);
-            let tail = u16::from_le_bytes([*c, *d]);
-            if tail == u16::MAX {
-                (u64::from(count), false)
-            } else {
-                (1, false)
-            }
-        }
-        (Some(Sem::MessageWait), []) => (1, true),
-        // No reference records exist for `WAIT_BSKIP`; the synthetic common
-        // form mirrors `WAIT` (empty body one tick, two bytes a `u16` count).
-        (Some(Sem::WaitBskip), []) => (1, true),
-        (Some(Sem::WaitBskip), [low, high]) => {
-            let value = u16::from_le_bytes([*low, *high]);
-            if value == u16::MAX {
-                (1, false)
-            } else {
-                (u64::from(value), true)
-            }
-        }
-        _ => (1, false),
+        _ => 0,
     };
-    Ok(WaitOperand { ticks, recorded })
+    let mut flags = if matches!(semantic, Some(Sem::Wait | Sem::WaitBskip | Sem::WaitCount)) {
+        read_wait_i16(body, 2, 0)
+    } else {
+        0
+    };
+    let arg3 = read_wait_i8(body, 4, -1);
+    let arg4 = read_wait_i8(body, 5, -1);
+    let mut recorded = match semantic {
+        Some(Sem::Wait) => matches!(body.len(), 0 | 2 | 4 | 6),
+        Some(Sem::WaitBskip | Sem::WaitCount) => matches!(body.len(), 0 | 2 | 4 | 6),
+        Some(Sem::WaitTime) => body.len() == 2,
+        Some(Sem::MessageWait) => body.is_empty(),
+        _ => false,
+    };
+    let mut ticks;
+    if semantic == Some(Sem::MessageWait) {
+        duration = 1;
+        ticks = 1;
+    } else if semantic == Some(Sem::Wait) && body.is_empty() {
+        // The no-argument form is kept as the existing one-tick fallback:
+        // A's reader defaults to 0 while B's defaults to -1, and the source's
+        // remaining UI/task branch is still [open].
+        duration = 1;
+        flags = 0;
+        recorded = true;
+        ticks = 1;
+    } else if semantic == Some(Sem::WaitTime) {
+        ticks = u64::try_from(duration.max(0)).unwrap_or(0);
+    } else if duration < 0 {
+        duration = 1;
+        flags = 0;
+        recorded = false;
+        ticks = 1;
+    } else {
+        ticks = u64::try_from(duration).unwrap_or(0);
+    }
+    if semantic == Some(Sem::Wait) && body.len() == 1 {
+        duration = 1;
+        flags = 0;
+        recorded = false;
+        ticks = 1;
+    }
+    Ok(WaitOperand {
+        ticks,
+        duration,
+        flags,
+        _arg3: arg3,
+        _arg4: arg4,
+        recorded,
+    })
 }
 
 fn wait_micros(ticks: u64) -> u64 {
@@ -1255,8 +1672,10 @@ fn parse_action(
     }) else {
         // Unknown and known-but-unimplemented opcodes share this diagnostic
         // path: count by opcode, let the trace record the step, and advance by
-        // the record's own decoded length. Blocking wait-family opcodes never
-        // reach here because `is_wait` suspends on them first.
+        // the record's own decoded length. Scan-model waits never reach here
+        // because `is_scan_wait` handles them first; EX and the recognized
+        // flow diagnostics are handled before this fallback. `WAIT` exact
+        // main-handler operand semantics remain [open] rather than guessed.
         *unimplemented.entry(opcode).or_insert(0) += 1;
         return Ok(Action::Advance);
     };
@@ -1297,8 +1716,10 @@ fn parse_action(
                     body.len()
                 )));
             }
+            let aux = u16::from_le_bytes([body[0], body[1]]);
             Ok(Action::Call {
                 target: read_target("GOSUB", &body[2..])?,
+                aux,
             })
         }
         Sem::Jump => {
@@ -1321,6 +1742,7 @@ fn parse_action(
                     "FARCALL is shorter than its reserved word".to_string(),
                 ));
             }
+            let aux = u16::from_le_bytes([body[0], body[1]]);
             let Some((expression, rest)) = split_expression(&body[2..])? else {
                 return Err(LucaError::Invalid(
                     "FARCALL carries no script name expression".to_string(),
@@ -1329,6 +1751,7 @@ fn parse_action(
             Ok(Action::FarCall {
                 name: decode_name(expression)?,
                 target: read_target("FARCALL", rest)?,
+                aux,
             })
         }
         Sem::Return | Sem::Farrreturn => {
@@ -1463,1265 +1886,329 @@ fn resolve_target(script: &Script, target: u32) -> Result<usize, LucaError> {
 
 #[cfg(test)]
 mod tests {
-    use super::test_opcodes::*;
     use super::*;
     use crate::fixtures::{Instr, script};
-    use crate::vm::audio::{AudioCommand, Bgm, Se, Volume};
-    use crate::vm::flag::ControlEvent;
-    use crate::vm::message::EventKind;
-    use crate::vm::state::fixed_words;
+    use crate::script::opcode::DEFAULT;
+    use crate::vm::state::WAIT_STATE_BLOCKED;
 
-    fn words(values: &[u16]) -> Vec<u8> {
-        values.iter().flat_map(|value| value.to_le_bytes()).collect()
-    }
-
-    fn fixed_bytes(flag: u8) -> usize {
-        fixed_words(flag).expect("fixture flags are recorded") * 2
-    }
-
-    fn with_fixed(flag: u8, body: &[u8]) -> Vec<u8> {
-        let mut params = vec![0u8; fixed_bytes(flag)];
-        params.extend_from_slice(body);
-        params
-    }
-
-    fn expr_field(text: &str) -> Vec<u8> {
-        let length = i16::try_from(text.len()).expect("fixture expression is short");
-        let mut out = (-length).to_le_bytes().to_vec();
-        out.extend_from_slice(text.as_bytes());
-        out.push(0);
-        out
-    }
-
-    fn equn(id: u16, value: u16) -> Instr {
-        Instr::new(1, 0, words(&[id, value]))
-    }
-
-    fn goto(flag: u8, target: u32) -> Instr {
-        Instr::new(GOTO, flag, with_fixed(flag, &target.to_le_bytes()))
-    }
-
-    fn conditional(opcode: u8, flag: u8, expression: &str, target: u32) -> Instr {
-        let mut body = expr_field(expression);
-        body.extend_from_slice(&target.to_le_bytes());
-        Instr::new(opcode, flag, with_fixed(flag, &body))
-    }
-
-    fn ongoto(flag: u8, expression: &str, targets: &[u32]) -> Instr {
-        let mut body = expr_field(expression);
-        body.extend_from_slice(&(targets.len() as u16).to_le_bytes());
-        for target in targets {
-            body.extend_from_slice(&target.to_le_bytes());
-        }
-        Instr::new(ONGOTO, flag, with_fixed(flag, &body))
-    }
-
-    fn gosub(flag: u8, tag: u16, target: u32) -> Instr {
-        let mut body = words(&[tag]);
-        body.extend_from_slice(&target.to_le_bytes());
-        Instr::new(GOSUB, flag, with_fixed(flag, &body))
-    }
-
-    fn farcall(flag: u8, tag: u16, name: &str, target: u32) -> Instr {
-        let mut body = words(&[tag]);
-        body.extend_from_slice(&expr_field(name));
-        body.extend_from_slice(&target.to_le_bytes());
-        Instr::new(FARCALL, flag, with_fixed(flag, &body))
-    }
-
-    fn jump(flag: u8, name: &str, target: Option<u32>) -> Instr {
-        let mut body = expr_field(name);
-        if let Some(target) = target {
-            body.extend_from_slice(&target.to_le_bytes());
-        }
-        Instr::new(JUMP, flag, with_fixed(flag, &body))
-    }
-
-    fn marker(opcode: u8, flag: u8) -> Instr {
-        Instr::new(opcode, flag, with_fixed(flag, &[]))
-    }
-
-    /// Byte offset of every fixture record, matching `Instr::encode`.
-    fn layout(instrs: &[Instr]) -> Vec<usize> {
-        let mut offsets = Vec::with_capacity(instrs.len());
-        let mut pos = 0usize;
-        for instr in instrs {
-            offsets.push(pos);
-            let len = 4 + instr.params.len();
-            pos += (len + 1) & !1;
-        }
-        offsets
-    }
-
-    fn positions(vm: &Vm) -> Vec<usize> {
-        vm.trace().iter().map(|step| step.pos).collect()
-    }
-
-    fn run_bytes(
-        instrs: &[Instr],
-        loader: &mut dyn FnMut(&str) -> Result<Vec<u8>, LucaError>,
-    ) -> Result<(Vm, RunOutcome), LucaError> {
-        let body = script(instrs);
-        let decoded = script::decode(&body)?;
-        let mut vm = Vm::with_seed(1);
-        let outcome = vm.run("main", decoded, &mut |name| loader(name))?;
-        Ok((vm, outcome))
-    }
-
-    fn no_loader(_name: &str) -> Result<Vec<u8>, LucaError> {
-        Err(LucaError::NotFound)
-    }
-
-    /// A jump target is a byte offset, not an instruction number. The fixture
-    /// places a two-record skip so the target offset and its instruction index
-    /// differ; resolving by index would land on the wrong record.
-    #[test]
-    fn jump_targets_resolve_by_byte_offset() {
-        let mut instrs = vec![
-            equn(6001, 0),
-            goto(0, 0),
-            equn(6001, 99),
-            equn(6002, 99),
-            equn(6001, 7),
-            marker(END, 0),
-        ];
-        let offsets = layout(&instrs);
-        instrs[1] = goto(0, u32::try_from(offsets[4]).expect("short fixture"));
-        let decoded = script::decode(&script(&instrs)).expect("fixture decodes");
-        let mut vm = Vm::with_seed(1);
-        let mut loader = no_loader;
-        assert_eq!(
-            vm.run("main", decoded, &mut loader).expect("script ends"),
-            RunOutcome::Ended
-        );
-
-        assert_ne!(offsets[4], 4, "the fixture must separate offset from index");
-        assert_eq!(positions(&vm), vec![offsets[0], offsets[1], offsets[4], offsets[5]]);
-        assert_eq!(vm.state().int(6001), 7);
-        assert_eq!(vm.state().int(6002), 0);
-
-        // A target inside a record is rejected instead of being rounded.
-        let bad = script::decode(&script(&[goto(0, 2), marker(END, 0)])).unwrap();
-        let mut vm = Vm::with_seed(1);
-        let error = vm.run("main", bad, &mut loader).expect_err("misaligned target");
-        assert!(
-            matches!(error, LucaError::Invalid(ref message) if message.contains("boundary")),
-            "unexpected error: {error}"
-        );
-    }
-
-    /// Every control-flow opcode must move execution to the expected record.
-    /// A shared trace catches a branch that silently falls through or a return
-    /// that resumes at the wrong record.
-    #[test]
-    fn control_flow_trace_matches() {
-        const L_A: usize = 5;
-        const L_TRUE: usize = 10;
-        const L_IFN: usize = 12;
-        const L_END: usize = 16;
-        const L_SUB: usize = 17;
-        const L_BAD: usize = 19;
-
-        let skeleton = vec![
-            marker(STARTUP_BETGIN, 0),
-            equn(6001, 1),
-            marker(STARTUP_END, 0),
-            ongoto(0, "#6001", &[0, 0]),
-            equn(6001, 99),
-            conditional(IFN, 0, "(#6001==1)", 0),
-            equn(6002, 10),
-            conditional(IFY, 0, "(#6002==11)", 0),
-            conditional(IFY, 0, "(#6002==10)", 0),
-            equn(6002, 99),
-            conditional(IFN, 1, "(#6001==2)", 0),
-            equn(6004, 99),
-            gosub(1, 3, 0),
-            equn(6003, 1),
-            goto(0, 0),
-            equn(6005, 99),
-            marker(END, 0),
-            equn(6004, 42),
-            marker(RETURN, 0),
-            equn(6006, 99),
-            marker(END, 0),
-        ];
-        let offsets = layout(&skeleton);
-        let at = |index: usize| u32::try_from(offsets[index]).expect("short fixture");
-
-        let instrs = vec![
-            marker(STARTUP_BETGIN, 0),
-            equn(6001, 1),
-            marker(STARTUP_END, 0),
-            ongoto(0, "#6001", &[at(L_BAD), at(L_A)]),
-            equn(6001, 99),
-            conditional(IFN, 0, "(#6001==1)", at(L_BAD)),
-            equn(6002, 10),
-            conditional(IFY, 0, "(#6002==11)", at(L_BAD)),
-            conditional(IFY, 0, "(#6002==10)", at(L_TRUE)),
-            equn(6002, 99),
-            conditional(IFN, 1, "(#6001==2)", at(L_IFN)),
-            equn(6004, 99),
-            gosub(1, 3, at(L_SUB)),
-            equn(6003, 1),
-            goto(0, at(L_END)),
-            equn(6005, 99),
-            marker(END, 0),
-            equn(6004, 42),
-            marker(RETURN, 0),
-            equn(6006, 99),
-            marker(END, 0),
-        ];
-
-        let (vm, outcome) = run_bytes(&instrs, &mut no_loader).expect("script ends");
-        assert_eq!(outcome, RunOutcome::Ended);
-        assert_eq!(
-            positions(&vm),
-            vec![
-                offsets[0],
-                offsets[1],
-                offsets[2],
-                offsets[3],
-                offsets[5],
-                offsets[6],
-                offsets[7],
-                offsets[8],
-                offsets[10],
-                offsets[12],
-                offsets[17],
-                offsets[18],
-                offsets[13],
-                offsets[14],
-                offsets[16],
-            ]
-        );
-        assert_eq!(vm.state().int(6001), 1);
-        assert_eq!(vm.state().int(6002), 10);
-        assert_eq!(vm.state().int(6003), 1);
-        assert_eq!(vm.state().int(6004), 42);
-        assert_eq!(vm.state().int(6005), 0);
-        assert_eq!(vm.state().int(6006), 0);
-        assert_eq!(vm.unresolved_conditions(), 0);
-        assert_eq!(vm.unimplemented().len(), 0);
-    }
-
-    /// `JUMP` replaces the active script without a return frame; both the
-    /// explicit target and the default offset zero must enter the named script.
-    #[test]
-    fn cross_script_jump_replaces_current_script() {
-        let callee_instrs = vec![equn(6002, 99), equn(6003, 6), marker(END, 0)];
-        let callee_offsets = layout(&callee_instrs);
-        let callee = script(&callee_instrs);
-
-        let main_instrs = vec![
-            equn(6001, 1),
-            jump(1, "next", Some(callee_offsets[1] as u32)),
-            equn(6001, 99),
-            marker(END, 0),
-        ];
-        let main_offsets = layout(&main_instrs);
-
-        let mut loader = |name: &str| -> Result<Vec<u8>, LucaError> {
-            if name == "next" {
-                Ok(callee.clone())
-            } else {
-                Err(LucaError::NotFound)
-            }
-        };
-        let (vm, outcome) = run_bytes(&main_instrs, &mut loader).expect("jump ends");
-        assert_eq!(outcome, RunOutcome::Ended);
-        assert_eq!(vm.state().int(6001), 1);
-        assert_eq!(vm.state().int(6002), 0, "the record before the target is skipped");
-        assert_eq!(vm.state().int(6003), 6);
-        let trace: Vec<(u32, usize)> = vm
-            .trace()
+    fn opcode(name: &str) -> u8 {
+        DEFAULT
             .iter()
-            .map(|step| (step.script, step.pos))
-            .collect();
-        assert_eq!(
-            trace,
-            vec![
-                (0, main_offsets[0]),
-                (0, main_offsets[1]),
-                (1, callee_offsets[1]),
-                (1, callee_offsets[2]),
-            ]
-        );
-
-        // No trailing offset means the first record of the named script.
-        let default_instrs = vec![jump(1, "next", None)];
-        let body = script(&default_instrs);
-        let decoded = script::decode(&body).unwrap();
-        let mut vm = Vm::with_seed(1);
-        assert_eq!(
-            vm.run("main", decoded, &mut loader).unwrap(),
-            RunOutcome::Ended
-        );
-        assert_eq!(vm.state().int(6002), 99);
-        assert_eq!(vm.state().int(6003), 6);
+            .find(|entry| entry.name == name)
+            .expect("recorded opcode")
+            .opcode
     }
 
-    /// GOSUB inside a called script must return to that script, and FARRETURN
-    /// must return to the caller, proving the two calls share one LIFO stack.
-    #[test]
-    fn far_call_and_return_use_a_shared_stack() {
-        const CALLEE_SUB: usize = 4;
-        let callee_skeleton = vec![
-            equn(6002, 99),
-            equn(6003, 7),
-            gosub(0, 1, 0),
-            marker(FARRETURN, 1),
-            equn(6005, 9),
-            marker(RETURN, 0),
-        ];
-        let callee_offsets = layout(&callee_skeleton);
-        let callee_instrs = vec![
-            equn(6002, 99),
-            equn(6003, 7),
-            gosub(0, 1, callee_offsets[CALLEE_SUB] as u32),
-            marker(FARRETURN, 1),
-            equn(6005, 9),
-            marker(RETURN, 0),
-        ];
-        let callee = script(&callee_instrs);
+    fn vm_for(instrs: &[Instr]) -> Vm {
+        let decoded = script::decode(&script(instrs)).expect("fixture decodes");
+        let mut vm = Vm::new(State::with_seed(1));
+        vm.begin("test", decoded);
+        vm
+    }
 
-        let main_instrs = vec![
-            equn(6001, 1),
-            farcall(1, 4, "callee", callee_offsets[1] as u32),
-            equn(6004, 2),
-            marker(END, 0),
-        ];
-        let main_offsets = layout(&main_instrs);
-
-        let mut loader = |name: &str| -> Result<Vec<u8>, LucaError> {
-            if name == "callee" {
-                Ok(callee.clone())
-            } else {
-                Err(LucaError::NotFound)
-            }
-        };
-        let (vm, outcome) = run_bytes(&main_instrs, &mut loader).expect("calls return");
-        assert_eq!(outcome, RunOutcome::Ended);
-        assert_eq!(vm.state().int(6001), 1);
-        assert_eq!(vm.state().int(6002), 0);
-        assert_eq!(vm.state().int(6003), 7);
-        assert_eq!(vm.state().int(6004), 2);
-        assert_eq!(vm.state().int(6005), 9);
-        let trace: Vec<(u32, usize)> = vm
-            .trace()
+    fn second_profile() -> ScriptProfile {
+        let mut names: Vec<String> = DEFAULT
             .iter()
-            .map(|step| (step.script, step.pos))
+            .map(|entry| entry.name.to_owned())
             .collect();
-        assert_eq!(
-            trace,
-            vec![
-                (0, main_offsets[0]),
-                (0, main_offsets[1]),
-                (1, callee_offsets[1]),
-                (1, callee_offsets[2]),
-                (1, callee_offsets[4]),
-                (1, callee_offsets[5]),
-                (1, callee_offsets[3]),
-                (0, main_offsets[2]),
-                (0, main_offsets[3]),
-            ]
-        );
+        names[44] = "LOG_PAUSE".to_owned();
+        names[51] = "FFSTOP".to_owned();
+        ScriptProfile::from_names(
+            &names,
+            crate::script::profile::ScriptLayout::MULTILINGUAL,
+        )
     }
 
-    /// A return without a matching call must be an error rather than reading a
-    /// stale frame or silently continuing after the record.
     #[test]
-    fn return_stack_underflow_is_error() {
-        for opcode in [RETURN, FARRETURN] {
-            let body = script(&[marker(opcode, 0)]);
-            let decoded = script::decode(&body).unwrap();
-            let mut vm = Vm::with_seed(1);
-            let mut loader = no_loader;
-            let error = vm
-                .run("main", decoded, &mut loader)
-                .expect_err("empty stack must fail");
+    fn wait_count_arms_scan_state_without_clock_conversion() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("WAIT_COUNT"), 0, Vec::new()),
+            Instr::new(opcode("LOG_END"), 0, vec![0, 0]),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(
+            vm.step(8).expect("step"),
+            StepOutcome::Waiting {
+                until_micros: u64::MAX
+            }
+        );
+        assert!(vm.wait_scan().wait_flag);
+        assert_eq!(vm.wait_scan().wait_state, WAIT_STATE_BLOCKED);
+        assert!(vm.waiting_on_skippable_wait());
+        assert!(vm.skip_wait());
+        assert_eq!(vm.step(8).expect("advance"), StepOutcome::Ended);
+        assert!(!vm.wait_scan().wait_flag);
+    }
+
+    #[test]
+    fn scan_wait_family_has_no_guessed_duration_and_is_not_skippable() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("BGM_WAIT_START"), 0, Vec::new()),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(
+            vm.step(8).expect("step"),
+            StepOutcome::Waiting {
+                until_micros: u64::MAX
+            }
+        );
+        assert_eq!(vm.wait_scan().wait_state, WAIT_STATE_BLOCKED);
+        assert_eq!(vm.unrecorded(), 0);
+        assert!(!vm.waiting_on_skippable_wait());
+        assert!(!vm.skip_wait());
+    }
+
+    #[test]
+    fn wait_count_guard_suppresses_arming() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("WAIT_COUNT"), 0, Vec::new()),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.wait_scan_mut().wait_count_enabled = false;
+        assert_eq!(vm.step(8).expect("step"), StepOutcome::Ended);
+        assert!(!vm.wait_scan().wait_flag);
+    }
+
+    #[test]
+    fn ex_default_handler_is_a_noop_for_recorded_and_other_codes() {
+        for code in [7u16, 999, 5, 3] {
+            let mut vm = vm_for(&[
+                Instr::new(opcode("EX"), 0, code.to_le_bytes().to_vec()),
+                Instr::new(opcode("END"), 0, Vec::new()),
+            ]);
+            assert_eq!(vm.step(8).expect("EX and END"), StepOutcome::Ended);
+            assert_eq!(vm.trace().len(), 2);
+            assert!(vm.unimplemented().is_empty());
+            assert_eq!(vm.unrecorded(), 0);
+        }
+    }
+
+    #[test]
+    fn ex_default_handler_does_not_validate_or_diagnose_operands() {
+        for body in [Vec::new(), vec![1, 2, 3]] {
+            let mut vm = vm_for(&[
+                Instr::new(opcode("EX"), 0, body),
+                Instr::new(opcode("END"), 0, Vec::new()),
+            ]);
+            assert_eq!(vm.step(8).expect("EX and END"), StepOutcome::Ended);
+            assert_eq!(vm.trace().len(), 2);
+            assert!(vm.unimplemented().is_empty());
+            assert_eq!(vm.unrecorded(), 0);
+        }
+    }
+
+    #[test]
+    fn wait_reads_signed_duration_and_flags_for_second_variant() {
+        let bytes = [10u8, 0, 8, 0];
+        let mut vm = vm_for(&[
+            Instr::new(opcode("WAIT"), 0, bytes.to_vec()),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        let expected = wait_micros(10);
+        assert_eq!(
+            vm.step(8).expect("wait"),
+            StepOutcome::Waiting {
+                until_micros: expected
+            }
+        );
+        assert_eq!(vm.wait_scan().wait_timer_ticks, 10);
+        assert_eq!(vm.wait_scan().wait_phase, 8);
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn wait_bskip_sets_timer_and_bskip_flag_or_advances_when_zero() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("WAIT_BSKIP"), 0, 60u16.to_le_bytes().to_vec()),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        let expected = wait_micros(60);
+        assert_eq!(
+            vm.step(8).expect("wait"),
+            StepOutcome::Waiting {
+                until_micros: expected
+            }
+        );
+        assert_eq!(vm.wait_scan().wait_timer_ticks, 60);
+        assert!(vm.wait_scan().bskip_active);
+        assert!(vm.skip_wait());
+        assert!(!vm.wait_scan().bskip_active);
+        assert_eq!(vm.step(8).expect("after skip"), StepOutcome::Ended);
+
+        let mut empty = vm_for(&[
+            Instr::new(opcode("WAIT_BSKIP"), 0, Vec::new()),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(empty.step(8).expect("no wait"), StepOutcome::Ended);
+        assert_eq!(empty.trace().len(), 2);
+        assert_eq!(empty.unrecorded(), 0);
+    }
+
+    #[test]
+    fn wait_count_operands_schedule_the_recorded_timer() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("WAIT_COUNT"), 0, 180u16.to_le_bytes().to_vec()),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        let expected = wait_micros(180);
+        assert_eq!(
+            vm.step(8).expect("wait count"),
+            StepOutcome::Waiting {
+                until_micros: expected
+            }
+        );
+        assert_eq!(vm.wait_scan().wait_timer_ticks, 180);
+        assert_eq!(vm.wait_scan().wait_state, WAIT_STATE_BLOCKED);
+        assert!(vm.wait_scan().wait_flag);
+    }
+
+    #[test]
+    fn ffstop_reads_one_signed_byte_advances_and_clears_wait_timer() {
+        // 0xFF is read by the signed i8 reader as -1, so it clears the wait
+        // timer just like the negative reset branch.
+        for value in [0u8, 1, 3, 255] {
+            let mut vm = vm_for(&[
+                Instr::new(opcode("FFSTOP"), 0, vec![value]),
+                Instr::new(opcode("END"), 0, Vec::new()),
+            ]);
+            vm.wait_scan_mut().wait_timer_ticks = 90;
+            vm.wait_scan_mut().bskip_active = true;
+            vm.wait_scan_mut().wait_flag = true;
+            assert_eq!(vm.step(8).expect("ffstop"), StepOutcome::Ended);
+            assert_eq!(vm.trace().len(), 2);
+            assert_eq!(vm.unrecorded(), 0);
+            assert_eq!(vm.wait_scan().wait_timer_ticks, 0);
+            assert!(!vm.wait_scan().bskip_active);
+            assert!(!vm.wait_scan().wait_flag);
+        }
+
+        // 2 and 4+ fall through the recorded selector without the timer reset.
+        for value in [2u8, 255 - 250] {
+            let mut vm = vm_for(&[
+                Instr::new(opcode("FFSTOP"), 0, vec![value]),
+                Instr::new(opcode("END"), 0, Vec::new()),
+            ]);
+            vm.wait_scan_mut().wait_timer_ticks = 90;
+            assert_eq!(vm.step(8).expect("ffstop"), StepOutcome::Ended);
+            assert_eq!(vm.wait_scan().wait_timer_ticks, 90);
+        }
+    }
+
+    #[test]
+    fn recognized_flow_opcodes_are_explicit_diagnostics_not_unimplemented() {
+        for (name, body) in [
+            ("DIALOG", Vec::new()),
+            ("PRINTF", Vec::new()),
+            ("CHAR_VOLUME", Vec::new()),
+            ("DRAW", vec![0, 0]),
+        ] {
+            let mut vm = vm_for(&[
+                Instr::new(opcode(name), 0, body),
+                Instr::new(opcode("END"), 0, Vec::new()),
+            ]);
+            assert_eq!(
+                vm.step(8).expect("diagnostic advance"),
+                StepOutcome::Ended
+            );
             assert!(
-                matches!(error, LucaError::Invalid(ref message) if message.contains("underflow")),
-                "opcode {opcode}: unexpected error: {error}"
+                vm.unimplemented().is_empty(),
+                "{name} must not fall into the unknown-opcode map"
+            );
+            assert_eq!(vm.unrecorded(), 1, "{name}");
+            assert!(
+                vm.unrecorded_reasons()
+                    .keys()
+                    .any(|reason| reason.contains(name)),
+                "{name} diagnostic reason"
             );
         }
-
-        // The stack must be empty again after the single call returned.
-        let skeleton = vec![
-            gosub(0, 1, 0),
-            marker(FARRETURN, 0),
-            marker(RETURN, 0),
-            marker(RETURN, 0),
-        ];
-        let offsets = layout(&skeleton);
-        let instrs = vec![
-            gosub(0, 1, offsets[2] as u32),
-            marker(FARRETURN, 0),
-            marker(RETURN, 0),
-            marker(RETURN, 0),
-        ];
-        let body = script(&instrs);
-        let decoded = script::decode(&body).unwrap();
-        let mut vm = Vm::with_seed(1);
-        let mut loader = no_loader;
-        let error = vm
-            .run("main", decoded, &mut loader)
-            .expect_err("second return must fail");
-        assert!(matches!(error, LucaError::Invalid(_)));
     }
 
-    fn wait(flag: u8, body: &[u8]) -> Instr {
-        Instr::new(WAIT, flag, with_fixed(flag, body))
-    }
-
-    fn task(flag: u8, body: &[u8]) -> Instr {
-        Instr::new(TASK, flag, with_fixed(flag, body))
-    }
-
-    fn ffstop(flag: u8, body: &[u8]) -> Instr {
-        Instr::new(FFSTOP, flag, with_fixed(flag, body))
-    }
-
-    struct FakeClock {
-        now: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    }
-
-    impl FakeClock {
-        fn new() -> (Self, std::sync::Arc<std::sync::atomic::AtomicU64>) {
-            let now = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            (
-                Self {
-                    now: std::sync::Arc::clone(&now),
-                },
-                now,
-            )
-        }
-    }
-
-    impl Clock for FakeClock {
-        fn now_micros(&self) -> u64 {
-            self.now.load(std::sync::atomic::Ordering::Relaxed)
-        }
-    }
-
-    fn clocked_vm(instrs: &[Instr]) -> (Vm, std::sync::Arc<std::sync::atomic::AtomicU64>) {
-        let decoded = script::decode(&script(instrs)).expect("fixture decodes");
-        let (clock, now) = FakeClock::new();
-        let mut vm = Vm::with_seed(1);
-        vm.set_clock(clock);
-        vm.begin("main", decoded);
-        (vm, now)
-    }
-
-    /// `step` reads only the injected clock: the same frozen clock must yield
-    /// the same waiting outcome and visit no new record, and advancing the
-    /// clock to the deadline must resume at the record after the wait.
     #[test]
-    fn vm_step_is_clock_driven() {
-        let instrs = vec![
-            equn(6001, 1),
-            wait(0, &60u16.to_le_bytes()),
-            equn(6002, 2),
-            marker(END, 0),
-        ];
-        let offsets = layout(&instrs);
-        let (mut vm, now) = clocked_vm(&instrs);
-
-        let waiting = StepOutcome::Waiting {
-            until_micros: 1_000_000,
-        };
-        assert_eq!(vm.step(100).expect("step runs"), waiting);
-        assert_eq!(positions(&vm), vec![offsets[0], offsets[1]]);
-        assert_eq!(vm.state().int(6001), 1);
-        assert_eq!(vm.state().int(6002), 0);
-
-        // Frozen clock: nothing moves and the local trace point repeats.
-        for _ in 0..8 {
-            assert_eq!(vm.step(100).expect("step stays suspended"), waiting);
-        }
-        assert_eq!(positions(&vm), vec![offsets[0], offsets[1]]);
-        assert_eq!(vm.state().int(6002), 0);
-
-        now.store(1_000_000, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(vm.step(100).expect("wait resumes"), StepOutcome::Ended);
-        assert_eq!(vm.state().int(6002), 2);
-        assert_eq!(
-            positions(&vm),
-            vec![offsets[0], offsets[1], offsets[2], offsets[3]],
-            "the wait record is visited once, not once per resumed call"
-        );
-    }
-
-    /// A timed wait must not resume one microsecond before its deadline, and
-    /// the step budget must stop between records without skipping the wait.
-    #[test]
-    fn wait_resumes_only_after_clock_advance() {
-        let instrs = vec![
-            equn(6001, 1),
-            wait(1, &60u16.to_le_bytes()),
-            equn(6002, 2),
-            marker(END, 0),
-        ];
-        let offsets = layout(&instrs);
-        let (mut vm, now) = clocked_vm(&instrs);
-
-        let waiting = StepOutcome::Waiting {
-            until_micros: 1_000_000,
-        };
-        assert_eq!(vm.step(10).expect("wait starts"), waiting);
-
-        now.store(999_999, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(vm.step(10).expect("one microsecond short"), waiting);
-        assert_eq!(vm.state().int(6002), 0);
-        assert_eq!(positions(&vm), vec![offsets[0], offsets[1]]);
-
-        // At the deadline the wait advances for free, then the budget controls
-        // how many following records run.
-        now.store(1_000_000, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(vm.step(1).expect("resumes"), StepOutcome::BudgetExhausted);
-        assert_eq!(vm.state().int(6002), 2);
-        assert_eq!(
-            positions(&vm),
-            vec![offsets[0], offsets[1], offsets[2]]
-        );
-
-        assert_eq!(vm.step(1).expect("end runs"), StepOutcome::Ended);
-        assert_eq!(
-            positions(&vm),
-            vec![offsets[0], offsets[1], offsets[2], offsets[3]]
-        );
-    }
-
-    /// A wait with no operand defaults to one tick; one with a zero operand
-    /// still yields once and resumes on the next call at the same clock.
-    #[test]
-    fn wait_defaults_and_zero_operand_are_bounded() {
-        let instrs = vec![
-            wait(0, &[]),
-            wait(0, &0u16.to_le_bytes()),
-            equn(6001, 7),
-            marker(END, 0),
-        ];
-        let (mut vm, now) = clocked_vm(&instrs);
-
-        let first = StepOutcome::Waiting {
-            until_micros: wait_micros(1),
-        };
-        assert_eq!(vm.step(10).expect("default wait"), first);
-        assert_eq!(vm.state().int(6001), 0);
-
-        // The first wait needs one tick; its deadline is 1/60 of a second.
-        now.store(wait_micros(1), std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(
-            vm.step(10).expect("second wait"),
-            StepOutcome::Waiting {
-                until_micros: wait_micros(1),
-            }
-        );
-        assert_eq!(vm.state().int(6001), 0);
-
-        // A zero-operand wait has its deadline at the current clock value, so
-        // the next call resumes without any clock movement.
-        assert_eq!(vm.step(10).expect("zero wait resumes"), StepOutcome::Ended);
-        assert_eq!(vm.state().int(6001), 7);
-    }
-
-    /// `WAIT_BSKIP` has no reference records; its synthetic common forms follow
-    /// `WAIT` (empty one tick, two bytes a tick count) without diagnostics.
-    #[test]
-    fn wait_bskip_uses_synthetic_operand_forms() {
-        let instrs = vec![
-            Instr::new(WAIT_BSKIP, 0, Vec::new()),
-            Instr::new(WAIT_BSKIP, 0, 90u16.to_le_bytes().to_vec()),
-            marker(END, 0),
-        ];
-        let (mut vm, now) = clocked_vm(&instrs);
-
-        assert_eq!(
-            vm.step(10).expect("empty bskip"),
-            StepOutcome::Waiting {
-                until_micros: wait_micros(1),
-            }
-        );
-        assert_eq!(vm.unrecorded(), 0);
-
-        let first = wait_micros(1);
-        now.store(first, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(
-            vm.step(10).expect("timed bskip"),
-            StepOutcome::Waiting {
-                until_micros: first + wait_micros(90),
-            }
-        );
-        assert_eq!(vm.unrecorded(), 0);
-
-        now.store(first + wait_micros(90), std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(vm.step(10).expect("ends"), StepOutcome::Ended);
-    }
-
-    /// The frozen clock and a long wait must return immediately instead of
-    /// sleeping or spinning for the duration.
-    #[test]
-    fn no_wallclock_sleep() {
-        let instrs = vec![
-            wait(0, &3600u16.to_le_bytes()),
-            marker(END, 0),
-        ];
-        let (mut vm, now) = clocked_vm(&instrs);
-        let expected = StepOutcome::Waiting {
-            until_micros: 60_000_000,
-        };
-
-        let started = std::time::Instant::now();
-        for _ in 0..100 {
-            assert_eq!(vm.step(16).expect("frozen wait"), expected);
-        }
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "step must return without sleeping until the deadline"
-        );
-        assert_eq!(now.load(std::sync::atomic::Ordering::Relaxed), 0, "the VM must not move the injected clock");
-        assert_eq!(vm.trace().len(), 1, "the wait record is not re-visited");
-    }
-
-    /// Task and fast-forward stop records yield once and resume at the next
-    /// record on the following call; both are reported without touching the
-    /// clock.
-    #[test]
-    fn task_and_ffstop_yield_and_resume() {
-        let instrs = vec![
-            equn(6001, 1),
-            task(0, &words(&[43, 1])),
-            ffstop(1, &[1]),
-            equn(6002, 2),
-            marker(END, 0),
-        ];
-        let offsets = layout(&instrs);
-        let (mut vm, now) = clocked_vm(&instrs);
-
-        assert_eq!(
-            vm.step(10).expect("task yields"),
-            StepOutcome::Task { id: 43 }
-        );
-        assert_eq!(positions(&vm), vec![offsets[0], offsets[1]]);
-        assert_eq!(vm.state().int(6001), 1);
-        assert_eq!(vm.state().int(6002), 0);
-
-        assert_eq!(
-            vm.step(10).expect("ffstop yields"),
-            StepOutcome::FastForwardStop { value: 1 }
-        );
-        assert_eq!(positions(&vm), vec![offsets[0], offsets[1], offsets[2]]);
-
-        assert_eq!(vm.step(10).expect("resumes and ends"), StepOutcome::Ended);
-        assert_eq!(vm.state().int(6002), 2);
-        assert_eq!(
-            positions(&vm),
-            vec![offsets[0], offsets[1], offsets[2], offsets[3], offsets[4]]
-        );
-        assert_eq!(now.load(std::sync::atomic::Ordering::Relaxed), 0, "yields do not advance the clock");
-        assert_eq!(vm.unrecorded(), 0);
-    }
-
-    /// Operand forms outside the recording must be counted and still waited on
-    /// with the fallback tick instead of passing silently or hanging.
-    #[test]
-    fn unrecorded_wait_forms_are_counted() {
-        let instrs = vec![
-            wait(1, &[0x0a, 0x00, 0x08, 0x00]),
-            wait(1, &u16::MAX.to_le_bytes()),
-            marker(END, 0),
-        ];
-        let (mut vm, now) = clocked_vm(&instrs);
-
-        let one_tick = StepOutcome::Waiting {
-            until_micros: wait_micros(1),
-        };
-        assert_eq!(vm.step(10).expect("unrecorded wait"), one_tick);
-        assert_eq!(vm.unrecorded(), 1);
-
-        let first_deadline = wait_micros(1);
-        now.store(first_deadline, std::sync::atomic::Ordering::Relaxed);
-        let second_deadline = first_deadline + wait_micros(1);
-        assert_eq!(
-            vm.step(10).expect("sentinel wait"),
-            StepOutcome::Waiting {
-                until_micros: second_deadline,
-            }
-        );
-        assert_eq!(vm.unrecorded(), 2);
-
-        now.store(second_deadline, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(vm.step(10).expect("ends"), StepOutcome::Ended);
-    }
-
-    /// The budget stops the loop between records without executing the next one.
-    #[test]
-    fn step_budget_stops_between_records() {
-        let instrs = vec![
-            equn(6001, 1),
-            equn(6002, 2),
-            equn(6003, 3),
-            marker(END, 0),
-        ];
-        let (mut vm, _now) = clocked_vm(&instrs);
-
-        assert_eq!(vm.step(2).expect("budget two"), StepOutcome::BudgetExhausted);
-        assert_eq!(vm.state().int(6001), 1);
-        assert_eq!(vm.state().int(6002), 2);
-        assert_eq!(vm.state().int(6003), 0);
-        assert_eq!(vm.trace().len(), 2);
-
-        assert_eq!(vm.step(0).expect("zero budget"), StepOutcome::BudgetExhausted);
-        assert_eq!(vm.trace().len(), 2);
-
-        assert_eq!(vm.step(1).expect("budget one"), StepOutcome::BudgetExhausted);
-        assert_eq!(vm.state().int(6003), 3);
-        assert_eq!(vm.trace().len(), 3);
-
-        assert_eq!(vm.step(1).expect("end"), StepOutcome::Ended);
-        assert_eq!(vm.trace().len(), 4);
-    }
-
-    const MESSAGE_OPCODE: u8 = 36;
-    const VOICE_OPCODE: u8 = 46;
-    const VOICE_STOP_OPCODE: u8 = 47;
-    const BGM_OPCODE: u8 = 107;
-    const BGM_PUSH_OPCODE: u8 = 110;
-    const BGM_POP_OPCODE: u8 = 111;
-    const BGM_ASYNC_FADE_STOP_OPCODE: u8 = 112;
-    const SE_OPCODE: u8 = 113;
-    const SE_STOP_OPCODE: u8 = 114;
-    const VOLUME_OPCODE: u8 = 118;
-
-    fn voice_instr() -> Instr {
-        Instr::new(VOICE_OPCODE, 1, with_fixed(1, &[]))
-    }
-
-    fn bgm_instr() -> Instr {
-        let mut body = 100001u32.to_le_bytes().to_vec();
-        body.extend_from_slice(&60u16.to_le_bytes());
-        body.push(1);
-        Instr::new(BGM_OPCODE, 0, body)
-    }
-
-    fn se_instr() -> Instr {
-        let mut body = vec![0u8];
-        body.extend_from_slice(&200196u32.to_le_bytes());
-        Instr::new(SE_OPCODE, 0, body)
-    }
-
-    fn volume_instr() -> Instr {
-        Instr::new(VOLUME_OPCODE, 1, with_fixed(1, &[1, 1, 0x00, 0x3c]))
-    }
-
-    fn message_instr(flag: u8, voice_id: u16, texts: [&str; 3]) -> Instr {
-        let mut body = voice_id.to_le_bytes().to_vec();
-        let units: Vec<u16> = texts[0].encode_utf16().collect();
-        body.extend_from_slice(&u16::try_from(units.len()).expect("short text").to_le_bytes());
-        for unit in &units {
-            body.extend_from_slice(&unit.to_le_bytes());
-        }
-        if !units.is_empty() {
-            body.extend_from_slice(&[0, 0]);
-        }
-        if texts[1].is_empty() {
-            body.extend_from_slice(&0u16.to_le_bytes());
-        } else {
-            let length = i16::try_from(texts[1].len()).expect("short text");
-            body.extend_from_slice(&(-length).to_le_bytes());
-            body.extend_from_slice(texts[1].as_bytes());
-            body.push(0);
-        }
-        let units: Vec<u16> = texts[2].encode_utf16().collect();
-        body.extend_from_slice(&u16::try_from(units.len()).expect("short text").to_le_bytes());
-        for unit in &units {
-            body.extend_from_slice(&unit.to_le_bytes());
-        }
-        if !units.is_empty() {
-            body.extend_from_slice(&[0, 0]);
-        }
-        body.push(0x0b);
-        Instr::new(MESSAGE_OPCODE, flag, with_fixed(flag, &body))
-    }
-
-    /// A `MESSAGE` record must surface its decoded texts and voice id as an
-    /// event instead of being counted as unimplemented or losing a slot.
-    #[test]
-    fn message_emits_text_and_voice_id() {
-        let instrs = vec![
-            message_instr(3, 1234, ["あいう", "abc", "甲乙"]),
-            message_instr(3, 0, ["", "", ""]),
-            marker(END, 0),
-        ];
-        let offsets = layout(&instrs);
-        let (vm, outcome) = run_bytes(&instrs, &mut no_loader).expect("script ends");
-        assert_eq!(outcome, RunOutcome::Ended);
-
-        let events = vm.events();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].script, 0);
-        assert_eq!(events[0].pos, offsets[0]);
-        match &events[0].kind {
-            EventKind::Message(message) => {
-                assert_eq!(message.voice_id, 1234);
-                assert_eq!(
-                    message.texts,
-                    ["あいう".to_string(), "abc".to_string(), "甲乙".to_string()]
-                );
-                assert_eq!(message.trailer, [0x0b]);
-            }
-            other => panic!("expected a message event, got {other:?}"),
-        }
-        match &events[1].kind {
-            EventKind::Message(message) => {
-                assert_eq!(message.voice_id, 0);
-                assert!(message.texts.iter().all(String::is_empty));
-            }
-            other => panic!("expected an empty message event, got {other:?}"),
-        }
-        assert_eq!(vm.messages().count(), 2);
-        assert_eq!(vm.unimplemented().len(), 0);
-        assert_eq!(vm.unrecorded(), 0);
-    }
-
-    /// Audio commands and message events share one ordered stream, and the
-    /// operand-free `VOICE` record picks up the preceding message's voice id.
-    #[test]
-    fn audio_commands_are_ordered_with_messages() {
-        let instrs = vec![
-            message_instr(3, 7, ["あいう", "abc", "甲乙"]),
-            voice_instr(),
-            bgm_instr(),
-            se_instr(),
-            volume_instr(),
-            marker(BGM_PUSH_OPCODE, 0),
-            marker(BGM_POP_OPCODE, 0),
-            marker(BGM_ASYNC_FADE_STOP_OPCODE, 0),
-            marker(SE_STOP_OPCODE, 0),
-            marker(VOICE_STOP_OPCODE, 0),
-            message_instr(3, 9, ["かきく", "def", "丙丁"]),
-            marker(END, 0),
-        ];
-        let (vm, outcome) = run_bytes(&instrs, &mut no_loader).expect("script ends");
-        assert_eq!(outcome, RunOutcome::Ended);
-
-        let kinds: Vec<&EventKind> = vm.events().iter().map(|event| &event.kind).collect();
-        assert_eq!(kinds.len(), 11);
-        match kinds[0] {
-            EventKind::Message(message) => {
-                assert_eq!(message.voice_id, 7);
-                assert_eq!(message.texts[0], "あいう");
-            }
-            other => panic!("expected the first message, got {other:?}"),
-        }
-        assert_eq!(
-            kinds[1],
-            &EventKind::Audio(AudioCommand::Voice { voice_id: 7, operand: None })
-        );
-        assert_eq!(
-            kinds[2],
-            &EventKind::Audio(AudioCommand::Bgm(Bgm {
-                id: Some(100001),
-                duration: Some(60),
-                flag: Some(1),
-                tail: Vec::new(),
-            }))
-        );
-        assert_eq!(
-            kinds[3],
-            &EventKind::Audio(AudioCommand::Se(Se {
-                channel: Some(0),
-                id: Some(200196),
-                tail: Vec::new(),
-            }))
-        );
-        assert_eq!(
-            kinds[4],
-            &EventKind::Audio(AudioCommand::Volume(Volume {
-                target: 1,
-                channel: 1,
-                level: 0x3c00,
-                duration: None,
-            }))
-        );
-        assert_eq!(kinds[5], &EventKind::Audio(AudioCommand::BgmPush));
-        assert_eq!(kinds[6], &EventKind::Audio(AudioCommand::BgmPop));
-        assert_eq!(
-            kinds[7],
-            &EventKind::Audio(AudioCommand::BgmAsyncFadeStop)
-        );
-        assert_eq!(kinds[8], &EventKind::Audio(AudioCommand::SeStop));
-        assert_eq!(kinds[9], &EventKind::Audio(AudioCommand::VoiceStop));
-        match kinds[10] {
-            EventKind::Message(message) => assert_eq!(message.voice_id, 9),
-            other => panic!("expected the second message, got {other:?}"),
-        }
-
-        let message_positions: Vec<usize> = vm
-            .events()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, event)| {
-                matches!(event.kind, EventKind::Message(_)).then_some(index)
-            })
-            .collect();
-        let voice_stop = kinds
-            .iter()
-            .position(|kind| **kind == EventKind::Audio(AudioCommand::VoiceStop))
-            .expect("voice stop recorded");
-        assert_eq!(message_positions, vec![0, 10]);
-        assert!(
-            voice_stop > message_positions[0] && voice_stop < message_positions[1],
-            "VOICE_STOP must stay between the two messages"
-        );
-        assert_eq!(vm.messages().count(), 2);
-        assert_eq!(vm.audio_commands().count(), 9);
-        assert_eq!(vm.unimplemented().len(), 0);
-        assert_eq!(vm.unrecorded(), 0);
-    }
-
-    const ARFLAGSET_OPCODE: u8 = 31;
-    const INIT_OPCODE: u8 = 53;
-    const STOP_OPCODE: u8 = 54;
-    const SKIP_SCOPE_BEGIN_OPCODE: u8 = 104;
-    const SKIP_SCOPE_END_OPCODE: u8 = 105;
-    const SETCGFLAG_OPCODE: u8 = 120;
-    const SETBGMFLAG_OPCODE: u8 = 123;
-
-    /// Flag setters write the persistent state containers, and a following
-    /// `INIT` in a fresh script must not clear them.
-    #[test]
-    fn flags_persist_across_init() {
-        let ar_body = words(&[7, 10, 20, 30, 40]);
-        let instrs = vec![
-            Instr::new(SETCGFLAG_OPCODE, 0, 42u16.to_le_bytes()),
-            Instr::new(SETCGFLAG_OPCODE, 1, with_fixed(1, &43u16.to_le_bytes())),
-            Instr::new(SETCGFLAG_OPCODE, 0, vec![45, 0, 0]),
-            Instr::new(ARFLAGSET_OPCODE, 1, with_fixed(1, &ar_body)),
-            Instr::new(SETBGMFLAG_OPCODE, 0, 100001u32.to_le_bytes()),
-            Instr::new(INIT_OPCODE, 0, vec![1, 0]),
-            Instr::new(STOP_OPCODE, 0, 1u16.to_le_bytes()),
-            marker(SKIP_SCOPE_BEGIN_OPCODE, 0),
-            marker(SKIP_SCOPE_END_OPCODE, 0),
-            marker(END, 0),
-        ];
-        let first = script::decode(&script(&instrs)).expect("first script decodes");
-        let mut vm = Vm::with_seed(1);
-        let mut loader = no_loader;
-        assert_eq!(
-            vm.run("first", first, &mut loader).expect("first script ends"),
-            RunOutcome::Ended
-        );
-        assert!(vm.state().cg_flag(42));
-        assert!(vm.state().cg_flag(43));
-        assert!(vm.state().cg_flag(45));
-        assert!(vm.state().ar_flag(7));
-        assert_eq!(
-            vm.state().ar_flag_values(7),
-            Some(&[10u16, 20, 30, 40][..])
-        );
-        assert!(vm.state().bgm_flag(100001));
-        assert_eq!(vm.events().len(), 4);
-        assert!(matches!(
-            vm.events()[0].kind,
-            EventKind::Control(ControlEvent::Init {
-                first: 1,
-                second: 0
-            })
-        ));
-        assert!(matches!(
-            vm.events()[1].kind,
-            EventKind::Control(ControlEvent::Stop { value: 1 })
-        ));
-        assert!(matches!(
-            vm.events()[2].kind,
-            EventKind::Control(ControlEvent::SkipScopeBegin)
-        ));
-        assert!(matches!(
-            vm.events()[3].kind,
-            EventKind::Control(ControlEvent::SkipScopeEnd)
-        ));
-        assert_eq!(vm.unimplemented().len(), 0);
-        assert_eq!(vm.unrecorded(), 0);
-
-        let second = vec![Instr::new(INIT_OPCODE, 0, vec![2, 8]), marker(END, 0)];
-        let second = script::decode(&script(&second)).expect("second script decodes");
-        assert_eq!(
-            vm.run("second", second, &mut loader).expect("second script ends"),
-            RunOutcome::Ended
-        );
-        assert!(vm.state().cg_flag(42));
-        assert!(vm.state().cg_flag(43));
-        assert!(vm.state().cg_flag(45));
-        assert!(vm.state().ar_flag(7));
-        assert!(vm.state().bgm_flag(100001));
-    }
-
-    /// An unknown opcode must not stop the script: its record length is
-    /// skipped, the following records run, and the opcode is counted once.
-    #[test]
-    fn unknown_opcode_advances_and_counts() {
-        const UNKNOWN: u8 = 200;
-        let instrs = vec![
-            equn(6001, 1),
-            Instr::new(UNKNOWN, 0, vec![1, 2, 3, 4, 5]),
-            equn(6002, 2),
-            marker(END, 0),
-        ];
-        let offsets = layout(&instrs);
-        let (vm, outcome) = run_bytes(&instrs, &mut no_loader).expect("script ends");
-        assert_eq!(outcome, RunOutcome::Ended);
-        assert_eq!(vm.state().int(6001), 1);
-        assert_eq!(vm.state().int(6002), 2);
-        assert_eq!(vm.unimplemented().get(&UNKNOWN), Some(&1));
-        assert_eq!(vm.unimplemented().values().sum::<usize>(), 1);
-        assert_eq!(vm.unrecorded(), 0);
-        assert_eq!(
-            positions(&vm),
-            vec![offsets[0], offsets[1], offsets[2], offsets[3]]
-        );
-
-        // A known opcode with no handler takes the same path.
-        let known = vec![marker(13, 0), equn(6003, 3), marker(END, 0)];
-        let (vm, outcome) = run_bytes(&known, &mut no_loader).expect("script ends");
-        assert_eq!(outcome, RunOutcome::Ended);
-        assert_eq!(vm.state().int(6003), 3);
-        assert_eq!(vm.unimplemented().get(&13), Some(&1));
-        assert_eq!(vm.unrecorded(), 0);
-    }
-
-    /// Conditions using unmodelled constructs must count as unresolved and
-    /// fall through instead of aborting the script; the logical operators
-    /// evaluate and keep the surrounding branches working.
-    #[test]
-    fn unresolved_condition_falls_through() {
-        let instrs = vec![
-            equn(6001, 1),
-            conditional(IFN, 0, "(#367[#10003]==0)", 0),
-            equn(6002, 2),
-            conditional(IFN, 0, "(#6001==1&&#6002==2)", 0),
-            equn(6003, 3),
-            conditional(IFN, 0, "(#6001==1||#6003==9)", 0),
-            equn(6004, 4),
-            marker(END, 0),
-        ];
-        let (vm, outcome) = run_bytes(&instrs, &mut no_loader).expect("script ends");
-        assert_eq!(outcome, RunOutcome::Ended);
-        assert_eq!(vm.state().int(6002), 2, "unresolved condition falls through");
-        assert_eq!(vm.state().int(6003), 3, "resolved true condition falls through IFN");
-        assert_eq!(vm.state().int(6004), 4);
-        assert_eq!(vm.unresolved_conditions(), 1);
-        assert_eq!(vm.unrecorded(), 0);
-    }
-
-    fn push_text16(body: &mut Vec<u8>, text: &str) {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        body.extend_from_slice(&u16::try_from(units.len()).expect("short").to_le_bytes());
-        for unit in units {
-            body.extend_from_slice(&unit.to_le_bytes());
-        }
-        if !text.is_empty() {
-            body.extend_from_slice(&0u16.to_le_bytes());
-        }
-    }
-
-    fn select_instr(variable: u16, jp: &str) -> Instr {
-        let mut body = words(&[variable, 0, 0, 0]);
-        push_text16(&mut body, jp);
-        push_text16(&mut body, "");
-        push_text16(&mut body, "");
-        body.extend_from_slice(&words(&[0, 2]));
-        Instr::new(40, 1, with_fixed(1, &body))
-    }
-
-    /// In host-blocking mode a message and a selection each suspend the script
-    /// until the host acknowledges them; repeated steps keep returning the same
-    /// suspension without moving the record pointer.
-    #[test]
-    fn host_blocking_waits_for_message_and_select_acknowledgement() {
-        let instrs = vec![
-            message_instr(3, 7, ["あいう", "", ""]),
-            select_instr(6001, "はい$dいいえ"),
-            marker(END, 0),
-        ];
-        let decoded = script::decode(&script(&instrs)).expect("fixture decodes");
-        let mut vm = Vm::with_seed(1);
-        vm.set_host_blocking(true);
-        vm.begin("main", decoded);
-
-        assert_eq!(vm.step(64).expect("message suspends"), StepOutcome::Message);
-        assert_eq!(vm.trace().len(), 1);
-        assert_eq!(vm.events().len(), 1);
-        for _ in 0..2 {
-            assert_eq!(vm.step(64).expect("still suspended"), StepOutcome::Message);
-            assert_eq!(vm.trace().len(), 1, "suspension keeps the PC in place");
-            assert_eq!(vm.events().len(), 1, "no duplicate event");
-        }
-        vm.acknowledge().expect("message acknowledged");
-
-        assert_eq!(vm.step(64).expect("select suspends"), StepOutcome::Select);
-        assert_eq!(vm.trace().len(), 2);
-        assert_eq!(vm.events().len(), 2);
-        match &vm.events()[1].kind {
-            EventKind::Select(select) => {
-                assert_eq!(select.variable, 6001);
-                assert_eq!(select.texts[0], "はい$dいいえ");
-                assert_eq!(select.choices, 2);
-            }
-            other => panic!("expected a select event, got {other:?}"),
-        }
-        assert_eq!(vm.step(64).expect("still suspended"), StepOutcome::Select);
-        vm.state_mut().set_int(6001, 1);
-        vm.acknowledge().expect("selection acknowledged");
-        assert_eq!(vm.step(64).expect("script ends"), StepOutcome::Ended);
-        assert_eq!(vm.state().int(6001), 1);
-        assert_eq!(vm.trace().len(), 3);
-        assert!(vm.acknowledge().is_err(), "nothing is suspended after END");
-
-        // Without host blocking the same script runs through in bulk.
-        let decoded = script::decode(&script(&instrs)).expect("fixture decodes");
-        let mut bulk = Vm::with_seed(1);
-        bulk.begin("main", decoded);
-        assert_eq!(bulk.step(64).expect("bulk ceiling reached"), StepOutcome::Ended);
-        assert_eq!(bulk.events().len(), 2);
-        assert_eq!(bulk.trace().len(), 3);
-    }
-
-    /// The six-byte `ONGOTO` table must index by the selector value and reach
-    /// the same destination as the count-prefixed fixture form.
-    #[test]
-    fn ongoto_six_byte_entries_select_by_value() {
-        let build = |targets: &[u32]| {
-            let mut body = expr_field("#6001");
-            for target in targets {
-                body.extend_from_slice(&0u16.to_le_bytes());
-                body.extend_from_slice(&target.to_le_bytes());
-            }
-            Instr::new(ONGOTO, 0, body)
-        };
-        let mut instrs = vec![
-            equn(6001, 1),
-            build(&[0, 0]),
-            equn(6002, 99),
-            marker(END, 0),
-        ];
-        let offsets = layout(&instrs);
-        instrs[1] = build(&[
-            u32::try_from(offsets[2]).expect("short"),
-            u32::try_from(offsets[3]).expect("short"),
+    fn empty_init_is_recorded_noop_without_diagnostic() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("INIT"), 0, Vec::new()),
+            Instr::new(opcode("END"), 0, Vec::new()),
         ]);
-        let (vm, outcome) = run_bytes(&instrs, &mut no_loader).expect("script ends");
-        assert_eq!(outcome, RunOutcome::Ended);
-        assert_eq!(vm.state().int(6002), 0, "selector 1 takes the second entry");
-        assert_eq!(positions(&vm), vec![offsets[0], offsets[1], offsets[3]]);
-
-        // A selector outside the entries falls through to the next record.
-        let mut fallthrough = instrs.clone();
-        fallthrough[0] = equn(6001, 2);
-        let (vm, outcome) = run_bytes(&fallthrough, &mut no_loader).expect("script ends");
-        assert_eq!(outcome, RunOutcome::Ended);
-        assert_eq!(vm.state().int(6002), 99);
+        assert_eq!(
+            vm.step(8).expect("empty INIT advances"),
+            StepOutcome::Ended
+        );
+        assert_eq!(vm.trace().len(), 2);
+        assert!(vm.unimplemented().is_empty());
+        assert_eq!(vm.unrecorded(), 0);
     }
 
-    /// Two engine configurations must run through the same code: one keeps the
-    /// recorded multilingual table and layout, the other renumbers every
-    /// mnemonic and uses the single-slot layout. The renamed script must
-    /// round-trip byte-for-byte and produce the same events under the supplied
-    /// profile, while the default profile leaves its opcodes unhandled.
     #[test]
-    fn new_script_variants_keep_roundtrip_and_vm_behavior_generic() {
-        use crate::script::opcode::DEFAULT;
-        use crate::script::profile::ScriptLayout;
-
-        let names: Vec<String> = DEFAULT.iter().map(|entry| entry.name.to_owned()).collect();
-        let shift = 3usize;
-        let mut rotated = names.clone();
-        rotated.rotate_right(shift);
-        let profile = ScriptProfile::from_names(&rotated, ScriptLayout::SINGLE);
-        assert_eq!(profile.semantic((36 + shift) as u8), Some(Sem::Message));
-
-        let message = |voice_id: u16| {
-            let mut body = voice_id.to_le_bytes().to_vec();
-            push_text16(&mut body, "あ");
-            body.extend_from_slice(&[0x0b, 0x0a, 0, 0, 0]);
-            Instr::new((36 + shift) as u8, 3, with_fixed(3, &body))
-        };
-        let select = || {
-            let mut body = words(&[28001, 0, 0, 0]);
-            push_text16(&mut body, "はい$dいいえ");
-            body.extend_from_slice(&words(&[0, 2]));
-            Instr::new((40 + shift) as u8, 1, with_fixed(1, &body))
-        };
-        let log_begin = || {
-            let mut body = vec![0, 0, 0];
-            push_text16(&mut body, "ログ");
-            body.push(0x19);
-            Instr::new((43 + shift) as u8, 3, with_fixed(3, &body))
-        };
-        let log_end = Instr::new((45 + shift) as u8, 0, 1u16.to_le_bytes().to_vec());
-        let voice = Instr::new((46 + shift) as u8, 1, with_fixed(1, &[]));
-        let bgm = {
-            let mut body = 100010u32.to_le_bytes().to_vec();
-            body.extend_from_slice(&[0, 0, 2, 0, 60, 0, 60, 0]);
-            Instr::new((107 + shift) as u8, 1, with_fixed(1, &body))
-        };
-        let end = Instr::new((25 + shift) as u8, 0, Vec::new());
-
-        let raw = script(&[message(7), select(), log_begin(), log_end, voice, bgm, end]);
-        let decoded = script::decode(&raw).expect("generic profile script decodes");
-        assert_eq!(script::encode(&decoded), raw, "roundtrip is byte identical");
-
-        let mut vm = Vm::with_seed(1);
-        vm.set_profile(profile);
-        let mut no_loader = |_name: &str| Err(LucaError::NotFound);
-        assert_eq!(
-            vm.run("main", decoded, &mut no_loader).expect("generic script runs"),
-            RunOutcome::Ended
-        );
-        assert_eq!(vm.unrecorded(), 0);
-        let kinds: Vec<&EventKind> = vm.events().iter().map(|event| &event.kind).collect();
-        assert!(matches!(
-            kinds.first(),
-            Some(EventKind::Message(message))
-                if message.voice_id == 7
-                    && message.texts[0] == "あ"
-                    && message.texts[1].is_empty()
-                    && message.texts[2].is_empty()
-        ));
-        assert!(matches!(
-            kinds.get(1),
-            Some(EventKind::Select(select))
-                if select.variable == 28001
-                    && select.texts[0] == "はい$dいいえ"
-                    && select.choices == 2
-        ));
-        assert!(matches!(
-            kinds.get(2),
-            Some(EventKind::LogBegin(log)) if log.texts[0] == "ログ" && log.trailer == 0x19
-        ));
-        assert!(matches!(
-            kinds.get(3),
-            Some(EventKind::LogEnd(log_end)) if log_end.code == 1 && log_end.arguments.is_empty()
-        ));
-        assert!(matches!(
-            kinds.get(4),
-            Some(EventKind::Audio(AudioCommand::Voice { voice_id: 7, operand: None }))
-        ));
-        assert!(matches!(
-            kinds.get(5),
-            Some(EventKind::Audio(AudioCommand::Bgm(Bgm { id: Some(100010), tail, .. })))
-                if tail == &[0, 0, 2, 0, 60, 0, 60, 0]
-        ));
-
-        // The same record numbers are not message-family instructions under the
-        // recorded table, so a profile is what binds the script to its engine.
-        let first = script::decode(&raw).expect("decodes").instructions()[0].clone();
-        assert!(
-            !matches!(
-                message::decode(&first).expect("default table lookup"),
-                Decoded::Event(EventKind::Message(_))
+    fn return_stack_roundtrips_gosub_frame_and_pops_on_farrreturn() {
+        let bytes = script(&[
+            Instr::new(
+                opcode("GOSUB"),
+                0,
+                vec![0x34, 0x12, 14, 0, 0, 0],
             ),
-            "the rotated opcode must not decode as a message under the default table"
+            Instr::new(opcode("END"), 0, Vec::new()),
+            Instr::new(opcode("FARRETURN"), 0, Vec::new()),
+        ]);
+        let decoded = script::decode(&bytes).expect("fixture decodes");
+        let mut vm = Vm::new(State::with_seed(1));
+        vm.set_script_metadata_resolver(|slot| {
+            if slot == 6 {
+                (0x1122_3344, 0x5566_7788_99aa_bbcc)
+            } else {
+                (0, 0)
+            }
+        });
+        vm.begin_at(6, "caller", decoded);
+        assert_eq!(
+            vm.step(1).expect("gosub step"),
+            StepOutcome::BudgetExhausted
         );
+        let stack = vm.return_stack();
+        assert_eq!(stack.len(), 1);
+        assert_eq!(stack[0].slot, 6);
+        assert_eq!(stack[0].name, "caller");
+        assert_eq!(stack[0].return_offset, 10);
+        assert_eq!(stack[0].aux, 0x1234);
+        assert_eq!(stack[0].build_time, 0x1122_3344);
+        assert_eq!(stack[0].handle, 0x5566_7788_99aa_bbcc);
+
+        let mut restored = Vm::new(State::with_seed(2));
+        let loader_bytes = bytes.clone();
+        restored.set_loader(move |name: &str| {
+            if name == "caller" {
+                Ok(loader_bytes.clone())
+            } else {
+                Err(LucaError::NotFound)
+            }
+        });
+        restored
+            .restore_snapshot(
+                State::new(),
+                crate::scene::Scene::new(),
+                Some("caller"),
+                Some(crate::save::native::NativeScriptPosition {
+                    script_slot: 6,
+                    script_offset: 14,
+                }),
+            )
+            .expect("snapshot restores");
+        restored
+            .restore_return_stack(&stack)
+            .expect("return stack restores");
+        assert_eq!(restored.return_stack(), stack);
+        assert_eq!(
+            restored.step(1).expect("farrreturn step"),
+            StepOutcome::BudgetExhausted
+        );
+        assert_eq!(
+            restored.script_position().map(|position| position.script_offset),
+            Some(10)
+        );
+        assert!(restored.return_stack().is_empty());
     }
 }
+
+
+

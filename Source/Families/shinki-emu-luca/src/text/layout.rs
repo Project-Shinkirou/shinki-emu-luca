@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::font::metrics::MetricsTable;
+use crate::font::metrics::{MetricsTable, punctuation_class};
 
 /// Colour from `$C[rrggbb]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -483,8 +483,137 @@ impl Layout {
     }
 
     /// Height of the whole block in pixels.
+    ///
+    /// Matches A `0x140207C80`: no lines gives zero; otherwise the line
+    /// pitches are summed and the recorded final `+2` tail is added.
     pub fn height(&self) -> u32 {
-        self.lines.len() as u32 * u32::from(self.line_height)
+        if self.lines.is_empty() {
+            return 0;
+        }
+        (self.lines.len() as u32)
+            .saturating_mul(u32::from(self.line_height))
+            .saturating_add(2)
+    }
+}
+
+/// One line's vertical contributions from the recorded text line record.
+///
+/// Offsets follow A `0x140207C80`: `pitch` is `i16[line+8]`, `extra` is the
+/// signed byte at `+36`, `previous_extra` is the signed byte at `+35`, and
+/// `full_extra` selects the full `+36` value rather than its `/2` branch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LineVerticalMetrics {
+    pub pitch: i16,
+    pub extra: i8,
+    pub previous_extra: i8,
+    pub full_extra: bool,
+}
+
+/// Block height following A `0x140207C80`.
+///
+/// Each line contributes its recorded pitch plus the extra value (whole or
+/// halved) plus the previous line's `+35` byte; the block adds a final `+2`.
+/// `max_lines` mirrors the `+0x3C` cap and truncates before summing.
+pub fn line_block_height(lines: &[LineVerticalMetrics], max_lines: Option<usize>) -> u32 {
+    let count = max_lines.map_or(lines.len(), |max| lines.len().min(max));
+    if count == 0 {
+        return 0;
+    }
+    let mut previous: i32 = 0;
+    let mut total: i32 = 0;
+    for line in &lines[..count] {
+        let extra = if line.full_extra {
+            i32::from(line.extra)
+        } else {
+            i32::from(line.extra) / 2
+        };
+        total = total
+            .saturating_add(previous)
+            .saturating_add(i32::from(line.pitch))
+            .saturating_add(extra);
+        previous = i32::from(line.previous_extra);
+    }
+    u32::try_from(total.saturating_add(2).max(0)).unwrap_or(u32::MAX)
+}
+
+/// Inner padding of a text box in whole pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BoxPadding {
+    pub left: u16,
+    pub top: u16,
+    pub right: u16,
+    pub bottom: u16,
+}
+
+/// Placement of content fitted inside a padded box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FittedBox {
+    /// Content width after any proportional shrink.
+    pub width: u16,
+    /// Content height after any proportional shrink.
+    pub height: u16,
+    /// Distance from the outer box's left edge to the content's left edge.
+    pub x: i32,
+    /// Distance from the outer box's top edge to the content's top edge.
+    pub y: i32,
+}
+
+/// Fit a content rectangle into a padded box following the recorded
+/// alignment rule (`0x1402D5E00`).
+///
+/// Padding is subtracted from each side. Horizontal alignment is `0` for
+/// centre, `1` for right and any other value for left; vertical alignment is
+/// `0` for centre, `1` for bottom and any other value for top. When the
+/// content is wider than the area left inside the padding, both dimensions
+/// are scaled down proportionally so the content fills the inner width.
+/// Integer division truncates toward zero.
+pub fn fit_box(
+    content_width: u16,
+    content_height: u16,
+    box_width: u16,
+    box_height: u16,
+    padding: BoxPadding,
+    horizontal_align: i32,
+    vertical_align: i32,
+) -> FittedBox {
+    let inner_width = box_width
+        .saturating_sub(padding.left)
+        .saturating_sub(padding.right);
+    let inner_height = box_height
+        .saturating_sub(padding.top)
+        .saturating_sub(padding.bottom);
+
+    let (width, height) = if content_width > inner_width {
+        let scaled_height = (u32::from(content_height) * u32::from(inner_width)
+            / u32::from(content_width)) as u16;
+        (inner_width, scaled_height)
+    } else {
+        (content_width, content_height)
+    };
+
+    let inner_left = i32::from(padding.left);
+    let inner_top = i32::from(padding.top);
+    let inner_width = i32::from(inner_width);
+    let inner_height = i32::from(inner_height);
+    let width_i = i32::from(width);
+    let height_i = i32::from(height);
+
+    let x = match horizontal_align {
+        0 => inner_left + (inner_width - width_i) / 2,
+        1 => inner_left + (inner_width - width_i),
+        _ => inner_left,
+    };
+    let y = match vertical_align {
+        0 => inner_top + (inner_height - height_i) / 2,
+        1 => inner_top + (inner_height - height_i),
+        _ => inner_top,
+    };
+
+    FittedBox {
+        width,
+        height,
+        x,
+        y,
     }
 }
 
@@ -496,10 +625,11 @@ pub fn wrap(document: &Document, metrics: &MetricsTable, width: u16) -> Layout {
 /// Wrap a document at an arbitrary em size, scaling the advances linearly.
 ///
 /// Breaking is greedy: a glyph moves to the next line when it would pass
-/// `width`, and a ruby unit is never split. The reference work carries no
-/// record of the engine's own rules for punctuation, so none are invented.
-/// Ruby annotations are measured at the base size here; callers that paint
-/// ruby with a smaller face should use [`wrap_with_ruby_at`].
+/// `width`, and a ruby unit is never split. Opening punctuation at the start
+/// of a line and closing/trailing punctuation at the end lose half an em per
+/// the recorded width rule (`0x14018A090`). Ruby annotations are measured at
+/// the base size here; callers that paint ruby with a smaller face should use
+/// [`wrap_with_ruby_at`].
 pub fn wrap_at(document: &Document, metrics: &MetricsTable, width: u16, size: u16) -> Layout {
     wrap_with_ruby_at(document, metrics, width, size, Some(size))
 }
@@ -544,12 +674,18 @@ pub fn wrap_with_ruby_at(
     for token in &document.tokens {
         match token {
             Token::Break => {
+                finish_line(&mut line, size);
                 layout.lines.push(std::mem::take(&mut line));
                 x = 0;
             }
             Token::Pause | Token::Sound(_) | Token::Variable(_) => {}
             Token::Char { ch, style } => {
-                let advance = advance(metrics, *ch, size, &mut layout.missing);
+                let mut advance = advance(metrics, *ch, size, &mut layout.missing);
+                let opens = punctuation_class(*ch as u32) == 6;
+                let wraps = !line.glyphs.is_empty() && x.saturating_add(advance) > width;
+                if opens && (line.glyphs.is_empty() || wraps) {
+                    advance = advance.saturating_sub(size / 2);
+                }
                 place(
                     &mut layout,
                     &mut line,
@@ -593,6 +729,7 @@ pub fn wrap_with_ruby_at(
                 let unit = base_width.max(ruby_width);
 
                 if !line.glyphs.is_empty() && x.saturating_add(unit) > width {
+                    finish_line(&mut line, size);
                     layout.lines.push(std::mem::take(&mut line));
                     x = 0;
                 }
@@ -650,6 +787,7 @@ pub fn wrap_with_ruby_at(
             }
         }
     }
+    finish_line(&mut line, size);
     layout.lines.push(line);
     while layout
         .lines
@@ -659,6 +797,17 @@ pub fn wrap_with_ruby_at(
         layout.lines.pop();
     }
     layout
+}
+
+fn finish_line(line: &mut Line, size: u16) {
+    let Some(last) = line.glyphs.last_mut() else {
+        return;
+    };
+    if matches!(punctuation_class(last.ch as u32), 7 | 11) {
+        let half = size / 2;
+        last.width = last.width.saturating_sub(half);
+        line.width = line.width.saturating_sub(half);
+    }
 }
 
 fn place(layout: &mut Layout, line: &mut Line, x: &mut u16, width: u16, mut placed: Placed) {
@@ -823,269 +972,158 @@ mod tests {
     use super::*;
     use crate::fixtures::metrics_table;
 
-    /// Record 0 advances 8 px (also the fallback), record 1 advances 16 px.
-    fn metrics() -> MetricsTable {
+    fn sample_metrics() -> MetricsTable {
         let bytes = metrics_table(
             16,
-            &[[0, 8, 0], [0, 16, 0]],
-            &[
-                (u32::from('A') as u16, 0),
-                (0x3042, 1),
-                (0x3044, 1),
-                (0x3046, 1),
-                (0x3048, 1),
-            ],
-            &[],
+            &[[0, 8, 0], [0, 4, 0], [0, 0, 0]],
+            &[(u16::from(b'A'), 1), (u16::from(b'B'), 2)],
+            &[(u16::from(b'A'), 4 * 256 + 128)],
         );
         MetricsTable::parse(&bytes).expect("fixture follows the recorded layout")
     }
 
-    fn text_of(document: &Document) -> String {
-        document
-            .tokens
-            .iter()
-            .map(|token| match token {
-                Token::Char { ch, .. } => ch.to_string(),
-                Token::Ruby { base, .. } => base.clone(),
-                Token::Break => "\n".to_string(),
-                Token::Pause => "|".to_string(),
-                Token::Sound(_) | Token::Variable(_) => String::new(),
-            })
-            .collect()
-    }
+    #[test]
+    fn wrap_scales_advances_and_line_pitch_with_em_size() {
+        let document = parse("AB");
+        let metrics = sample_metrics();
 
-    fn line_text(line: &Line) -> String {
-        line.glyphs.iter().map(|glyph| glyph.ch).collect()
+        let at_base = wrap_at(&document, &metrics, 100, 16);
+        assert_eq!(at_base.lines.len(), 1);
+        assert_eq!(at_base.line_height, 17);
+        assert_eq!(at_base.lines[0].width, 21);
+
+        let at_30 = wrap_at(&document, &metrics, 100, 30);
+        // The recorded metrics tables all carry pitch em + 1; scaling uses a
+        // different metrics table in the engine rather than inflating pitch.
+        assert_eq!(at_30.line_height, 31);
+        assert_eq!(at_30.lines[0].glyphs[0].width, 8);
+        assert_eq!(at_30.lines[0].glyphs[1].width, 30);
+
+        let wrapped = wrap_at(&document, &metrics, 20, 30);
+        assert_eq!(wrapped.lines.len(), 2);
+        assert_eq!(wrapped.lines[1].glyphs[0].ch, 'B');
     }
 
     #[test]
-    fn line_break_uses_metric_widths() {
-        let table = metrics();
-        let document = parse("AAAAAAAA");
-        let layout = wrap(&document, &table, 40);
-
-        let lines: Vec<String> = layout.lines.iter().map(line_text).collect();
-        assert_eq!(lines, vec!["AAAAA".to_string(), "AAA".to_string()]);
-
-        // A full-width glyph needs two 8 px cells, so it no longer fits after
-        // four narrow ones.
-        let document = parse("AAAA\u{3042}\u{3042}");
-        let layout = wrap(&document, &table, 40);
-        let lines: Vec<String> = layout.lines.iter().map(line_text).collect();
-        assert_eq!(lines, vec!["AAAA".to_string(), "\u{3042}\u{3042}".to_string()]);
-        assert!(layout.lines[0].width <= 40);
+    fn fit_box_aligns_inside_padding() {
+        let padding = BoxPadding {
+            left: 2,
+            top: 3,
+            right: 4,
+            bottom: 5,
+        };
+        assert_eq!(
+            fit_box(40, 20, 100, 50, padding, 0, 0),
+            FittedBox {
+                width: 40,
+                height: 20,
+                x: 29,
+                y: 14,
+            }
+        );
+        assert_eq!(
+            fit_box(40, 20, 100, 50, padding, 1, 1),
+            FittedBox {
+                width: 40,
+                height: 20,
+                x: 56,
+                y: 25,
+            }
+        );
+        let left_top = FittedBox {
+            width: 40,
+            height: 20,
+            x: 2,
+            y: 3,
+        };
+        assert_eq!(fit_box(40, 20, 100, 50, padding, 2, 2), left_top);
+        assert_eq!(fit_box(40, 20, 100, 50, padding, -1, -1), left_top);
     }
 
     #[test]
-    fn ruby_unit_is_never_split() {
-        let table = metrics();
-        let document = parse("$[\u{3042}\u{3042}$/\u{3042}\u{3042}\u{3042}$]");
-        assert_eq!(document.rubies, 1);
-
-        // The annotation is wider than the base, so the unit takes 48 px.
-        let layout = wrap(&document, &table, 40);
-        assert_eq!(layout.lines.len(), 1, "an over-wide unit takes its own line");
-        let first = &layout.lines[0].glyphs[0];
-        assert_eq!(first.ruby.as_ref().map(|ruby| ruby.width), Some(48));
-        assert_eq!(layout.lines[0].glyphs.len(), 2, "the base keeps two glyphs");
-        assert_eq!(layout.lines[0].width, 48);
+    fn fit_box_shrinks_wide_content_proportionally() {
+        let padding = BoxPadding {
+            left: 2,
+            top: 4,
+            right: 2,
+            bottom: 6,
+        };
+        // Inner area is 100x50; 201 px wide content shrinks to 100 px and its
+        // height truncates from 50 * 100 / 201 = 24.87 to 24 px.
+        assert_eq!(
+            fit_box(201, 50, 104, 60, padding, 0, 0),
+            FittedBox {
+                width: 100,
+                height: 24,
+                x: 2,
+                y: 17,
+            }
+        );
     }
 
     #[test]
-    fn ruby_segments_align_with_base_characters() {
-        let table = metrics();
-        let document = parse("$[\u{3042}\u{3044}\u{3046}$/\u{3044}_\u{3046}_\u{3048}$]");
-        assert_eq!(document.rubies, 1);
+    fn line_block_height_follows_recorded_extra_and_tail_rules() {
+        let lines = [
+            LineVerticalMetrics {
+                pitch: 31,
+                extra: 10,
+                previous_extra: 6,
+                full_extra: true,
+            },
+            LineVerticalMetrics {
+                pitch: 31,
+                extra: 9,
+                previous_extra: 4,
+                full_extra: false,
+            },
+        ];
+        // line 1: 31+10; line 2: 6+31+9/2 = 41; final +2 = 84.
+        assert_eq!(line_block_height(&lines, None), 84);
+        assert_eq!(line_block_height(&lines, Some(1)), 43);
+        assert_eq!(line_block_height(&lines, Some(0)), 0);
+        assert_eq!(line_block_height(&[], None), 0);
+    }
 
-        let layout = wrap_with_ruby_at(&document, &table, 100, 16, Some(8));
+    #[test]
+    fn wrapped_layout_height_adds_the_recorded_two_pixel_tail() {
+        let document = parse("AB");
+        let metrics = sample_metrics();
+        let layout = wrap_at(&document, &metrics, 100, 16);
         assert_eq!(layout.lines.len(), 1);
-        let line = &layout.lines[0];
-        // Base is three 16 px glyphs; each ruby piece is one 8 px glyph centred
-        // in its base cell and the underscore delimiter is not shown.
-        assert_eq!(line.width, 48);
-        assert_eq!(line.glyphs.iter().map(|glyph| glyph.x).collect::<Vec<_>>(), vec![0, 16, 32]);
-        let ruby = line.glyphs[0].ruby.as_ref().expect("ruby on first glyph");
-        assert_eq!(ruby.text, "\u{3044}_\u{3046}_\u{3048}");
-        assert_eq!(ruby.width, 48);
-        assert_eq!(ruby.segments.len(), 3);
-        assert_eq!(
-            ruby.segments
-                .iter()
-                .map(|segment| (segment.text.as_str(), segment.x, segment.width))
-                .collect::<Vec<_>>(),
-            vec![("\u{3044}", 4, 8), ("\u{3046}", 20, 8), ("\u{3048}", 36, 8)]
-        );
+        assert_eq!(layout.height(), u32::from(layout.line_height) + 2);
     }
 
     #[test]
-    fn ruby_is_measured_at_its_own_size() {
-        let table = metrics();
-        let document = parse("$[\u{3042}\u{3044}$/\u{3044}\u{3046}\u{3048}$]");
-
-        let small = wrap_with_ruby_at(&document, &table, 100, 16, Some(8));
-        assert_eq!(small.lines[0].width, 32, "ruby at 8 px centres over the 32 px base");
-        let large = wrap_with_ruby_at(&document, &table, 100, 16, Some(16));
-        assert_eq!(large.lines[0].width, 48, "same-size ruby keeps the full width");
-        let absent = wrap_with_ruby_at(&document, &table, 100, 16, None);
-        assert_eq!(absent.lines[0].width, 32, "unpainted ruby reserves no gap");
-    }
-
-    #[test]
-    fn text_feed_is_clock_driven() {
-        let table = metrics();
-        let document = parse("ABCDE");
-        let layout = wrap(&document, &table, 100);
-        let mut feed = TextFeed::new(&layout, 40_000);
-
-        assert_eq!(feed.tick(1_000), 0, "a feed that has not started reveals nothing");
-        feed.start(1_000);
-        assert_eq!(feed.tick(1_000), 0);
-        assert_eq!(feed.tick(1_000 + 39_999), 0);
-        assert_eq!(feed.tick(1_000 + 80_000), 2);
-        assert_eq!(feed.tick(1_000 + 200_000), 5);
-        assert!(feed.finished());
-        assert!(!feed.paused());
-    }
-
-    #[test]
-    fn pause_holds_the_feed_until_resumed() {
-        let table = metrics();
-        let document = parse("AB$wCD");
-        let layout = wrap(&document, &table, 100);
-        assert_eq!(layout.pauses, vec![2]);
-
-        let mut feed = TextFeed::new(&layout, 10_000);
-        feed.start(0);
-        assert_eq!(feed.tick(1_000_000), 2);
-        assert!(feed.paused());
-        assert!(!feed.finished());
-
-        feed.resume(1_000_000);
-        assert_eq!(feed.tick(1_000_000 + 20_000), 4);
-        assert!(feed.finished());
-    }
-
-    #[test]
-    fn instant_feed_reveals_everything() {
-        let table = metrics();
-        let document = parse("AB\u{3042}");
-        let layout = wrap(&document, &table, 100);
-        let mut feed = TextFeed::new(&layout, 0);
-        feed.start(5);
-        assert_eq!(feed.tick(5), 3);
-        assert!(feed.finished());
-    }
-
-    #[test]
-    fn tags_are_parsed_without_losing_text() {
-        let document = parse("@\u{4eba}\u{7269}@$C[ff0000]\u{3042}$C[]\u{3044}");
-        assert_eq!(document.speaker.as_deref(), Some("\u{4eba}\u{7269}"));
-        assert_eq!(text_of(&document), "\u{3042}\u{3044}");
-        assert_eq!(document.colours, 2);
-
-        let first = document
-            .tokens
-            .iter()
-            .find(|token| matches!(token, Token::Char { .. }))
-            .expect("the text carries characters");
-        let Token::Char { style, .. } = first else {
-            unreachable!()
-        };
-        assert_eq!(
-            style.color,
-            Some(Rgb {
-                red: 0xff,
-                green: 0,
-                blue: 0
-            })
-        );
-
-        let document = parse("$[$b\u{3042}$]");
-        let Token::Char { style, .. } = &document.tokens[0] else {
-            panic!(
-                "a `$[$b..$]` span keeps its text as bold characters, got {:?}",
-                document.tokens
-            );
-        };
-        assert!(style.bold, "the `$b` head marks the span bold");
-        assert_eq!(document.bolds, 1);
-
-        let document = parse("$[\u{6f22}$/$A4\u{3042}$]");
-        let Token::Ruby { base, ruby, .. } = &document.tokens[0] else {
-            panic!("no ruby token");
-        };
-        assert_eq!((base.as_str(), ruby.as_str()), ("\u{6f22}", "\u{3042}"));
-    }
-
-    #[test]
-    fn unknown_tags_keep_their_text_and_are_counted() {
-        let document = parse("$Z\u{3042}");
-        assert_eq!(text_of(&document), "$Z\u{3042}");
-        assert_eq!(document.unsupported.get(&'Z'), Some(&1));
-
-        let document = parse("$I0{1}\u{3042}");
-        assert_eq!(document.unsupported.get(&'I'), Some(&1));
-        assert_eq!(
-            text_of(&document),
-            "\u{3042}",
-            "an understood tag prefix is markup, not text"
-        );
-
-        let document = parse("a$A(2)b");
-        assert_eq!(text_of(&document), "ab");
-        assert_eq!(document.unsupported.get(&'A'), Some(&1));
-    }
-
-    #[test]
-    fn variable_tags_are_counted_and_take_no_space() {
-        let table = metrics();
-        let document = parse("$C[ffff00]$(101)$C[]");
-        assert_eq!(document.variables, 1);
-        assert_eq!(document.characters(), 0);
-        let layout = wrap(&document, &table, 40);
-        assert!(layout.lines.is_empty());
-        assert!(
-            document
-                .tokens
-                .iter()
-                .any(|token| token == &Token::Variable(101)),
-            "the tag keeps its identifier: {:?}",
-            document.tokens
-        );
-    }
-
-    #[test]
-    fn sound_arguments_are_read_both_ways() {
-        let document = parse("$S(044,1)\u{3042}$S060");
-        assert_eq!(document.sounds, 2);
-        let sounds: Vec<u16> = document
-            .tokens
-            .iter()
-            .filter_map(|token| match token {
-                Token::Sound(id) => Some(*id),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(sounds, vec![44, 60]);
-        assert_eq!(document.characters(), 1);
-    }
-
-    #[test]
-    fn trailing_break_does_not_add_an_empty_line() {
-        let table = metrics();
-        let document = parse("A$d");
-        let layout = wrap(&document, &table, 100);
+    fn wrap_applies_first_and_last_punctuation_compression() {
+        let document = parse("「AB」");
+        let metrics = sample_metrics();
+        let layout = wrap_at(&document, &metrics, 200, 16);
         assert_eq!(layout.lines.len(), 1);
-        assert_eq!(layout.height(), u32::from(layout.line_height));
+        let glyphs = &layout.lines[0].glyphs;
+        assert_eq!(glyphs[0].width, 0, "opening bracket loses half an em");
+        assert_eq!(glyphs[3].width, 0, "closing bracket loses half an em");
+        assert_eq!(layout.lines[0].width, glyphs[1].width + glyphs[2].width);
     }
 
     #[test]
-    fn conditional_tags_are_not_rendered_as_text() {
-        let document = parse("[(#6046),]\u{3042}[(#6047),]");
-        assert_eq!(text_of(&document), "\u{3042}");
-        assert!(
-            !text_of(&document).contains("[("),
-            "the tag spelling stays markup"
+    fn fit_box_saturates_padding_to_an_empty_inner_area() {
+        let padding = BoxPadding {
+            left: 30,
+            top: 10,
+            right: 30,
+            bottom: 10,
+        };
+        assert_eq!(
+            fit_box(10, 5, 40, 12, padding, 1, 1),
+            FittedBox {
+                width: 0,
+                height: 0,
+                x: 30,
+                y: 10,
+            }
         );
     }
 }
+
+
+

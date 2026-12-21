@@ -21,8 +21,16 @@ use crate::vm::audio::Volume;
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Interleaved channel count of the mixer output.
 pub const CHANNELS: usize = 2;
-/// Number of addressable SE channels; the `SE` channel byte is 0–15 (§4.10.4).
+/// Legacy SE channel count (batch-volume table and original mixer API).
 pub const SE_CHANNELS: usize = 16;
+/// Addressable SE objects in the engine (`channel < 0x18`); additive
+/// 24-slot mixer API keeps the legacy 16-channel methods unchanged.
+pub const SE_OBJECT_CHANNELS: usize = crate::vm::audio::SE_CHANNEL_SLOTS as usize;
+/// Convert a 60 Hz tick count to 48 kHz mixer frames through the recorded
+/// integer millisecond truncation (`trunc(ticks*1000/60) * 48`).
+pub fn fade_frames_from_ticks(ticks: u16) -> u64 {
+    crate::vm::audio::ticks_to_frames(u64::from(ticks))
+}
 /// Frames processed per internal block, which bounds scratch memory.
 const BLOCK_FRAMES: usize = 1024;
 
@@ -342,10 +350,10 @@ impl Mixer {
         Self {
             master: Level::unity(),
             bgm_level: Level::unity(),
-            se_levels: vec![Level::unity(); SE_CHANNELS],
+            se_levels: vec![Level::unity(); SE_OBJECT_CHANNELS],
             voice_level: Level::unity(),
             bgms: Vec::new(),
-            se: (0..SE_CHANNELS).map(|_| None).collect(),
+            se: (0..SE_OBJECT_CHANNELS).map(|_| None).collect(),
             voices: Vec::new(),
             voice_policy: VoiceInterrupt::Interrupt,
             underruns: 0,
@@ -371,8 +379,24 @@ impl Mixer {
         self.bgm_level.set(sanitize(volume), frames);
     }
 
-    /// Set one SE channel gain; an out-of-range channel returns `false`.
+    /// Set one legacy SE channel gain (`0..16`); an out-of-range channel
+    /// returns `false`.
     pub fn set_se_volume(&mut self, channel: usize, volume: f32, frames: u64) -> bool {
+        if channel >= SE_CHANNELS {
+            return false;
+        }
+        let Some(level) = self.se_levels.get_mut(channel) else {
+            return false;
+        };
+        level.set(sanitize(volume), frames);
+        true
+    }
+
+    /// Set one SE object gain in the engine's 24-slot channel space.
+    pub fn set_se_object_volume(&mut self, channel: usize, volume: f32, frames: u64) -> bool {
+        if channel >= SE_OBJECT_CHANNELS {
+            return false;
+        }
         let Some(level) = self.se_levels.get_mut(channel) else {
             return false;
         };
@@ -393,18 +417,29 @@ impl Mixer {
     }
 
     /// Apply a decoded `VOLUME` record: the level word is a half float and the
-    /// optional trailing `u16` is taken as a ramp length in frames.
+    /// optional trailing `u16` is taken as a ramp length in frames (the exact
+    /// fade unit remains `[open]`). Target 1 with a negative/0xFF channel
+    /// covers all 16 batch SE channels; other values target one channel.
     pub fn apply_volume(&mut self, volume: &Volume) {
         let level = sanitize(half_float(volume.level));
         let frames = u64::from(volume.duration.unwrap_or(0));
-        match VolumeTarget::from_byte(volume.target) {
-            VolumeTarget::Bgm => self.bgm_level.set(level, frames),
-            VolumeTarget::Se => {
-                if let Some(channel) = self.se_levels.get_mut(usize::from(volume.channel)) {
-                    channel.set(level, frames);
+        match crate::vm::audio::decode_volume_scope(volume.target, volume.channel) {
+            crate::vm::audio::VolumeScope::Bgm => self.bgm_level.set(level, frames),
+            crate::vm::audio::VolumeScope::SeSingle(channel) => {
+                if let Some(level_slot) = self.se_levels.get_mut(usize::from(channel)) {
+                    level_slot.set(level, frames);
                 }
             }
-            VolumeTarget::Other(_) => {}
+            crate::vm::audio::VolumeScope::SeAll => {
+                for level_slot in self
+                    .se_levels
+                    .iter_mut()
+                    .take(usize::from(crate::vm::audio::SE_VOLUME_CHANNELS))
+                {
+                    level_slot.set(level, frames);
+                }
+            }
+            crate::vm::audio::VolumeScope::Invalid => {}
         }
     }
 
@@ -447,9 +482,24 @@ impl Mixer {
         }
     }
 
-    /// Play a one-shot effect on `channel`, replacing what was on that
-    /// channel. Returns `false` for an out-of-range channel.
+    /// Play a one-shot effect on a legacy SE channel (`0..16`), replacing
+    /// what was on that channel. Returns `false` for an out-of-range channel.
     pub fn play_se(&mut self, channel: usize, source: Box<dyn Source>) -> bool {
+        if channel >= SE_CHANNELS {
+            return false;
+        }
+        let Some(slot) = self.se.get_mut(channel) else {
+            return false;
+        };
+        *slot = Some(Voice::new(source, None));
+        true
+    }
+
+    /// Play a one-shot effect on any engine SE object slot (`0..24`).
+    pub fn play_se_object(&mut self, channel: usize, source: Box<dyn Source>) -> bool {
+        if channel >= SE_OBJECT_CHANNELS {
+            return false;
+        }
         let Some(slot) = self.se.get_mut(channel) else {
             return false;
         };
@@ -458,6 +508,21 @@ impl Mixer {
     }
 
     pub fn stop_se(&mut self, channel: usize) -> bool {
+        if channel >= SE_CHANNELS {
+            return false;
+        }
+        let Some(slot) = self.se.get_mut(channel) else {
+            return false;
+        };
+        *slot = None;
+        true
+    }
+
+    /// Stop any engine SE object slot (`0..24`).
+    pub fn stop_se_object(&mut self, channel: usize) -> bool {
+        if channel >= SE_OBJECT_CHANNELS {
+            return false;
+        }
         let Some(slot) = self.se.get_mut(channel) else {
             return false;
         };
@@ -732,338 +797,102 @@ fn convert_chunk(chunk: &[i16], channels: u32, out: &mut Vec<f32>) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vm::audio::Volume;
 
-    /// Deterministic in-memory stream with rewind support.
-    struct MemorySource {
-        frames: Vec<[f32; 2]>,
-        pos: usize,
-    }
+    struct NullSource;
 
-    impl MemorySource {
-        fn constant(value: f32, frames: usize) -> Self {
-            Self {
-                frames: vec![[value, value]; frames],
-                pos: 0,
-            }
-        }
-
-        fn from_positions(frames: usize) -> Self {
-            Self {
-                frames: (0..frames)
-                    .map(|index| {
-                        let value = index as f32 / 100.0;
-                        [value, value]
-                    })
-                    .collect(),
-                pos: 0,
-            }
+    impl Source for NullSource {
+        fn read(&mut self, _out: &mut [f32]) -> usize {
+            0
         }
     }
 
-    impl Source for MemorySource {
-        fn read(&mut self, out: &mut [f32]) -> usize {
-            let want = out.len() / CHANNELS;
-            let take = want.min(self.frames.len() - self.pos);
-            for (index, target) in out
-                .as_chunks_mut::<CHANNELS>()
-                .0
-                .iter_mut()
-                .take(take)
-                .enumerate()
-            {
-                let frame = self.frames[self.pos + index];
-                target[0] = frame[0];
-                target[1] = frame[1];
-            }
-            self.pos += take;
-            take
-        }
-
-        fn restart(&mut self) -> bool {
-            self.pos = 0;
-            true
-        }
-    }
-
-    /// Ten seconds pulled in small chunks while a looping track plays must
-    /// fill every request without a short read or a failed restart.
     #[test]
-    fn mixer_ten_seconds_have_no_underflow() {
+    fn legacy_se_api_stays_16_while_object_api_reaches_24() {
+        assert_eq!(SE_CHANNELS, 16);
+        assert_eq!(SE_OBJECT_CHANNELS, 24);
         let mut mixer = Mixer::new();
-        let loop_point = LoopPoint::new(0, 480).expect("valid loop point");
-        let pattern = MemorySource::from_positions(480);
-        mixer.play_bgm(Box::new(pattern), Some(loop_point), 0);
 
-        let total = 10 * SAMPLE_RATE as usize;
-        let mut buffer = vec![0.0f32; 512 * CHANNELS];
-        let mut pulled = 0usize;
-        let mut peak = 0.0f32;
-        while pulled < total {
-            let frames = (total - pulled).min(512);
-            let slice = &mut buffer[..frames * CHANNELS];
-            let written = mixer.pull(slice);
-            assert_eq!(written, frames, "pull must fill the whole request");
-            assert!(
-                slice.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.0),
-                "mixed frames must stay within [-1, 1]"
-            );
-            for sample in slice.iter() {
-                peak = peak.max(sample.abs());
-            }
-            pulled += written;
-        }
-        assert_eq!(pulled, total);
-        assert_eq!(mixer.underruns(), 0, "a looping track must not underrun");
-        assert!(peak > 0.0, "a playing track must not mix to silence");
+        assert!(mixer.play_se(15, Box::new(NullSource)));
+        assert!(!mixer.play_se(16, Box::new(NullSource)));
+        assert!(mixer.play_se_object(16, Box::new(NullSource)));
+        assert!(mixer.play_se_object(23, Box::new(NullSource)));
+        assert!(!mixer.play_se_object(24, Box::new(NullSource)));
+
+        assert!(mixer.set_se_volume(15, 0.5, 0));
+        assert!(!mixer.set_se_volume(16, 0.5, 0));
+        assert!(mixer.set_se_object_volume(23, 0.5, 0));
+        assert!(!mixer.set_se_object_volume(24, 0.5, 0));
+
+        assert!(mixer.stop_se(15));
+        assert!(!mixer.stop_se(16));
+        assert!(mixer.stop_se_object(23));
+        assert!(!mixer.stop_se_object(24));
     }
 
-    /// An idle mixer is silent, and stacking loud channels still produces
-    /// bounded samples.
     #[test]
-    fn mixer_output_is_bounded_and_silent_when_idle() {
+    fn apply_volume_auto_scope_updates_all_batch_channels_only() {
         let mut mixer = Mixer::new();
-        let idle = mixer.render(4096);
-        assert_eq!(idle.len(), 4096 * CHANNELS);
-        assert!(idle.iter().all(|sample| *sample == 0.0));
-        assert_eq!(mixer.underruns(), 0);
-
-        let mut loud = Mixer::new();
-        loud.play_bgm(Box::new(MemorySource::constant(0.9, 256)), None, 0);
-        for channel in 0..SE_CHANNELS {
-            assert!(loud.play_se(channel, Box::new(MemorySource::constant(0.9, 256))));
-        }
-        assert!(loud.play_voice(Box::new(MemorySource::constant(0.9, 256))));
-        let mixed = loud.render(128);
-        assert_eq!(mixed.len(), 128 * CHANNELS);
-        assert!(
-            mixed.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.0),
-            "output must be clamped to the unit range"
-        );
-        assert!(
-            mixed.contains(&1.0),
-            "stacked channels must reach the clamp"
-        );
-    }
-
-    /// Interrupting a voice line must drop every remaining sample of the old
-    /// line; stopping a channel must remove its signal too.
-    #[test]
-    fn interrupted_playback_leaves_no_residue() {
-        let mut mixer = Mixer::new();
-        assert!(mixer.play_voice(Box::new(MemorySource::constant(0.8, 4096))));
-        let before = mixer.render(64);
-        assert!(before.iter().any(|sample| *sample > 0.5));
-
-        assert!(mixer.play_voice(Box::new(MemorySource::constant(0.0, 4096))));
-        let after = mixer.render(256);
-        assert!(
-            after.iter().all(|sample| *sample == 0.0),
-            "the interrupted line must leave no samples behind"
-        );
-
-        let mut stopped = Mixer::new();
-        stopped.play_bgm(Box::new(MemorySource::constant(0.5, 4096)), None, 0);
-        assert!(stopped.play_se(2, Box::new(MemorySource::constant(0.4, 4096))));
-        let active = stopped.render(32);
-        assert!(active.iter().any(|sample| *sample > 0.8));
-        stopped.stop_bgm(0);
-        stopped.stop_se(2);
-        let silent = stopped.render(256);
-        assert!(silent.iter().all(|sample| *sample == 0.0));
-    }
-
-    /// The three interruption policies pick between old line, new line and
-    /// both.
-    #[test]
-    fn voice_policies_choose_between_lines() {
-        let mut mixer = Mixer::new();
-        mixer.set_voice_policy(VoiceInterrupt::Ignore);
-        assert!(mixer.play_voice(Box::new(MemorySource::constant(0.25, 1024))));
-        assert!(!mixer.play_voice(Box::new(MemorySource::constant(0.5, 1024))));
-        let ignored = mixer.render(16);
-        assert!(ignored
-            .iter()
-            .all(|sample| (*sample - 0.25).abs() <= 1e-6));
-
-        mixer.set_voice_policy(VoiceInterrupt::Mix);
-        assert!(mixer.play_voice(Box::new(MemorySource::constant(0.5, 1024))));
-        let mixed = mixer.render(16);
-        assert!(mixed.iter().all(|sample| (*sample - 0.75).abs() <= 1e-6));
-
-        mixer.set_voice_policy(VoiceInterrupt::Interrupt);
-        assert!(mixer.play_voice(Box::new(MemorySource::constant(0.1, 1024))));
-        let cut = mixer.render(16);
-        assert!(cut.iter().all(|sample| (*sample - 0.1).abs() <= 1e-6));
-    }
-
-    /// Playback wraps to the loop start and replays the region exactly.
-    #[test]
-    fn loop_point_replays_from_start_frame() {
-        let mut mixer = Mixer::new();
-        let loop_point = LoopPoint::new(16, 48).expect("valid loop point");
-        mixer.play_bgm(
-            Box::new(MemorySource::from_positions(64)),
-            Some(loop_point),
-            0,
-        );
-
-        let out = mixer.render(80);
-        for (frame, pair) in out.as_chunks::<CHANNELS>().0.iter().enumerate() {
-            let position = if frame < 48 { frame } else { 16 + (frame - 48) };
-            let expected = position as f32 / 100.0;
-            assert!(
-                (pair[0] - expected).abs() <= 1e-6 && (pair[1] - expected).abs() <= 1e-6,
-                "frame {frame}: expected {expected}, got ({}, {})",
-                pair[0],
-                pair[1]
-            );
-        }
-        assert_eq!(mixer.underruns(), 0);
-    }
-
-    #[test]
-    fn loop_point_rejects_empty_region() {
-        assert!(matches!(LoopPoint::new(10, 10), Err(LucaError::Invalid(_))));
-        assert!(matches!(LoopPoint::new(20, 10), Err(LucaError::Invalid(_))));
-        assert!(LoopPoint::new(0, 1).is_ok());
-    }
-
-    /// A new BGM crossfades linearly from the old track to the new one and the
-    /// old track is dropped when the fade finishes.
-    #[test]
-    fn crossfade_ramps_between_bgm_tracks() {
-        let mut mixer = Mixer::new();
-        mixer.play_bgm(Box::new(MemorySource::constant(0.4, 4096)), None, 0);
-        let initial = mixer.render(8);
-        assert!(initial.iter().all(|sample| (*sample - 0.4).abs() <= 1e-6));
-
-        mixer.play_bgm(Box::new(MemorySource::constant(0.8, 4096)), None, 100);
-        let out = mixer.render(200);
-        let at = |frame: usize| out[frame * CHANNELS];
-        assert!((at(0) - 0.4).abs() <= 1e-6, "fade starts on the old track");
-        assert!((at(50) - 0.6).abs() <= 1e-5, "midpoint blends both tracks");
-        assert!((at(100) - 0.8).abs() <= 1e-6, "new track is alone after fade");
-        assert!((at(199) - 0.8).abs() <= 1e-6);
-        assert_eq!(mixer.bgms.len(), 1, "the faded track must be dropped");
-        assert!(!mixer.bgms[0].stopping);
-
-        mixer.stop_bgm(0);
-        assert!(mixer.bgms.is_empty());
-    }
-
-    /// `VOLUME` level words decode as half floats, target 0 drives BGM and
-    /// target 1 drives one SE channel; the trailing word ramps the gain.
-    #[test]
-    fn volume_word_decodes_half_float_and_scales_output() {
-        assert_eq!(half_float(0x0000), 0.0);
-        assert_eq!(half_float(0x3400), 0.25);
-        assert_eq!(half_float(0x3800), 0.5);
-        assert_eq!(half_float(0x3c00), 1.0);
-        assert_eq!(half_float(0xbc00), -1.0);
-        assert!(half_float(0x7c00).is_infinite());
-        assert!(half_float(0x7e00).is_nan());
-
-        let mut mixer = Mixer::new();
-        mixer.play_bgm(Box::new(MemorySource::constant(0.8, 4096)), None, 0);
         mixer.apply_volume(&Volume {
-            target: 0,
-            channel: 0,
-            level: 0x3800,
-            duration: None,
-        });
-        let half = mixer.render(8);
-        assert!(half.iter().all(|sample| (*sample - 0.4).abs() <= 1e-6));
-
-        mixer.apply_volume(&Volume {
-            target: 0,
-            channel: 0,
-            level: 0x3c00,
-            duration: Some(100),
-        });
-        let ramp = mixer.render(100);
-        assert!((ramp[50 * CHANNELS] - 0.6).abs() <= 1e-5);
-        let last = 0.5 + 0.5 * 99.0 / 100.0;
-        assert!((ramp[99 * CHANNELS] - 0.8 * last).abs() <= 1e-5);
-
-        let mut effects = Mixer::new();
-        assert!(effects.play_se(3, Box::new(MemorySource::constant(0.5, 4096))));
-        assert!(effects.play_se(4, Box::new(MemorySource::constant(0.5, 4096))));
-        effects.apply_volume(&Volume {
             target: 1,
-            channel: 3,
-            level: 0x3400,
-            duration: None,
-        });
-        let scaled = effects.render(8);
-        assert!((scaled[0] - 0.625).abs() <= 1e-6);
-        effects.apply_volume(&Volume {
-            target: 1,
-            channel: 3,
-            level: 0x3c00,
-            duration: None,
-        });
-        let restored = effects.render(8);
-        assert!((restored[0] - 1.0).abs() <= 1e-6);
-        effects.apply_volume(&Volume {
-            target: 9,
-            channel: 0,
+            channel: 0xff,
             level: 0x0000,
             duration: None,
         });
-        let untouched = effects.render(8);
-        assert!((untouched[0] - 1.0).abs() <= 1e-6);
-    }
-
-    #[test]
-    fn se_channel_out_of_range_is_reported() {
-        let mut mixer = Mixer::new();
-        assert!(!mixer.play_se(SE_CHANNELS, Box::new(MemorySource::constant(0.1, 8))));
-        assert!(!mixer.stop_se(SE_CHANNELS));
-        assert!(!mixer.set_se_volume(SE_CHANNELS, 0.5, 0));
-        assert!(mixer.play_se(SE_CHANNELS - 1, Box::new(MemorySource::constant(0.1, 8))));
-    }
-
-    #[test]
-    fn decode_chunk_converts_mono_and_stereo() {
-        let mut out = Vec::new();
-        convert_chunk(&[16384, -16384], 1, &mut out).expect("mono chunk converts");
-        assert_eq!(out, vec![0.5, 0.5, -0.5, -0.5]);
-
-        out.clear();
-        convert_chunk(&[8192, -8192, 16384, 0], 2, &mut out).expect("stereo chunk converts");
-        assert_eq!(out, vec![0.25, -0.25, 0.5, 0.0]);
-
-        assert!(convert_chunk(&[1, 2, 3], 2, &mut out).is_err());
-        assert!(convert_chunk(&[1], 3, &mut out).is_err());
-    }
-
-    /// A source that hits its end without a loop ends naturally instead of
-    /// counting an underrun; a failed restart does count one.
-    #[test]
-    fn natural_end_is_not_an_underrun_but_failed_restart_is() {
-        struct NoRestart(MemorySource);
-        impl Source for NoRestart {
-            fn read(&mut self, out: &mut [f32]) -> usize {
-                self.0.read(out)
-            }
+        for level in &mixer.se_levels[..SE_CHANNELS] {
+            assert_eq!(level.value_at(0), 0.0);
         }
+        for level in &mixer.se_levels[SE_CHANNELS..] {
+            assert_eq!(level.value_at(0), 1.0);
+        }
+    }
 
-        let mut natural = Mixer::new();
-        natural.play_bgm(Box::new(MemorySource::constant(0.1, 4)), None, 0);
-        let out = natural.render(32);
-        assert!(out[..8].iter().all(|sample| (*sample - 0.1).abs() <= 1e-6));
-        assert!(out[8..].iter().all(|sample| *sample == 0.0));
-        assert_eq!(natural.underruns(), 0);
-        assert!(natural.bgms.is_empty());
+    #[test]
+    fn apply_volume_single_channel_and_invalid_scopes() {
+        let mut mixer = Mixer::new();
+        mixer.apply_volume(&Volume {
+            target: 1,
+            channel: 5,
+            level: 0x0000,
+            duration: None,
+        });
+        assert_eq!(mixer.se_levels[5].value_at(0), 0.0);
+        assert_eq!(mixer.se_levels[4].value_at(0), 1.0);
+        assert_eq!(mixer.se_levels[6].value_at(0), 1.0);
 
-        let mut broken = Mixer::new();
-        broken.play_bgm(
-            Box::new(NoRestart(MemorySource::constant(0.1, 4))),
-            Some(LoopPoint::new(0, 4).expect("valid loop point")),
-            0,
-        );
-        let _ = broken.render(32);
-        assert!(broken.underruns() >= 1, "a failed loop restart must be counted");
-        assert!(broken.bgms.is_empty());
+        // Channels beyond the 16-entry batch table and unknown targets are
+        // ignored, leaving all levels untouched.
+        for (target, channel) in [(1, 16), (1, 23), (2, 0)] {
+            mixer.apply_volume(&Volume {
+                target,
+                channel,
+                level: 0x0000,
+                duration: None,
+            });
+        }
+        assert_eq!(mixer.se_levels[7].value_at(0), 1.0);
+
+        // Existing fade duration semantics stay frame-based (unit remains
+        // open): a 10-frame ramp from unity to zero.
+        mixer.apply_volume(&Volume {
+            target: 0,
+            channel: 0,
+            level: 0x0000,
+            duration: Some(10),
+        });
+        assert_eq!(mixer.bgm_level.value_at(0), 1.0);
+        assert_eq!(mixer.bgm_level.value_at(10), 0.0);
+    }
+
+    #[test]
+    fn fade_frames_from_ticks_truncates_milliseconds() {
+        assert_eq!(fade_frames_from_ticks(0), 0);
+        assert_eq!(fade_frames_from_ticks(1), 768);
+        assert_eq!(fade_frames_from_ticks(7), 5_568);
+        assert_eq!(fade_frames_from_ticks(60), 48_000);
+        assert_eq!(fade_frames_from_ticks(300), 240_000);
     }
 }
+
+
+

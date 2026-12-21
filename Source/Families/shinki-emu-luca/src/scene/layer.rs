@@ -104,6 +104,36 @@ pub struct Layer {
     pub image_tail: Option<u16>,
     /// Optional trailing byte of the 5-byte `IMAGELOAD`/`IMAGEUPDATE` forms.
     pub image_trailer: Option<u8>,
+    /// Stored image/default word used by the `IMAGEUPDATE` `0x7fff`
+    /// fallback. Also refreshed on every successful image load.
+    #[serde(default)]
+    pub image_default_word: Option<u16>,
+    /// First optional `IMAGEUPDATE` byte default (layer `+0x6b` in the
+    /// reference layout; `+0x87` in the other build). Zero when unset.
+    #[serde(default)]
+    pub image_default_byte: i8,
+    /// Second optional `IMAGEUPDATE` byte default (`+0x76 & 0x1f` in the
+    /// reference layout; `+0x96 & 0x1f` in the other build). Zero when unset.
+    #[serde(default)]
+    pub image_default_mask: u8,
+    /// Resolved second optional `IMAGEUPDATE` byte (masked with `0x1f`).
+    #[serde(default)]
+    pub image_update_mask: u8,
+    /// `MOVE` third byte: a channel/parameter selector. Values 20..=30 are
+    /// the reference sub-tween slot range; their target semantics are open.
+    #[serde(default)]
+    pub move_channel: u8,
+    /// `MOVE` fourth byte (compact form) or low byte of the flags word
+    /// (spaced form), kept separately from the channel selector.
+    #[serde(default)]
+    pub move_flag: u8,
+    /// Raw `MOVE` flags word from the operand block.
+    #[serde(default)]
+    pub move_flags: u16,
+    /// Last requested `MOVE` target position (kept even when the channel
+    /// mapping is not interpreted).
+    #[serde(default)]
+    pub move_target: Option<[f32; 2]>,
     /// `BASE` operand kept by the working hypothesis; not seen in the
     /// reference scripts.
     pub base: Option<u16>,
@@ -131,6 +161,14 @@ impl Layer {
             image_tag: None,
             image_tail: None,
             image_trailer: None,
+            image_default_word: None,
+            image_default_byte: 0,
+            image_default_mask: 0,
+            image_update_mask: 0,
+            move_channel: 0,
+            move_flag: 0,
+            move_flags: 0,
+            move_target: None,
             base: None,
             position: [0.0, 0.0],
             scale: [1.0, 1.0],
@@ -152,6 +190,27 @@ pub struct SceneSnapshot {
     pub displacement: [f32; 2],
 }
 
+/// Persistent position of one backdrop slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct BackdropSlot {
+    position: [f32; 2],
+}
+
+/// Backdrop slots selected by a signed-negative handle group byte (`+0xae0`
+/// with 32 entries in the reference build; `+0xb28` / `0x74` stride in the
+/// other).
+const BACKDROP_SLOTS: usize = 32;
+
+fn backdrop_index(id: LayerId) -> Option<usize> {
+    if (id.low() as i8) < 0 {
+        let slot = usize::from(id.high());
+        if slot < BACKDROP_SLOTS {
+            return Some(slot);
+        }
+    }
+    None
+}
+
 /// Scene layers keyed by handle.
 ///
 /// Layers are stored by identity so lookup and removal never depend on
@@ -159,6 +218,7 @@ pub struct SceneSnapshot {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
     layers: BTreeMap<LayerId, Layer>,
+    backdrops: [BackdropSlot; BACKDROP_SLOTS],
     tweens: Vec<Tween>,
     transition: Option<Transition>,
     scroll: f32,
@@ -199,6 +259,34 @@ impl Scene {
     pub fn clear(&mut self) {
         self.tweens.retain(|tween| tween.layer.is_none());
         self.layers.clear();
+        self.backdrops = [BackdropSlot::default(); BACKDROP_SLOTS];
+    }
+
+    /// Whether `id` addresses a signed-negative backdrop slot.
+    pub(crate) fn is_backdrop(&self, id: LayerId) -> bool {
+        backdrop_index(id).is_some()
+    }
+
+    /// Current position of a layer or backdrop slot; unknown slots are at
+    /// the origin, matching the zeroed reference arrays.
+    pub(crate) fn current_position(&self, id: LayerId) -> [f32; 2] {
+        if let Some(index) = backdrop_index(id) {
+            return self.backdrops[index].position;
+        }
+        self.layers
+            .get(&id)
+            .map(|layer| layer.position)
+            .unwrap_or([0.0, 0.0])
+    }
+
+    /// Set the position of a layer or backdrop slot without creating a
+    /// render layer for backdrop handles.
+    pub(crate) fn set_position(&mut self, id: LayerId, position: [f32; 2]) {
+        if let Some(index) = backdrop_index(id) {
+            self.backdrops[index].position = position;
+        } else {
+            self.entry(id).position = position;
+        }
     }
 
     /// Snapshot the persistent layer state for a save file.
@@ -219,6 +307,7 @@ impl Scene {
                 .into_iter()
                 .map(|layer| (layer.id, layer))
                 .collect(),
+            backdrops: [BackdropSlot::default(); BACKDROP_SLOTS],
             tweens: Vec::new(),
             transition: None,
             scroll: snapshot.scroll,
@@ -405,8 +494,12 @@ impl Scene {
     ) {
         match value {
             TweenValue::Position(position) => {
-                if let Some(layer) = layer_id.and_then(|id| self.layers.get_mut(&id)) {
-                    layer.position = position;
+                if let Some(id) = layer_id {
+                    if let Some(index) = backdrop_index(id) {
+                        self.backdrops[index].position = position;
+                    } else if let Some(layer) = self.layers.get_mut(&id) {
+                        layer.position = position;
+                    }
                 }
             }
             TweenValue::Opacity(opacity) => {

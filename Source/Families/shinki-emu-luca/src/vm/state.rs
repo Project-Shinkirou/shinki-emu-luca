@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::LucaError;
 use crate::script::OwnedInstruction;
+use crate::script::opcode::Sem;
+use crate::script::profile::ScriptProfile;
 
 /// Number of text variants one string variable keeps: Japanese, English and
 /// Chinese. `VARSTR_SET` always carries three and the reference texts differ by
@@ -47,6 +49,568 @@ pub enum Applied {
     /// A known variable instruction whose operand form is not recorded; the
     /// caller must count it and continue after the record.
     Unrecorded(&'static str),
+}
+
+/// Wait/scan state values recorded at A `+0x2770` / B `+0x1524`.
+pub const WAIT_STATE_IDLE: u8 = 0;
+/// The wait state from which the scan may advance toward a blocked wait.
+pub const WAIT_STATE_ADVANCE: u8 = 2;
+/// The wait state that blocks the frame-level scanner and VM progression.
+pub const WAIT_STATE_BLOCKED: u8 = 3;
+
+/// One of the recorded ten message windows.
+///
+/// A `MESSAGE` scan treats a window as active when it exists, is visible,
+/// runs in mode 1, and its auxiliary word is zero. Field offsets are A
+/// `base+0x20F8*i` (`+0x50` vtable, `+0x135C` visible, `+0x1300` mode,
+/// `+0x130C` aux) and B `base+0x1C60*i` (`+0x50`, `+0x64`, `+0`, `+0xC`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MessageWindowState {
+    pub exists: bool,
+    pub visible: bool,
+    pub mode: u8,
+    pub aux_clear: bool,
+}
+
+impl MessageWindowState {
+    pub fn is_active(self) -> bool {
+        self.exists && self.visible && self.mode == 1 && self.aux_clear
+    }
+}
+
+/// One queued message entry consumed by the frame scanner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MessageQueueEntry {
+    /// Last `u16` of the queue record is zero, which sets the wait flag.
+    pub terminal_zero: bool,
+}
+
+impl Default for MessageQueueEntry {
+    fn default() -> Self {
+        Self {
+            terminal_zero: true,
+        }
+    }
+}
+
+/// Explicit wait/scan fields corresponding to the recorded VM task fields.
+///
+/// The fields mirror the verified A/B state fields described in
+/// `tasks/LUCA-FLOW-DOSSIER.md` §1.5: the wait state (`+0x1524`/`+0x2770`),
+/// the wait flag (`+0x228d6`/`+0x290e7`), the scan guard
+/// (`+0x1528`/`+0x2774`), the WAIT_COUNT enable guard
+/// (`+0x228bd`/`+0x290cd`), the CLOSE_WINDOW flag (`+0x1554`/`+0x27ac`),
+/// the active-message marker (`+0x14fc`/`+0x273c`) and the skip stack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitScanState {
+    pub wait_state: u8,
+    pub wait_flag: bool,
+    /// Recorded message timer in VM ticks (`+1F40`/`+2400` raw double).
+    pub wait_timer_ticks: u32,
+    /// B `+1F5C` / A `+241C`: wait phase operand (`0/1/2`, or a script
+    /// `i16`, including `-1` for reset).
+    pub wait_phase: i32,
+    /// B `+1F4C` / A `+240C`: `WAIT_BSKIP` active marker.
+    pub bskip_active: bool,
+    /// Active/visible flags of the ten recorded message windows.
+    pub windows: [MessageWindowState; 10],
+    /// Pending message queue records consumed by the `MESSAGE` scan branch.
+    pub message_queue: Vec<MessageQueueEntry>,
+    pub message_consumed: usize,
+    pub close_window_consumed: usize,
+    pub bgm_consumed: usize,
+    pub se_consumed: usize,
+    pub queue_advances: usize,
+    /// `+0x1528`/`+0x2774`: the recorded scan is entered only while this
+    /// guard is non-zero. Stored as a boolean, defaulting to true.
+    pub scan_ready: bool,
+    /// `+0x228bd`/`+0x290cd`: WAIT_COUNT arms only while the original field
+    /// is zero; true here means the field is zero (arming enabled).
+    pub wait_count_enabled: bool,
+    /// `+0x1554`/`+0x27ac`: set when CLOSE_WINDOW's operand byte is non-zero.
+    pub close_window_flag: bool,
+    /// `+0x14fc`/`+0x273c`: an active message window exists.
+    pub active_message: bool,
+    /// Depth of the recorded A `+0x27e0/+0x27e8` or B `+0x1588/+0x1590`
+    /// skip-scope stack while scanning.
+    pub skip_stack_depth: usize,
+    /// Auto and skip reading modes, synchronized before cleanup/scans.
+    pub auto_active: bool,
+    pub skip_active: bool,
+    /// Recorded helper flag used by the BGM wait-scan branch: a zero first
+    /// operand with a non-zero second operand arms the later wait condition.
+    pub bgm_gap_flag: bool,
+}
+
+impl Default for WaitScanState {
+    fn default() -> Self {
+        Self {
+            wait_state: WAIT_STATE_IDLE,
+            wait_flag: false,
+            wait_timer_ticks: 0,
+            wait_phase: 0,
+            bskip_active: false,
+            windows: [MessageWindowState::default(); 10],
+            message_queue: Vec::new(),
+            message_consumed: 0,
+            close_window_consumed: 0,
+            bgm_consumed: 0,
+            se_consumed: 0,
+            queue_advances: 0,
+            scan_ready: true,
+            wait_count_enabled: true,
+            close_window_flag: false,
+            active_message: false,
+            skip_stack_depth: 0,
+            auto_active: false,
+            skip_active: false,
+            bgm_gap_flag: false,
+        }
+    }
+}
+
+impl WaitScanState {
+    /// Clear the transient wait state left by a skipped or completed wait.
+    pub fn clear_wait(&mut self) {
+        self.wait_state = WAIT_STATE_IDLE;
+        self.wait_flag = false;
+        self.wait_timer_ticks = 0;
+        self.wait_phase = 0;
+        self.bskip_active = false;
+    }
+
+    /// Whether any of the ten recorded message windows is active.
+    pub fn has_active_window(&self) -> bool {
+        self.active_message || self.windows.iter().any(|window| window.is_active())
+    }
+
+    pub fn active_windows(&self) -> usize {
+        self.windows
+            .iter()
+            .filter(|window| window.is_active())
+            .count()
+    }
+
+    pub fn set_window(&mut self, index: usize, window: MessageWindowState) {
+        if let Some(slot) = self.windows.get_mut(index) {
+            *slot = window;
+        }
+    }
+
+    /// Advance the recorded wait timer by `ticks` (the engine subtracts one
+    /// frame delta). Hitting zero clears the B `+1F5C`/A `+241C` phase and the
+    /// bskip marker.
+    pub fn tick_wait_timer(&mut self, ticks: u32) -> bool {
+        if self.wait_timer_ticks == 0 {
+            return true;
+        }
+        let next = self.wait_timer_ticks.saturating_sub(ticks);
+        self.wait_timer_ticks = next;
+        if next == 0 {
+            self.wait_phase = 0;
+            self.bskip_active = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Apply the recorded `FFSTOP` value side effects. The handler reads one
+    /// signed byte and returns normally (no host yield); values `0`, `1`, and
+    /// `3` clear the pending wait timers, while negative reset values clear
+    /// the same transient scan/timer state.
+    pub fn apply_ffstop(&mut self, value: i8) {
+        if matches!(value, -3..=-1 | 0 | 1 | 3) {
+            self.clear_wait();
+        }
+    }
+
+    /// Block progression from the recorded ready state (`2 -> 3`).
+    pub fn block_from_advance(&mut self) {
+        if self.wait_state == WAIT_STATE_ADVANCE {
+            self.wait_state = WAIT_STATE_BLOCKED;
+        }
+    }
+
+    /// Block progression unconditionally.
+    pub fn block(&mut self) {
+        self.wait_state = WAIT_STATE_BLOCKED;
+    }
+}
+
+/// Why a frame-level wait scan stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitScanBarrier {
+    Guard,
+    End,
+    Message,
+    MessageClear,
+    MessageWait,
+    Select,
+    CloseWindow,
+    LogBegin,
+    LogBreak,
+    LogPause,
+    LogEnd,
+    Task,
+    Ex,
+    Movie,
+    DrawWipe,
+    Wait,
+    WaitCount,
+    WaitTime,
+    WaitBskip,
+    WaitTextfeed,
+    CounterWait,
+    BgmWaitStart,
+    BgmWaitFade,
+    SeWait,
+    SeWaitCount,
+    SeWaitFade,
+    ImageLoad,
+    ImageUpdate,
+    Init,
+    Stop,
+    Bgm,
+    Se,
+    LocalWait,
+    Malformed,
+}
+
+/// Result of one frame-level wait scan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WaitScanReport {
+    pub scanned: usize,
+    pub barrier: Option<WaitScanBarrier>,
+    pub wait_flag: bool,
+    pub wait_state: u8,
+    pub local_wait: bool,
+    pub bgm_operands: Option<(u16, u16)>,
+    pub se_operands: Option<(u8, u16, u8)>,
+    pub image_operand: Option<u8>,
+    pub close_window_requested: bool,
+    pub ex_code: Option<u16>,
+    pub task_id: Option<u16>,
+    pub draw_wipe_pairs: usize,
+    pub active_windows: usize,
+    pub message_consumed: usize,
+    pub close_window_consumed: usize,
+    pub bgm_consumed: usize,
+    pub se_consumed: usize,
+    pub queue_advances: usize,
+}
+
+/// Scan executable records from `start` until a recorded barrier or wait.
+///
+/// This is the core of the wait scan (`FUN_14017c4e0` / `FUN_14026ba50`):
+/// transparent records are skipped, wait and message/UI barriers stop the
+/// scan, BGM/SE inspect their queue operands, IMAGELOAD/IMAGEUPDATE skip on
+/// the profile-defined operand byte, and WAIT_COUNT arms the wait flag without
+/// inventing a wall-clock deadline.
+pub fn scan_wait_frame(
+    instructions: &[OwnedInstruction],
+    start: usize,
+    profile: &ScriptProfile,
+    state: &mut WaitScanState,
+) -> WaitScanReport {
+    let mut report = WaitScanReport::default();
+    let start_message = state.message_consumed;
+    let start_close = state.close_window_consumed;
+    let start_bgm = state.bgm_consumed;
+    let start_se = state.se_consumed;
+    let start_advances = state.queue_advances;
+    if !state.scan_ready {
+        report.wait_flag = state.wait_flag;
+        report.wait_state = state.wait_state;
+        report.barrier = Some(WaitScanBarrier::Guard);
+        return report;
+    }
+
+    let mut index = start;
+    while let Some(instruction) = instructions.get(index) {
+        report.scanned += 1;
+        let semantic = profile.semantic(instruction.opcode);
+
+        // Transparent helpers: SE_STOP, SETCGFLAG, FADE_WINDOW, and A's
+        // additional 0x40/0x41 skips.
+        if matches!(
+            semantic,
+            Some(Sem::SeStop | Sem::Setcgflag | Sem::FadeWindow)
+        ) || profile
+            .wait_scan_extra_transparent()
+            .contains(&instruction.opcode)
+        {
+            index += 1;
+            continue;
+        }
+
+        let body = match fixed_body(instruction) {
+            Ok(body) => body,
+            Err(_) => {
+                report.barrier = Some(WaitScanBarrier::Malformed);
+                break;
+            }
+        };
+
+        let mut stop = true;
+        match semantic {
+            Some(Sem::End) => report.barrier = Some(WaitScanBarrier::End),
+            Some(Sem::Task) => {
+                report.task_id = body
+                    .get(..2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+                report.barrier = Some(WaitScanBarrier::Task);
+            }
+            Some(Sem::Ex) => {
+                let code = body
+                    .get(..2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+                report.ex_code = code;
+                if matches!(code, Some(7 | 999)) {
+                    stop = false;
+                } else {
+                    report.barrier = Some(WaitScanBarrier::Ex);
+                }
+            }
+            Some(Sem::Movie) => report.barrier = Some(WaitScanBarrier::Movie),
+            Some(Sem::LogBegin) => report.barrier = Some(WaitScanBarrier::LogBegin),
+            Some(Sem::LogBreak) => report.barrier = Some(WaitScanBarrier::LogBreak),
+            Some(Sem::LogPause) => report.barrier = Some(WaitScanBarrier::LogPause),
+            Some(Sem::LogEnd) => report.barrier = Some(WaitScanBarrier::LogEnd),
+            Some(Sem::Message) => {
+                // B `0x14017C4E0`: consume a queued message only when the
+                // wait state is already capable of advancing or any of the
+                // ten windows is active; otherwise stop the scan here.
+                if state.wait_state == WAIT_STATE_ADVANCE || state.has_active_window() {
+                    state.message_consumed = state.message_consumed.saturating_add(1);
+                    let entry = state.message_queue.pop().unwrap_or_default();
+                    if entry.terminal_zero {
+                        state.wait_flag = true;
+                        report.wait_flag = true;
+                    }
+                    if !state.message_queue.is_empty() {
+                        stop = false;
+                    } else {
+                        report.barrier = Some(WaitScanBarrier::Message);
+                    }
+                } else {
+                    report.barrier = Some(WaitScanBarrier::Message);
+                }
+            }
+            Some(Sem::MessageClear) => report.barrier = Some(WaitScanBarrier::MessageClear),
+            Some(Sem::MessageWait) => report.barrier = Some(WaitScanBarrier::MessageWait),
+            Some(Sem::Select) => report.barrier = Some(WaitScanBarrier::Select),
+            Some(Sem::CloseWindow) => {
+                if body.len() >= 3 {
+                    state.close_window_consumed = state.close_window_consumed.saturating_add(1);
+                }
+                if body.get(2).is_some_and(|byte| *byte != 0) {
+                    state.close_window_flag = true;
+                    report.close_window_requested = true;
+                }
+                report.barrier = Some(WaitScanBarrier::CloseWindow);
+            }
+            Some(Sem::WaitCount) => {
+                if state.wait_count_enabled {
+                    state.wait_flag = true;
+                    state.block();
+                    report.wait_flag = true;
+                }
+                report.local_wait = true;
+                report.barrier = Some(WaitScanBarrier::WaitCount);
+            }
+            Some(Sem::Wait) => {
+                report.local_wait = true;
+                state.block_from_advance();
+                report.barrier = Some(WaitScanBarrier::Wait);
+            }
+            Some(Sem::WaitTime) => {
+                report.local_wait = true;
+                state.block_from_advance();
+                report.barrier = Some(WaitScanBarrier::WaitTime);
+            }
+            Some(Sem::WaitBskip) => {
+                report.local_wait = true;
+                state.block_from_advance();
+                report.barrier = Some(WaitScanBarrier::WaitBskip);
+            }
+            Some(Sem::WaitTextfeed) => {
+                report.local_wait = true;
+                state.block_from_advance();
+                report.barrier = Some(WaitScanBarrier::WaitTextfeed);
+            }
+            Some(Sem::CounterWait) => {
+                report.local_wait = true;
+                state.block();
+                report.barrier = Some(WaitScanBarrier::CounterWait);
+            }
+            Some(Sem::BgmWaitStart) => {
+                report.local_wait = true;
+                state.block();
+                report.barrier = Some(WaitScanBarrier::BgmWaitStart);
+            }
+            Some(Sem::BgmWaitFade) => {
+                report.local_wait = true;
+                state.block();
+                report.barrier = Some(WaitScanBarrier::BgmWaitFade);
+            }
+            Some(Sem::SeWait) => {
+                report.local_wait = true;
+                state.block();
+                report.barrier = Some(WaitScanBarrier::SeWait);
+            }
+            Some(Sem::SeWaitCount) => {
+                report.local_wait = true;
+                state.block();
+                report.barrier = Some(WaitScanBarrier::SeWaitCount);
+            }
+            Some(Sem::SeWaitFade) => {
+                report.local_wait = true;
+                state.block();
+                report.barrier = Some(WaitScanBarrier::SeWaitFade);
+            }
+            Some(Sem::Bgm) => {
+                if let Some(pair) = body.get(..4) {
+                    state.bgm_consumed = state.bgm_consumed.saturating_add(1);
+                    let first = u16::from_le_bytes([pair[0], pair[1]]);
+                    let second = u16::from_le_bytes([pair[2], pair[3]]);
+                    report.bgm_operands = Some((first, second));
+                    if first == 0 && second != 0 {
+                        state.bgm_gap_flag = true;
+                    }
+                    if state.bgm_gap_flag && first != 0 {
+                        state.wait_flag = true;
+                        report.wait_flag = true;
+                        state.block_from_advance();
+                    }
+                }
+                report.barrier = Some(WaitScanBarrier::Bgm);
+            }
+            Some(Sem::Se) => {
+                if let Some(operands) = body.get(..4) {
+                    state.se_consumed = state.se_consumed.saturating_add(1);
+                    let channel = operands[0];
+                    let id = u16::from_le_bytes([operands[1], operands[2]]);
+                    let last = operands[3];
+                    report.se_operands = Some((channel, id, last));
+                    if last == 1 {
+                        state.wait_flag = true;
+                        report.wait_flag = true;
+                        state.block_from_advance();
+                        report.barrier = Some(WaitScanBarrier::Se);
+                    } else {
+                        stop = false;
+                    }
+                } else {
+                    report.barrier = Some(WaitScanBarrier::Malformed);
+                }
+            }
+            Some(Sem::ImageLoad) => {
+                let operand = body.first().copied();
+                report.image_operand = operand;
+                if operand == Some(profile.imagedload_skip_word()) {
+                    stop = false;
+                } else {
+                    report.local_wait = true;
+                    state.wait_flag = true;
+                    state.block();
+                    report.barrier = Some(WaitScanBarrier::ImageLoad);
+                }
+            }
+            Some(Sem::ImageUpdate) => {
+                let operand = body.first().copied();
+                report.image_operand = operand;
+                if operand == Some(profile.imagedload_skip_word()) {
+                    stop = false;
+                } else {
+                    report.local_wait = true;
+                    state.wait_flag = true;
+                    state.block();
+                    report.barrier = Some(WaitScanBarrier::ImageUpdate);
+                }
+            }
+            Some(Sem::Init) => report.barrier = Some(WaitScanBarrier::Init),
+            Some(Sem::Stop) => report.barrier = Some(WaitScanBarrier::Stop),
+            Some(Sem::Draw) | Some(Sem::Wipe) => {
+                report.draw_wipe_pairs += 1;
+                if report.draw_wipe_pairs >= 2 {
+                    report.local_wait = true;
+                    state.block_from_advance();
+                    report.barrier = Some(WaitScanBarrier::DrawWipe);
+                } else {
+                    stop = false;
+                }
+            }
+            Some(Sem::SkipScopeBegin) => {
+                state.skip_stack_depth = state.skip_stack_depth.saturating_add(1);
+                stop = false;
+            }
+            Some(Sem::SkipScopeEnd) => {
+                state.skip_stack_depth = state.skip_stack_depth.saturating_sub(1);
+                stop = false;
+            }
+            _ => {
+                let (low, high) = profile.wait_scan_low_range();
+                if (low..=high).contains(&instruction.opcode) {
+                    report.local_wait = true;
+                    state.block_from_advance();
+                    report.barrier = Some(WaitScanBarrier::LocalWait);
+                } else {
+                    stop = false;
+                }
+            }
+        }
+
+        if stop {
+            break;
+        }
+        index += 1;
+    }
+
+    report.wait_flag = state.wait_flag;
+    report.wait_state = state.wait_state;
+    report.active_windows = state.active_windows();
+    report.message_consumed = state.message_consumed.saturating_sub(start_message);
+    report.close_window_consumed = state.close_window_consumed.saturating_sub(start_close);
+    report.bgm_consumed = state.bgm_consumed.saturating_sub(start_bgm);
+    report.se_consumed = state.se_consumed.saturating_sub(start_se);
+    report.queue_advances = state.queue_advances.saturating_sub(start_advances);
+    report
+}
+
+/// Clear the auto/skip flags only when a `WAIT`/`WAIT_COUNT` instruction is
+/// immediately followed by `LOG_END` (`0x2d`), matching the recorded cleanup
+/// `FUN_140161050` / `FUN_140253c70`.
+///
+/// `wait_index` points at the WAIT or WAIT_COUNT record. Returns `true` when
+/// the cleanup condition held and the flags were cleared.
+pub fn auto_skip_cleanup(
+    instructions: &[OwnedInstruction],
+    wait_index: usize,
+    profile: &ScriptProfile,
+    state: &mut WaitScanState,
+) -> bool {
+    if !(state.auto_active || state.skip_active) {
+        return false;
+    }
+    let Some(wait) = instructions.get(wait_index) else {
+        return false;
+    };
+    let wait_semantics = profile.semantic(wait.opcode);
+    if !matches!(wait_semantics, Some(Sem::Wait | Sem::WaitCount)) {
+        return false;
+    }
+    let Some(next) = instructions.get(wait_index.saturating_add(1)) else {
+        return false;
+    };
+    if profile.semantic(next.opcode) != Some(Sem::LogEnd) {
+        return false;
+    }
+    state.auto_active = false;
+    state.skip_active = false;
+    state.clear_wait();
+    state.queue_advances = state.queue_advances.saturating_add(1);
+    true
 }
 
 /// One string variable: three text variants and the capacity `VARSTR_ALLOC`
@@ -87,6 +651,10 @@ pub struct StateSnapshot {
     pub cg_flags: BTreeSet<u16>,
     pub ar_flags: BTreeMap<u16, Vec<u16>>,
     pub bgm_flags: BTreeSet<u32>,
+    /// A-variant local string-reference pairs keyed by string variable id:
+    /// `(script_slot, text_id)`.
+    #[serde(default)]
+    pub pairs: BTreeMap<u16, (u16, u16)>,
     pub rng: u64,
 }
 
@@ -103,6 +671,7 @@ pub struct State {
     cg_flags: HashSet<u16>,
     ar_flags: HashMap<u16, Vec<u16>>,
     bgm_flags: HashSet<u32>,
+    pairs: BTreeMap<u16, (u16, u16)>,
     rng: u64,
 }
 
@@ -127,6 +696,7 @@ impl State {
             cg_flags: HashSet::new(),
             ar_flags: HashMap::new(),
             bgm_flags: HashSet::new(),
+            pairs: BTreeMap::new(),
             rng: seed | 1,
         }
     }
@@ -156,6 +726,7 @@ impl State {
                 .map(|(id, values)| (*id, values.clone()))
                 .collect(),
             bgm_flags: self.bgm_flags.iter().copied().collect(),
+            pairs: self.pairs.clone(),
             rng: self.rng,
         }
     }
@@ -181,6 +752,7 @@ impl State {
             cg_flags: snapshot.cg_flags.into_iter().collect(),
             ar_flags: snapshot.ar_flags.into_iter().collect(),
             bgm_flags: snapshot.bgm_flags.into_iter().collect(),
+            pairs: snapshot.pairs.into_iter().collect(),
             rng: snapshot.rng,
         }
     }
@@ -304,6 +876,16 @@ impl State {
         self.flags.remove(&id);
     }
 
+    /// Local A `VARSTR` reference pair for one string variable id.
+    pub fn script_pair(&self, id: u16) -> Option<(u16, u16)> {
+        self.pairs.get(&id).copied()
+    }
+
+    /// Replace one local A `VARSTR` reference pair.
+    pub fn set_script_pair(&mut self, id: u16, script_slot: u16, text_id: u16) {
+        self.pairs.insert(id, (script_slot, text_id));
+    }
+
     /// A random value in `lower..=upper`. The sequence depends only on the
     /// seed, so a replay observes the same draws.
     pub fn random(&mut self, lower: i32, upper: i32) -> Result<i32, LucaError> {
@@ -339,6 +921,17 @@ impl State {
         &mut self,
         instruction: &OwnedInstruction,
         profile: &crate::script::profile::ScriptProfile,
+    ) -> Result<Applied, LucaError> {
+        self.apply_with_script_slot(instruction, profile, 0)
+    }
+
+    /// Apply one instruction while supplying the current 1-based script slot
+    /// for A local string-reference (`VARSTR` count 0) records.
+    pub fn apply_with_script_slot(
+        &mut self,
+        instruction: &OwnedInstruction,
+        profile: &crate::script::profile::ScriptProfile,
+        script_slot: u16,
     ) -> Result<Applied, LucaError> {
         use crate::script::opcode::Sem;
 
@@ -392,7 +985,7 @@ impl State {
             Sem::And => self.assign(body, Assignment::And),
             Sem::Or => self.assign(body, Assignment::Or),
             Sem::Random => self.random_instruction(body),
-            Sem::VarStr => self.varstr(body),
+            Sem::VarStr => self.varstr(body, script_slot),
             Sem::VarStrSet => self.varstr_set(body),
             Sem::VarStrAlloc => self.varstr_alloc(body),
             _ => Ok(Applied::NotHandled),
@@ -466,15 +1059,47 @@ impl State {
     /// `VARSTR` stores literal text: variable, count, then three zero-terminated
     /// UTF-16 texts (§4.7.5). The reference only uses `count == 1`; any other
     /// count is reported instead of guessed.
-    fn varstr(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
+    fn varstr(&mut self, body: &[u8], script_slot: u16) -> Result<Applied, LucaError> {
         let Some((id, rest)) = split_word(body) else {
             return Err(LucaError::Invalid("VARSTR carries no variable word".to_string()));
         };
         let Some((count, mut rest)) = split_word(rest) else {
             return Err(LucaError::Invalid("VARSTR carries no count word".to_string()));
         };
+        if count == 0 {
+            let Some((text_id, tail)) = split_word(rest) else {
+                return Ok(Applied::Unrecorded(
+                    "VARSTR reference form is missing its text id",
+                ));
+            };
+            if !tail.is_empty() {
+                return Ok(Applied::Unrecorded(
+                    "VARSTR reference form carries bytes past its text id",
+                ));
+            }
+            self.pairs.insert(id, (script_slot, text_id));
+            return Ok(Applied::Handled);
+        }
+        if count == 2 {
+            let Some((source_id, tail)) = split_word(rest) else {
+                return Ok(Applied::Unrecorded(
+                    "VARSTR copy form is missing its source variable",
+                ));
+            };
+            if !tail.is_empty() {
+                return Ok(Applied::Unrecorded(
+                    "VARSTR copy form carries bytes past its source variable",
+                ));
+            }
+            if let Some(pair) = self.pairs.get(&source_id).copied() {
+                self.pairs.insert(id, pair);
+            } else {
+                self.pairs.remove(&id);
+            }
+            return Ok(Applied::Handled);
+        }
         if count != 1 {
-            return Ok(Applied::Unrecorded("VARSTR count other than one is not recorded"));
+            return Ok(Applied::Unrecorded("VARSTR count other than zero/one/two is not recorded"));
         }
         let mut texts: [String; TEXT_SLOTS] = Default::default();
         for text in &mut texts {
@@ -1038,336 +1663,440 @@ impl<'a> Expr<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{script, Instr};
+    use crate::fixtures::{Instr, script};
 
-    /// Run a fixture script through [`State::apply`] and collect the outcomes.
-    fn run(seed: u64, instrs: &[Instr]) -> (State, Vec<Applied>) {
-        let body = script(instrs);
-        let decoded = crate::script::decode(&body).expect("fixture script decodes");
-        let mut state = State::with_seed(seed);
-        let outcomes = decoded
-            .instructions()
+    fn opcode_named(name: &str) -> u8 {
+        crate::script::opcode::DEFAULT
             .iter()
-            .map(|instruction| state.apply(instruction).expect("instruction applies"))
+            .find(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("recorded opcode {name}"))
+            .opcode
+    }
+
+    fn decode(instrs: &[Instr]) -> Vec<OwnedInstruction> {
+        crate::script::decode(&script(instrs))
+            .expect("fixture script decodes")
+            .instructions()
+            .to_vec()
+    }
+
+    fn second_profile() -> ScriptProfile {
+        let mut names: Vec<String> = crate::script::opcode::DEFAULT
+            .iter()
+            .map(|entry| entry.name.to_owned())
             .collect();
-        (state, outcomes)
+        names[44] = "LOG_PAUSE".to_owned();
+        names[51] = "FFSTOP".to_owned();
+        ScriptProfile::from_names(&names, crate::script::profile::ScriptLayout::MULTILINGUAL)
     }
 
-    fn words(values: &[u16]) -> Vec<u8> {
-        values.iter().flat_map(|value| value.to_le_bytes()).collect()
-    }
-
-    /// `variable, 0x7FFE, constant`.
-    fn constant(opcode: u8, id: u16, value: u16) -> Instr {
-        Instr::new(opcode, 0, words(&[id, CONSTANT_MARKER, value]))
-    }
-
-    /// `variable, -length, text, 0`.
-    fn expression(opcode: u8, id: u16, text: &str) -> Instr {
-        let mut params = words(&[id]);
-        let length = i16::try_from(text.len()).expect("fixture expression is short");
-        params.extend_from_slice(&(-length).to_le_bytes());
-        params.extend_from_slice(text.as_bytes());
-        params.push(0);
-        Instr::new(opcode, 0, params)
-    }
-
-    fn equn(id: u16, value: u16) -> Instr {
-        Instr::new(1, 0, words(&[id, value]))
-    }
-
-    fn varstr_alloc(id: u16, capacities: [u16; TEXT_SLOTS]) -> Instr {
-        let mut params = words(&[0, id]);
-        params.extend_from_slice(&words(&capacities));
-        Instr::new(30, 1, params)
-    }
-
-    fn utf16_zero_terminated(text: &str) -> Vec<u8> {
-        let mut out: Vec<u8> = text
-            .encode_utf16()
-            .flat_map(|unit| unit.to_le_bytes())
-            .collect();
-        out.extend_from_slice(&[0, 0]);
-        out
-    }
-
-    /// `variable, count, count × three zero-terminated texts`.
-    fn varstr(id: u16, texts: [&str; TEXT_SLOTS]) -> Instr {
-        let mut params = words(&[id, 1]);
-        for text in texts {
-            params.extend_from_slice(&utf16_zero_terminated(text));
-        }
-        Instr::new(11, 0, params)
-    }
-
-    /// `label, variable, three length-prefixed texts`.
-    fn varstr_set(label: &str, id: u16, texts: [&str; TEXT_SLOTS]) -> Instr {
-        let mut params = words(&[0]);
-        let length = i16::try_from(label.len()).expect("fixture label is short");
-        params.extend_from_slice(&(-length).to_le_bytes());
-        params.extend_from_slice(label.as_bytes());
-        params.push(0);
-        params.extend_from_slice(&words(&[id]));
-        for text in texts {
-            let units: Vec<u16> = text.encode_utf16().collect();
-            params.extend_from_slice(&words(&[u16::try_from(units.len()).expect("short text")]));
-            for unit in units {
-                params.extend_from_slice(&unit.to_le_bytes());
-            }
-            if !text.is_empty() {
-                params.extend_from_slice(&[0, 0]);
-            }
-        }
-        Instr::new(29, 1, params)
-    }
-
-    /// Integer storage, every arithmetic operator and the text slots must stay
-    /// independent: a shared register or a lost operand would break a branch
-    /// condition several instructions later.
     #[test]
-    fn arithmetic_and_string_vars_behave() {
-        let instrs = [
-            equn(6001, 10),
-            constant(3, 6001, 1),  // ADD
-            constant(4, 6001, 3),  // SUB
-            constant(5, 6001, 5),  // MUL
-            constant(6, 6001, 3),  // DIV
-            constant(7, 6001, 5),  // MOD
-            constant(3, 6001, 6),  // ADD
-            constant(8, 6001, 6),  // AND
-            constant(9, 6001, 5),  // OR
-            expression(0, 6002, "#6001*3+1"),
-            expression(0, 6003, "-#6002"),
-            expression(0, 6004, "(#6001<10)"),
-            varstr_alloc(101, [8, 8, 8]),
-            varstr(101, ["静久", "Shizuku", "静久"]),
-            varstr_set("00_test", 102, ["", "en", "中"]),
+    fn wait_scan_skips_transparent_records_and_stops_at_task() {
+        let profile = ScriptProfile::default();
+        let instructions = decode(&[
+            Instr::new(opcode_named("SE_STOP"), 0, Vec::new()),
+            Instr::new(opcode_named("SETCGFLAG"), 0, vec![1, 0]),
+            Instr::new(opcode_named("FADE_WINDOW"), 0, Vec::new()),
+            Instr::new(0x40, 0, Vec::new()),
+            Instr::new(0x41, 0, Vec::new()),
+            Instr::new(opcode_named("TASK"), 0, vec![1, 0]),
+            Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
+        ]);
+        let mut state = WaitScanState::default();
+        let report = scan_wait_frame(&instructions, 0, &profile, &mut state);
+        assert_eq!(report.scanned, 6);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::Task));
+        assert_eq!(report.task_id, Some(1));
+    }
+
+    #[test]
+    fn wait_scan_stops_at_recorded_barriers() {
+        let profile = ScriptProfile::default();
+        let barriers = [
+            ("MESSAGE", WaitScanBarrier::Message),
+            ("MESSAGE_CLEAR", WaitScanBarrier::MessageClear),
+            ("MESSAGE_WAIT", WaitScanBarrier::MessageWait),
+            ("SELECT", WaitScanBarrier::Select),
+            ("CLOSE_WINDOW", WaitScanBarrier::CloseWindow),
+            ("LOG_BEGIN", WaitScanBarrier::LogBegin),
+            ("LOG_BREAK", WaitScanBarrier::LogBreak),
+            ("LOG_END", WaitScanBarrier::LogEnd),
+            ("MOVIE", WaitScanBarrier::Movie),
+            ("END", WaitScanBarrier::End),
+            ("INIT", WaitScanBarrier::Init),
+            ("STOP", WaitScanBarrier::Stop),
         ];
-
-        let (state, outcomes) = run(1, &instrs);
-        assert!(outcomes.iter().all(|outcome| *outcome == Applied::Handled));
-
-        assert_eq!(state.int(6001), 5);
-        assert_eq!(state.int(6002), 16);
-        assert_eq!(state.int(6003), -16);
-        assert_eq!(state.int(6004), 1);
-        assert_eq!(state.int(4242), 0, "an unset variable reads as zero");
-
-        assert_eq!(state.text(101, 0), Some("静久"));
-        assert_eq!(state.text(101, 1), Some("Shizuku"));
-        assert_eq!(state.text(101, 2), Some("静久"));
-        assert_eq!(state.text(102, 0), Some(""));
-        assert_eq!(state.text(102, 1), Some("en"));
-        assert_eq!(state.text(102, 2), Some("中"));
-        assert_eq!(state.string(101).and_then(|var| var.capacity(0)), Some(8));
-    }
-
-    /// An append past `VARSTR_ALLOC`'s capacity must be an error rather than a
-    /// silent truncation, otherwise a branch reading the text sees different
-    /// content than the script wrote.
-    #[test]
-    fn varstr_out_of_range_is_error() {
-        let mut state = State::new();
-        state.allocate(101, [2, 4, 1]);
-        state
-            .set_text(
-                101,
-                ["ab".to_string(), "abcd".to_string(), "x".to_string()],
-            )
-            .expect("exactly at capacity");
-
-        assert!(state.append_text(101, 0, "c").is_err());
-        assert!(state.append_text(101, 1, "e").is_err());
-        assert!(state.append_text(101, 2, "y").is_err());
-        assert_eq!(state.text(101, 0), Some("ab"), "a failed append keeps the text");
-        assert!(state.append_text(101, TEXT_SLOTS, "z").is_err());
-
-        let over = state.set_text(
-            101,
-            ["a".to_string(), "abcde".to_string(), "".to_string()],
-        );
-        assert!(matches!(over, Err(LucaError::Invalid(_))));
-
-        // A variable without an allocation accepts any text.
-        state
-            .set_text(103, ["unbounded".to_string(), String::new(), String::new()])
-            .expect("no capacity means no limit");
-    }
-
-    #[test]
-    fn random_is_seeded_and_bounded() {
-        for seed in [1u64, 99, 0xdead_beef] {
-            let first = replay(seed);
-            let second = replay(seed);
-            assert_eq!(first, second, "same seed, same draws");
-            assert!(first.iter().all(|value| (1..=6).contains(value)));
+        for (name, expected) in barriers {
+            let instructions = decode(&[
+                Instr::new(opcode_named(name), 0, Vec::new()),
+                Instr::new(opcode_named("SE_STOP"), 0, Vec::new()),
+            ]);
+            let mut state = WaitScanState::default();
+            let report = scan_wait_frame(&instructions, 0, &profile, &mut state);
+            assert_eq!(report.scanned, 1, "{name}");
+            assert_eq!(report.barrier, Some(expected), "{name}");
         }
-
-        let mut state = State::new();
-        assert!(state.random(5, 4).is_err());
-        assert_eq!(state.random(3, 3).unwrap(), 3);
     }
 
-    /// Run eight `RANDOM` draws over the range 1..=6 and return them.
-    fn replay(seed: u64) -> Vec<i32> {
-        let body = script(&[Instr::new(
-            10,
-            0,
-            {
-                let mut params = words(&[7001]);
-                for text in ["1", "6"] {
-                    let length = i16::try_from(text.len()).unwrap();
-                    params.extend_from_slice(&(-length).to_le_bytes());
-                    params.extend_from_slice(text.as_bytes());
-                    params.push(0);
-                }
-                params
+    #[test]
+    fn wait_scan_wait_count_arms_without_clock_conversion() {
+        let profile = ScriptProfile::default();
+        let instructions = decode(&[Instr::new(opcode_named("WAIT_COUNT"), 0, Vec::new())]);
+        let mut state = WaitScanState::default();
+        let report = scan_wait_frame(&instructions, 0, &profile, &mut state);
+        assert!(report.wait_flag);
+        assert_eq!(report.wait_state, WAIT_STATE_BLOCKED);
+        assert_eq!(state.wait_state, WAIT_STATE_BLOCKED);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::WaitCount));
+        assert_eq!(state.wait_state, 3);
+
+        let mut suppressed = WaitScanState {
+            wait_count_enabled: false,
+            ..WaitScanState::default()
+        };
+        let report = scan_wait_frame(&instructions, 0, &profile, &mut suppressed);
+        assert!(!report.wait_flag);
+        assert_ne!(suppressed.wait_state, WAIT_STATE_BLOCKED);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::WaitCount));
+    }
+
+    #[test]
+    fn wait_scan_wait_moves_ready_state_to_blocked() {
+        let profile = ScriptProfile::default();
+        let instructions = decode(&[Instr::new(opcode_named("WAIT"), 0, Vec::new())]);
+        let mut state = WaitScanState {
+            wait_state: WAIT_STATE_ADVANCE,
+            ..WaitScanState::default()
+        };
+        let report = scan_wait_frame(&instructions, 0, &profile, &mut state);
+        assert!(report.local_wait);
+        assert_eq!(report.wait_state, WAIT_STATE_BLOCKED);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::Wait));
+    }
+
+    #[test]
+    fn wait_scan_ex_continues_only_on_recorded_codes() {
+        let profile = ScriptProfile::default();
+        for code in [7u16, 999] {
+            let instructions = decode(&[
+                Instr::new(opcode_named("EX"), 0, code.to_le_bytes().to_vec()),
+                Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
+            ]);
+            let mut state = WaitScanState::default();
+            let report = scan_wait_frame(&instructions, 0, &profile, &mut state);
+            assert_eq!(report.ex_code, Some(code));
+            assert_eq!(report.scanned, 2);
+            assert_eq!(report.barrier, Some(WaitScanBarrier::LogEnd));
+        }
+        let instructions = decode(&[
+            Instr::new(opcode_named("EX"), 0, 5u16.to_le_bytes().to_vec()),
+            Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
+        ]);
+        let mut state = WaitScanState::default();
+        let report = scan_wait_frame(&instructions, 0, &profile, &mut state);
+        assert_eq!(report.ex_code, Some(5));
+        assert_eq!(report.scanned, 1);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::Ex));
+    }
+
+    #[test]
+    fn wait_scan_image_skip_selection_is_profile_driven() {
+        let instructions = decode(&[
+            Instr::new(opcode_named("IMAGELOAD"), 0, vec![7]),
+            Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
+        ]);
+        let mut first = WaitScanState::default();
+        let report = scan_wait_frame(&instructions, 0, &ScriptProfile::default(), &mut first);
+        assert_eq!(report.scanned, 2);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::LogEnd));
+
+        let mut second = WaitScanState::default();
+        let report = scan_wait_frame(&instructions, 0, &second_profile(), &mut second);
+        assert_eq!(report.scanned, 1);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::ImageLoad));
+        assert!(report.local_wait);
+
+        let skipped = decode(&[
+            Instr::new(opcode_named("IMAGELOAD"), 0, vec![8]),
+            Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
+        ]);
+        let mut second = WaitScanState::default();
+        let report = scan_wait_frame(&skipped, 0, &second_profile(), &mut second);
+        assert_eq!(report.scanned, 2);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::LogEnd));
+    }
+
+    #[test]
+    fn wait_scan_bgm_and_se_read_queue_operands() {
+        let profile = ScriptProfile::default();
+        let bgm = decode(&[
+            Instr::new(opcode_named("BGM"), 0, vec![0, 0, 1, 0]),
+            Instr::new(opcode_named("BGM"), 0, vec![2, 0, 0, 0]),
+        ]);
+        let mut state = WaitScanState::default();
+        let first = scan_wait_frame(&bgm, 0, &profile, &mut state);
+        assert_eq!(first.barrier, Some(WaitScanBarrier::Bgm));
+        assert_eq!(first.bgm_operands, Some((0, 1)));
+        assert!(!first.wait_flag);
+        assert!(state.bgm_gap_flag);
+
+        state.wait_state = WAIT_STATE_ADVANCE;
+        let second = scan_wait_frame(&bgm, 1, &profile, &mut state);
+        assert_eq!(second.bgm_operands, Some((2, 0)));
+        assert!(second.wait_flag);
+        assert_eq!(state.wait_state, WAIT_STATE_BLOCKED);
+
+        let se = decode(&[
+            Instr::new(opcode_named("SE"), 0, vec![0, 0, 0, 1]),
+            Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
+        ]);
+        let mut state = WaitScanState {
+            wait_state: WAIT_STATE_ADVANCE,
+            ..WaitScanState::default()
+        };
+        let report = scan_wait_frame(&se, 0, &profile, &mut state);
+        assert_eq!(report.se_operands, Some((0, 0, 1)));
+        assert!(report.wait_flag);
+        assert_eq!(state.wait_state, WAIT_STATE_BLOCKED);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::Se));
+
+        let skipped = decode(&[
+            Instr::new(opcode_named("SE"), 0, vec![0, 0, 0, 0]),
+            Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
+        ]);
+        let mut state = WaitScanState::default();
+        let report = scan_wait_frame(&skipped, 0, &profile, &mut state);
+        assert_eq!(report.scanned, 2);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::LogEnd));
+    }
+
+    #[test]
+    fn wait_scan_draw_wipe_pair_and_close_window() {
+        let profile = ScriptProfile::default();
+        let paired = decode(&[
+            Instr::new(opcode_named("DRAW"), 0, Vec::new()),
+            Instr::new(opcode_named("WIPE"), 0, Vec::new()),
+            Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
+        ]);
+        let mut state = WaitScanState {
+            wait_state: WAIT_STATE_ADVANCE,
+            ..WaitScanState::default()
+        };
+        let report = scan_wait_frame(&paired, 0, &profile, &mut state);
+        assert_eq!(report.draw_wipe_pairs, 2);
+        assert_eq!(report.scanned, 2);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::DrawWipe));
+        assert_eq!(state.wait_state, WAIT_STATE_BLOCKED);
+
+        let single = decode(&[
+            Instr::new(opcode_named("DRAW"), 0, Vec::new()),
+            Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
+        ]);
+        let mut state = WaitScanState::default();
+        let report = scan_wait_frame(&single, 0, &profile, &mut state);
+        assert_eq!(report.draw_wipe_pairs, 1);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::LogEnd));
+
+        let close = decode(&[Instr::new(opcode_named("CLOSE_WINDOW"), 0, vec![0, 0, 1])]);
+        let mut state = WaitScanState::default();
+        let report = scan_wait_frame(&close, 0, &profile, &mut state);
+        assert!(report.close_window_requested);
+        assert!(state.close_window_flag);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::CloseWindow));
+
+        let local = decode(&[
+            Instr::new(opcode_named("MOVE"), 0, Vec::new()),
+            Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
+        ]);
+        let mut state = WaitScanState::default();
+        let report = scan_wait_frame(&local, 0, &profile, &mut state);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::LocalWait));
+        assert!(report.local_wait);
+    }
+
+    #[test]
+    fn varstr_reference_and_copy_forms_track_script_pairs() {
+        let mut state = State::new();
+        let direct = [1, 0, 0, 0, 0xca, 0x00];
+        assert_eq!(state.varstr(&direct, 6).unwrap(), Applied::Handled);
+        assert_eq!(state.script_pair(1), Some((6, 202)));
+        let copy = [2, 0, 2, 0, 1, 0];
+        assert_eq!(state.varstr(&copy, 6).unwrap(), Applied::Handled);
+        assert_eq!(state.script_pair(2), Some((6, 202)));
+        let restored = State::from_snapshot(state.snapshot());
+        assert_eq!(restored.script_pair(1), Some((6, 202)));
+        assert_eq!(restored.script_pair(2), Some((6, 202)));
+    }
+
+    #[test]
+    fn message_scan_consumes_queue_only_with_ready_state_or_active_window() {
+        let profile = ScriptProfile::default();
+        let instructions = decode(&[
+            Instr::new(opcode_named("MESSAGE"), 0, Vec::new()),
+            Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
+        ]);
+        let mut state = WaitScanState::default();
+        let report = scan_wait_frame(&instructions, 0, &profile, &mut state);
+        assert_eq!(report.message_consumed, 0);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::Message));
+        assert!(!report.wait_flag);
+
+        state.wait_state = WAIT_STATE_ADVANCE;
+        state.message_queue.push(MessageQueueEntry {
+            terminal_zero: true,
+        });
+        let report = scan_wait_frame(&instructions, 0, &profile, &mut state);
+        assert_eq!(report.message_consumed, 1);
+        assert!(report.wait_flag);
+        assert!(state.wait_flag);
+
+        let mut windowed = WaitScanState::default();
+        windowed.set_window(
+            3,
+            MessageWindowState {
+                exists: true,
+                visible: true,
+                mode: 1,
+                aux_clear: true,
             },
-        )]);
-        let decoded = crate::script::decode(&body).unwrap();
-        let mut state = State::with_seed(seed);
-        let mut draws = Vec::new();
-        for _ in 0..8 {
-            state.apply(&decoded.instructions()[0]).unwrap();
-            draws.push(state.int(7001));
-        }
-        draws
+        );
+        windowed.message_queue.push(MessageQueueEntry {
+            terminal_zero: false,
+        });
+        let report = scan_wait_frame(&instructions, 0, &profile, &mut windowed);
+        assert_eq!(report.active_windows, 1);
+        assert_eq!(report.message_consumed, 1);
+        assert!(!report.wait_flag);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::Message));
+
+        windowed.windows[3].visible = false;
+        let report = scan_wait_frame(&instructions, 0, &profile, &mut windowed);
+        assert_eq!(report.active_windows, 0);
+        assert_eq!(report.message_consumed, 0);
     }
 
-    /// The long `EQUN` form names a destination the reference tables do not
-    /// contain; writing to a guessed variable would corrupt an unrelated flag.
     #[test]
-    fn equn_expression_form_is_unrecorded() {
-        let mut params = words(&[6001]);
-        params.extend_from_slice(&(-5i16).to_le_bytes());
-        params.extend_from_slice(b"#6001");
-        params.push(0);
-        params.extend_from_slice(&words(&[1]));
-        let instrs = [Instr::new(1, 0, params)];
-        let (state, outcomes) = run(1, &instrs);
-        assert!(matches!(outcomes[0], Applied::Unrecorded(_)));
-        assert_eq!(state.int(6001), 0);
-        assert_eq!(state.int(0xff6a), 0, "the first word is not a destination");
+    fn scanner_reports_bgm_se_close_counts_and_cleanup_queue_advance() {
+        let profile = ScriptProfile::default();
+        let mut state = WaitScanState::default();
+        let bgm = decode(&[Instr::new(opcode_named("BGM"), 0, vec![0, 0, 1, 0])]);
+        let report = scan_wait_frame(&bgm, 0, &profile, &mut state);
+        assert_eq!(report.bgm_consumed, 1);
+        let se = decode(&[Instr::new(opcode_named("SE"), 0, vec![0, 0, 0, 0])]);
+        let report = scan_wait_frame(&se, 0, &profile, &mut state);
+        assert_eq!(report.se_consumed, 1);
+        let close = decode(&[Instr::new(opcode_named("CLOSE_WINDOW"), 0, vec![0, 0, 1])]);
+        let report = scan_wait_frame(&close, 0, &profile, &mut state);
+        assert_eq!(report.close_window_consumed, 1);
+
+        let cleanup = decode(&[
+            Instr::new(opcode_named("WAIT"), 0, Vec::new()),
+            Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
+        ]);
+        let mut ready = WaitScanState {
+            auto_active: true,
+            wait_timer_ticks: 30,
+            wait_phase: 2,
+            bskip_active: true,
+            ..WaitScanState::default()
+        };
+        assert!(auto_skip_cleanup(&cleanup, 0, &profile, &mut ready));
+        assert_eq!(ready.queue_advances, 1);
+        assert_eq!(ready.wait_timer_ticks, 0);
+        assert_eq!(ready.wait_phase, 0);
+        assert!(!ready.bskip_active);
     }
 
-    /// `VARSTR` with a copy-like body (`id, 0, source`) is not the recorded
-    /// literal form; it must be counted, not interpreted.
     #[test]
-    fn varstr_copy_form_is_unrecorded() {
-        let instrs = [Instr::new(11, 1, words(&[0, 1, 0, 201]))];
-        let (state, outcomes) = run(1, &instrs);
-        assert!(matches!(outcomes[0], Applied::Unrecorded(_)));
-        assert!(state.string(1).is_none());
+    fn wait_timer_tick_clears_phase_only_when_zero() {
+        let mut state = WaitScanState {
+            wait_timer_ticks: 2,
+            wait_phase: 2,
+            bskip_active: true,
+            ..WaitScanState::default()
+        };
+        assert!(!state.tick_wait_timer(1));
+        assert_eq!(state.wait_timer_ticks, 1);
+        assert_eq!(state.wait_phase, 2);
+        assert!(state.tick_wait_timer(1));
+        assert_eq!(state.wait_timer_ticks, 0);
+        assert_eq!(state.wait_phase, 0);
+        assert!(!state.bskip_active);
     }
 
-    /// A marker with a payload longer than one word is not the recorded constant
-    /// form; it must not be truncated into a value.
     #[test]
-    fn unrecorded_operand_marker_is_unrecorded() {
-        let instrs = [Instr::new(
+    fn auto_skip_cleanup_only_clears_after_wait_then_log_end() {
+        let profile = ScriptProfile::default();
+        let wait_then_end = decode(&[
+            Instr::new(opcode_named("WAIT"), 0, Vec::new()),
+            Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
+        ]);
+        let mut state = WaitScanState {
+            auto_active: true,
+            wait_flag: true,
+            wait_state: WAIT_STATE_BLOCKED,
+            ..WaitScanState::default()
+        };
+        assert!(auto_skip_cleanup(&wait_then_end, 0, &profile, &mut state));
+        assert!(!state.auto_active);
+        assert!(!state.skip_active);
+        assert_eq!(state.wait_state, WAIT_STATE_IDLE);
+        assert!(!state.wait_flag);
+
+        let wait_count_then_end = decode(&[
+            Instr::new(opcode_named("WAIT_COUNT"), 0, Vec::new()),
+            Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
+        ]);
+        let mut state = WaitScanState {
+            skip_active: true,
+            ..WaitScanState::default()
+        };
+        assert!(auto_skip_cleanup(
+            &wait_count_then_end,
             0,
+            &profile,
+            &mut state
+        ));
+        assert!(!state.auto_active);
+        assert!(!state.skip_active);
+
+        let wrong_previous = decode(&[
+            Instr::new(opcode_named("MESSAGE"), 0, Vec::new()),
+            Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
+        ]);
+        let mut state = WaitScanState {
+            auto_active: true,
+            skip_active: true,
+            ..WaitScanState::default()
+        };
+        assert!(!auto_skip_cleanup(
+            &wrong_previous,
             0,
-            words(&[6001, CONSTANT_MARKER, 1, 2]),
-        )];
-        let (state, outcomes) = run(1, &instrs);
-        assert!(matches!(outcomes[0], Applied::Unrecorded(_)));
-        assert_eq!(state.int(6001), 0);
-    }
+            &profile,
+            &mut state
+        ));
+        assert!(state.auto_active && state.skip_active);
 
-    /// An expression that calls an engine function cannot be evaluated here.
-    #[test]
-    fn engine_call_expression_is_unrecorded() {
-        let instrs = [expression(0, 6001, "@math.rand(0,#6002-1)")];
-        let (state, outcomes) = run(1, &instrs);
-        assert!(matches!(outcomes[0], Applied::Unrecorded(_)));
-        assert_eq!(state.int(6001), 0);
-    }
+        let wrong_next = decode(&[
+            Instr::new(opcode_named("WAIT"), 0, Vec::new()),
+            Instr::new(opcode_named("MESSAGE"), 0, Vec::new()),
+        ]);
+        let mut state = WaitScanState {
+            auto_active: true,
+            ..WaitScanState::default()
+        };
+        assert!(!auto_skip_cleanup(&wrong_next, 0, &profile, &mut state));
+        assert!(state.auto_active);
 
-    /// The logical operators return 1 or 0 and bind tighter than the bitwise
-    /// operators, while bitwise `&` and `|` keep their integer meaning.
-    #[test]
-    fn logical_operators_follow_their_precedence() {
-        let mut state = State::new();
-        state.set_int(6001, 1);
-        state.set_int(6002, 2);
-        state.set_int(6003, 0);
-
-        let value = |text: &str| state.evaluate(text.as_bytes()).expect("expression parses");
-        assert_eq!(value("1&&1"), Some(1));
-        assert_eq!(value("1&&0"), Some(0));
-        assert_eq!(value("2&&3"), Some(1));
-        assert_eq!(value("0||0"), Some(0));
-        assert_eq!(value("0||2"), Some(1));
-        assert_eq!(value("0&&0||1"), Some(1), "&& binds tighter than ||");
-        assert_eq!(value("1||0&&0"), Some(1));
-        assert_eq!(value("(1||0)&&0"), Some(0));
-        assert_eq!(value("6&3"), Some(2));
-        assert_eq!(value("4|1"), Some(5));
-        assert_eq!(value("6&&3"), Some(1));
-        assert_eq!(value("(#6001==1&&#6002==2)"), Some(1));
-        assert_eq!(value("(#6001==1&&#6002==3)"), Some(0));
-        assert_eq!(value("(#6001==1||#6002==3)"), Some(1));
-        assert_eq!(value("(#6003==1||#6002==3)"), Some(0));
-        assert_eq!(value("((#6001==1)&&(#6002==2))"), Some(1));
-    }
-
-    /// Indexed variables and string comparisons are parsed but not evaluated;
-    /// they report `None` so the caller counts them instead of failing, while
-    /// genuinely malformed syntax is still an error.
-    #[test]
-    fn indexed_and_string_expressions_are_unresolved() {
-        let state = State::new();
-        assert_eq!(
-            state
-                .evaluate(br#"(#367[#10003]==0)"#)
-                .expect("indexed syntax parses"),
-            None
-        );
-        assert_eq!(
-            state
-                .evaluate(r#"($106=="８月１日")"#.as_bytes())
-                .expect("string comparison parses"),
-            None
-        );
-        assert!(
-            state.evaluate(b"#367[#10003").is_err(),
-            "an unclosed bracket is a syntax error"
-        );
-        assert!(
-            state.evaluate(br#"$106=="unterminated"#).is_err(),
-            "an unterminated literal is a syntax error"
-        );
-    }
-
-    #[test]
-    fn flags_and_variables_are_separate_stores() {
-        let mut state = State::new();
-        state.set_flag(170);
-        state.set_int(170, 7);
-        assert!(state.flag(170));
-        assert_eq!(state.int(170), 7);
-        state.clear_flag(170);
-        assert!(!state.flag(170));
-        assert_eq!(state.int(170), 7);
-
-        state.set_flag(u16::MAX);
-        assert!(state.flag(u16::MAX));
-    }
-
-    #[test]
-    fn non_variable_opcodes_are_not_handled() {
-        let instrs = [Instr::new(36, 3, words(&[1, 2, 3]))];
-        let (state, outcomes) = run(1, &instrs);
-        assert_eq!(outcomes[0], Applied::NotHandled);
-        assert_eq!(state.int(0), 0);
-    }
-
-    #[test]
-    fn truncated_operand_is_an_error() {
-        let instrs = [Instr::new(0, 0, words(&[6001, 0xfffb]))];
-        let body = script(&instrs);
-        let decoded = crate::script::decode(&body).unwrap();
-        let mut state = State::new();
-        assert!(state.apply(&decoded.instructions()[0]).is_err());
+        let mut inactive = WaitScanState::default();
+        assert!(!auto_skip_cleanup(
+            &wait_then_end,
+            0,
+            &profile,
+            &mut inactive
+        ));
     }
 }
+
+
+

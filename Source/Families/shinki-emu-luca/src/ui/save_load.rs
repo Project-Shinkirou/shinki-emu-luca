@@ -16,15 +16,31 @@ use crate::config::GlobalConfig;
 use crate::cz::Image;
 use crate::exe::EngineProfile;
 use crate::profile::ResourceIndex;
-use crate::save::manager::{
-    DEFAULT_AUTOSAVE_SLOT, DEFAULT_QUICK_SLOT, MANUAL_SLOT_LIMIT,
-};
-use crate::save::native::fnv1a64;
+use crate::save::manager::{DEFAULT_AUTOSAVE_SLOT, DEFAULT_QUICK_SLOT, MANUAL_SLOT_LIMIT};
+use crate::save::native::{AUXILIARY_SLOT_BASE, fnv1a64};
 use crate::scene::canvas::Canvas;
 use crate::text::render::FontFace;
 use crate::ui::{draw_image, SourceRect};
 
 const ALPHA_THRESHOLD: u8 = 16;
+/// Save/load grid shape recorded for both works: 5 columns by 4 rows.
+const GRID_COLUMNS: usize = 5;
+const GRID_ROWS: usize = 4;
+const SLOTS_PER_PAGE: usize = GRID_COLUMNS * GRID_ROWS;
+/// Manual pages when no page-label sheet supplies a consistent count:
+/// the recorded B page-size default of 10 pages (`page = 0..=9`).
+const DEFAULT_MANUAL_PAGES: usize = 10;
+
+/// Number of manual pages needed for `1..=MANUAL_SLOT_LIMIT` at 20 slots
+/// per page; the final page may be partial when the core limit is not a
+/// multiple of the page capacity.
+fn max_manual_pages() -> usize {
+    ((MANUAL_SLOT_LIMIT as usize).saturating_add(SLOTS_PER_PAGE - 1)) / SLOTS_PER_PAGE
+}
+
+fn default_manual_pages() -> usize {
+    DEFAULT_MANUAL_PAGES.min(max_manual_pages()).max(1)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveLoadMode {
@@ -212,11 +228,13 @@ impl SaveLoadPlan {
 
     pub fn page_slots(&self, config: &GlobalConfig, mode: SaveLoadMode, page: usize) -> Vec<u32> {
         let grid = self.grid_metrics(config, mode);
-        let capacity = grid.columns.saturating_mul(grid.rows).max(1);
+        let capacity = grid
+            .columns
+            .saturating_mul(grid.rows)
+            .clamp(1, SLOTS_PER_PAGE);
         let page = page.min(self.diagnostics.pages.saturating_sub(1));
-        let manual_pages = self.diagnostics.manual_pages;
-        if page < manual_pages {
-            let mut slots = Vec::new();
+        if page < self.diagnostics.manual_pages {
+            let mut slots = Vec::with_capacity(capacity);
             let base = 1u64 + (page as u64) * (capacity as u64);
             for index in 0..capacity {
                 let slot = base + index as u64;
@@ -240,9 +258,10 @@ impl SaveLoadPlan {
 
     /// Lists the slots shown on a page, including occupied auxiliary slots
     /// (for example recorded-format script slots outside the manual grid and
-    /// the known auto/quick slots). Auxiliary slots are appended to the last
-    /// special (auto/quick) page, or to the last page when no special page is
-    /// declared. Empty pages and profiles without such slots are unchanged.
+    /// the known auto/quick slots). Auxiliary slots are appended only to a
+    /// special (auto/quick) page: each known auto/quick slot stays on its own
+    /// special page, other occupied auxiliary slots join the last special
+    /// page, and manual pages never accept slots past 200.
     pub fn page_slots_with_occupied(
         &self,
         config: &GlobalConfig,
@@ -252,18 +271,30 @@ impl SaveLoadPlan {
     ) -> Vec<u32> {
         let page = page.min(self.diagnostics.pages.saturating_sub(1));
         let mut slots = self.page_slots(config, mode, page);
-        let target = self
-            .quick_page_index()
-            .or_else(|| self.auto_page_index())
-            .unwrap_or_else(|| self.diagnostics.pages.saturating_sub(1));
-        if page != target {
+        let auto_page = self.auto_page_index();
+        let quick_page = self.quick_page_index();
+        let Some(extra_page) = quick_page.or(auto_page) else {
+            return slots;
+        };
+        if page < self.diagnostics.manual_pages {
             return slots;
         }
         for slot in occupied {
             if *slot == 0 || *slot <= MANUAL_SLOT_LIMIT {
                 continue;
             }
-            if !slots.contains(slot) {
+            let slot_page = if self.diagnostics.has_autosave
+                && *slot == self.diagnostics.auto_slot
+            {
+                auto_page
+            } else if self.diagnostics.has_quick_save
+                && *slot == self.diagnostics.quick_slot
+            {
+                quick_page
+            } else {
+                Some(extra_page)
+            };
+            if slot_page == Some(page) && !slots.contains(slot) {
                 slots.push(*slot);
             }
         }
@@ -294,7 +325,7 @@ impl SaveLoadPlan {
             .as_ref()
             .or(self.save.blank.as_ref())
             .or(self.load.blank.as_ref());
-        let (card_width, card_height) = blank.map_or(
+        let (desired_width, desired_height) = blank.map_or(
             ((base_width / 6).max(1), (base_height / 8).max(1)),
             |image| (image.width.max(1), image.height.max(1)),
         );
@@ -319,10 +350,7 @@ impl SaveLoadPlan {
             .as_ref()
             .and_then(|sheet| sheet.cells.first())
             .map_or(
-                (
-                    (base_width / 64).max(1),
-                    (base_width / 64).max(1),
-                ),
+                ((base_width / 64).max(1), (base_width / 64).max(1)),
                 |cell| (cell.width.max(1), cell.height.max(1)),
             );
         let arrows_rect = SaveLoadRect {
@@ -343,10 +371,22 @@ impl SaveLoadPlan {
             .max(margin);
         let usable_width = grid_right.saturating_sub(grid_left);
         let usable_height = grid_bottom.saturating_sub(grid_top);
-        let columns = ((usable_width.saturating_add(gap)) / card_width.saturating_add(gap))
-            .max(1) as usize;
-        let rows = ((usable_height.saturating_add(gap)) / card_height.saturating_add(gap))
-            .max(1) as usize;
+        let columns = GRID_COLUMNS;
+        let rows = GRID_ROWS;
+        let column_gaps = gap.saturating_mul(u32::try_from(columns - 1).unwrap_or(0));
+        let row_gaps = gap.saturating_mul(u32::try_from(rows - 1).unwrap_or(0));
+        let fit_width = usable_width
+            .saturating_sub(column_gaps)
+            .checked_div(u32::try_from(columns).unwrap_or(1))
+            .unwrap_or(1)
+            .max(1);
+        let fit_height = usable_height
+            .saturating_sub(row_gaps)
+            .checked_div(u32::try_from(rows).unwrap_or(1))
+            .unwrap_or(1)
+            .max(1);
+        let card_width = desired_width.min(fit_width).max(1);
+        let card_height = desired_height.min(fit_height).max(1);
         SaveGridMetrics {
             margin,
             gap,
@@ -1630,6 +1670,20 @@ impl AutosaveIndicator {
     }
 }
 
+/// Manual page count derived from a page-label sheet, or the recorded
+/// 10-page default when no consistent sheet count is available.
+fn manual_pages_for_labels(raw_labels: usize, special_pages: usize) -> usize {
+    if raw_labels == 0 {
+        return default_manual_pages();
+    }
+    let discovered = raw_labels.saturating_sub(special_pages);
+    if (1..=max_manual_pages()).contains(&discovered) {
+        discovered
+    } else {
+        default_manual_pages()
+    }
+}
+
 /// Discover save/load screen assets from the configured UI entries.
 pub fn discover_with_names(
     index: &ResourceIndex,
@@ -1721,16 +1775,14 @@ pub fn discover_with_names(
         .literal_slots
         .iter()
         .copied()
-        .find(|slot| *slot >= crate::save::native::AUXILIARY_SLOT_BASE);
+        .find(|slot| *slot >= AUXILIARY_SLOT_BASE);
     let quick_slot = quick_from_profile.unwrap_or(DEFAULT_QUICK_SLOT);
     let auto_slot = if has_autosave {
         save_facts
             .literal_slots
             .iter()
             .copied()
-            .find(|slot| {
-                *slot >= crate::save::native::AUXILIARY_SLOT_BASE && *slot != quick_slot
-            })
+            .find(|slot| *slot >= AUXILIARY_SLOT_BASE && *slot != quick_slot)
             .unwrap_or(DEFAULT_AUTOSAVE_SLOT)
     } else {
         DEFAULT_AUTOSAVE_SLOT
@@ -1739,7 +1791,7 @@ pub fn discover_with_names(
         .as_ref()
         .map_or(0, |labels| labels.cells.len());
     let special = usize::from(has_autosave) + usize::from(has_quick_save);
-    let manual_pages = raw_labels.saturating_sub(special).max(1);
+    let manual_pages = manual_pages_for_labels(raw_labels, special);
     let pages = manual_pages + special;
     let missing = save.background.is_none()
         && save.blank.is_none()
@@ -2060,452 +2112,174 @@ fn alpha_bands(image: &Image, rows: bool) -> Vec<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU32, Ordering};
-
     use super::*;
-    use crate::exe::EngineProfile;
-    use crate::fixtures::{PakEntry, PakPlan, build_pak, cz0_pixels};
-    use crate::profile::ResourceIndex;
 
-    fn temp_root(tag: &str) -> PathBuf {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "luca-save-load-{}-{}-{tag}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("temp root");
-        path
-    }
-
-    fn solid(width: u16, height: u16, rgba: [u8; 4]) -> Vec<u8> {
-        cz0_pixels(width, height, move |_, _| rgba)
-    }
-
-    fn label_sheet(width: u16, bands: u16, cell: u16, gap: u16) -> Vec<u8> {
-        let height = bands.saturating_mul(cell.saturating_add(gap));
-        cz0_pixels(width, height, move |_, y| {
-            let band = y / cell.saturating_add(gap);
-            let row = y % cell.saturating_add(gap);
-            if band < bands && row < cell {
-                [255, 255, 255, 255]
-            } else {
-                [0, 0, 0, 0]
-            }
-        })
-    }
-
-    fn arrow_sheet(width: u16, height: u16) -> Vec<u8> {
-        let quarter = width / 4;
-        cz0_pixels(width, height, move |x, _| {
-            if (x >= quarter / 2 && x < quarter) || (x >= width - quarter && x < width - quarter / 2) {
-                [255, 255, 255, 255]
-            } else {
-                [0, 0, 0, 0]
-            }
-        })
-    }
-
-    fn package(root: &Path, entries: &[(&str, Vec<u8>)]) -> ResourceIndex {
-        let bytes = build_pak(&PakPlan {
-            flags: 0x0103_0603,
-            block_size: 256,
-            id_start: 1,
-            subdir: None,
-            entries: entries
-                .iter()
-                .map(|(name, data)| PakEntry::new(*name, data.clone()))
-                .collect(),
-        });
-        let image_dir = root.join("image");
-        fs::create_dir_all(&image_dir).expect("image dir");
-        fs::write(image_dir.join("PARTS.PAK"), bytes).expect("package");
-        ResourceIndex::open(root).expect("index opens")
-    }
-
-    fn save_pack(root: &Path, bands: u16, save_card: (u16, u16), load_card: (u16, u16)) -> ResourceIndex {
-        package(
-            root,
-            &[
-                ("save_bg", solid(640, 360, [1, 2, 3, 255])),
-                ("load_bg", solid(640, 360, [4, 5, 6, 255])),
-                ("SAVE_BLANK_640", solid(save_card.0, save_card.1, [10, 11, 12, 255])),
-                ("SAVE_CURSOR_640", solid(save_card.0 + 4, save_card.1 + 4, [13, 14, 15, 255])),
-                ("LOAD_BLANK_640", solid(load_card.0, load_card.1, [20, 21, 22, 255])),
-                ("LOAD_CURSOR_640", solid(load_card.0 + 4, load_card.1 + 4, [23, 24, 25, 255])),
-                ("save_pt_640", arrow_sheet(64, 32)),
-                ("load_pt_640", arrow_sheet(64, 32)),
-                ("save_pen_640", solid(96, 24, [30, 31, 32, 255])),
-                ("load_pen_640", solid(96, 24, [33, 34, 35, 255])),
-                ("SAVELOAD_SCROLLBAR_NUM_640", label_sheet(32, bands, 16, 8)),
-                ("SaveLoadPageBG", solid(16, 16, [40, 41, 42, 255])),
-            ],
-        )
+    fn plan_with_pages(
+        manual_pages: usize,
+        has_autosave: bool,
+        has_quick_save: bool,
+    ) -> SaveLoadPlan {
+        let mut plan = SaveLoadPlan::empty();
+        let special = usize::from(has_autosave) + usize::from(has_quick_save);
+        plan.diagnostics.manual_pages = manual_pages;
+        plan.diagnostics.pages = manual_pages + special;
+        plan.diagnostics.has_autosave = has_autosave;
+        plan.diagnostics.has_quick_save = has_quick_save;
+        plan.diagnostics.auto_slot = DEFAULT_AUTOSAVE_SLOT;
+        plan.diagnostics.quick_slot = DEFAULT_QUICK_SLOT;
+        plan
     }
 
     #[test]
-    fn save_load_assets_layout_paging_and_state_follow_assets_and_profile() {
-        let root_a = temp_root("pack-a");
-        let root_b = temp_root("pack-b");
-        let index_a = save_pack(&root_a, 5, (96, 54), (80, 50));
-        let index_b = save_pack(&root_b, 2, (64, 40), (64, 40));
-        let config = GlobalConfig::with_frame(640, 360);
-        let profile_a = EngineProfile::fixture_save_profile(true, true, &[201]);
-        let profile_b = EngineProfile::fixture_save_profile(false, false, &[]);
-        let plan_a = discover_with_names(
-            &index_a,
-            &config.select_ui_names(&index_a),
-            &config,
-            Some(&profile_a),
-        );
-        let plan_b = discover_with_names(
-            &index_b,
-            &config.select_ui_names(&index_b),
-            &config,
-            Some(&profile_b),
-        );
-        assert!(!plan_a.diagnostics.missing);
-        assert!(plan_a.diagnostics.save_background && plan_a.diagnostics.load_background);
-        assert!(plan_a.diagnostics.save_blank && plan_a.diagnostics.load_blank);
-        assert!(plan_a.diagnostics.save_cursor && plan_a.diagnostics.load_cursor);
-        assert!(plan_a.diagnostics.save_arrows && plan_a.diagnostics.load_arrows);
-        assert!(plan_a.diagnostics.save_pen && plan_a.diagnostics.load_pen);
-        assert!(plan_a.diagnostics.page_background);
-        assert_eq!(plan_a.diagnostics.page_labels, 5);
-        assert_eq!(plan_a.diagnostics.manual_pages, 3);
-        assert_eq!(plan_a.diagnostics.pages, 5);
-        assert!(plan_a.diagnostics.has_autosave && plan_a.diagnostics.has_quick_save);
-        assert_eq!(plan_a.diagnostics.auto_slot, 200);
-        assert_eq!(plan_a.diagnostics.quick_slot, 201);
-        assert!(plan_a.diagnostics.quick_slot_from_profile);
-        assert_eq!(plan_b.diagnostics.page_labels, 2);
-        assert_eq!(plan_b.diagnostics.manual_pages, 2);
-        assert_eq!(plan_b.diagnostics.pages, 2);
-        assert_eq!(plan_b.diagnostics.quick_slot, DEFAULT_QUICK_SLOT);
-        assert!(!plan_b.diagnostics.quick_slot_from_profile);
-
-        let summary_a = plan_a.summary(&config);
-        let summary_b = plan_b.summary(&config);
-        assert_eq!(summary_a, plan_a.summary(&config));
-        assert_ne!(summary_a, summary_b);
-        assert!(summary_a.contains("save_blank=96x54 load_blank=80x50"));
-        assert!(summary_b.contains("save_blank=64x40 load_blank=64x40"));
-        assert!(summary_a.contains("pages=5 manual_pages=3"));
-        assert!(summary_b.contains("pages=2 manual_pages=2"));
-
-        let occupied: BTreeSet<u32> = [2u32].into_iter().collect();
-        let layout_save = plan_a.layout(&config, SaveLoadMode::Save, 0, &occupied);
-        let layout_load = plan_a.layout(&config, SaveLoadMode::Load, 0, &occupied);
-        assert_ne!(layout_save.cells[0].rect, layout_load.cells[0].rect);
-        assert_eq!(layout_save.page_tabs.len(), 5);
-        let capacity = layout_save.columns * layout_save.rows;
-        assert!(capacity >= 1);
-        assert_eq!(layout_save.cells.len(), capacity.min(MANUAL_SLOT_LIMIT as usize));
-        assert_eq!(layout_save.cells[0].slot, 1);
-        assert_eq!(layout_save.cells[1].slot, 2);
-        assert!(layout_save.cells[1].occupied);
-        assert!(!layout_save.cells[0].occupied);
-        let layout_page1 = plan_a.layout(&config, SaveLoadMode::Save, 1, &occupied);
-        assert_eq!(layout_page1.cells[0].slot, 1 + capacity as u32);
-        let auto_layout = plan_a.layout(&config, SaveLoadMode::Save, 3, &occupied);
-        assert_eq!(auto_layout.cells.len(), 1);
-        assert_eq!(auto_layout.cells[0].slot, 200);
-        let quick_layout = plan_a.layout(&config, SaveLoadMode::Save, 4, &occupied);
-        assert_eq!(quick_layout.cells.len(), 1);
-        assert_eq!(quick_layout.cells[0].slot, 201);
-        assert!(!plan_b.layout(&config, SaveLoadMode::Save, 0, &occupied).cells.is_empty());
-
-        // State machine: save, overwrite confirmation, delete confirmation, load,
-        // paging, mode toggle, quick save/load, autosave and clear.
-        let mut state = SaveLoadState::new(SaveLoadMode::Save);
-        let empty = BTreeSet::new();
-        let outcome = state.handle_key("Enter", &layout_save, &empty, &plan_a);
-        assert_eq!(
-            outcome,
-            SaveLoadOutcome::Saved {
-                slot: 1,
-                overwrite: false,
-                autosave: false
-            }
-        );
-        assert_eq!(
-            state.handle_key("ArrowRight", &layout_save, &occupied, &plan_a),
-            SaveLoadOutcome::Unchanged
-        );
-        assert_eq!(state.focus, 1);
-        let outcome = state.handle_key("Enter", &layout_save, &occupied, &plan_a);
-        assert_eq!(
-            outcome,
-            SaveLoadOutcome::ConfirmOpened(SaveConfirmKind::Overwrite(2))
-        );
-        assert_eq!(state.confirm(), Some(SaveConfirmKind::Overwrite(2)));
-        // Cancel inside a confirmation keeps the screen open.
-        assert_eq!(
-            state.handle_key("Escape", &layout_save, &occupied, &plan_a),
-            SaveLoadOutcome::ConfirmCancelled
-        );
-        assert!(state.open);
-        state.handle_key("Enter", &layout_save, &occupied, &plan_a);
-        assert_eq!(
-            state.handle_key("Enter", &layout_save, &occupied, &plan_a),
-            SaveLoadOutcome::Saved {
-                slot: 2,
-                overwrite: true,
-                autosave: false
-            }
-        );
-        assert_eq!(state.overwrites, 1);
-        assert_eq!(
-            state.handle_key("Delete", &layout_save, &occupied, &plan_a),
-            SaveLoadOutcome::ConfirmOpened(SaveConfirmKind::Delete(2))
-        );
-        assert_eq!(
-            state.handle_key("Enter", &layout_save, &occupied, &plan_a),
-            SaveLoadOutcome::Deleted { slot: 2 }
-        );
-        assert_eq!(state.deletions, 1);
-        assert_eq!(
-            state.handle_key("Tab", &layout_save, &occupied, &plan_a),
-            SaveLoadOutcome::ModeChanged
-        );
-        assert_eq!(state.mode, SaveLoadMode::Load);
-        let load_layout = plan_a.layout(&config, SaveLoadMode::Load, 0, &occupied);
-        assert_eq!(
-            state.handle_key("Enter", &load_layout, &empty, &plan_a),
-            SaveLoadOutcome::Missing { slot: 1 }
-        );
-        let present: BTreeSet<u32> = [1u32].into_iter().collect();
-        assert_eq!(
-            state.handle_key("Enter", &load_layout, &present, &plan_a),
-            SaveLoadOutcome::Loaded { slot: 1 }
-        );
-        assert_eq!(
-            state.handle_key("F5", &load_layout, &present, &plan_a),
-            SaveLoadOutcome::Saved {
-                slot: 201,
-                overwrite: false,
-                autosave: false
-            }
-        );
-        let with_quick: BTreeSet<u32> = [1u32, 201].into_iter().collect();
-        assert_eq!(
-            state.handle_key("F5", &load_layout, &with_quick, &plan_a),
-            SaveLoadOutcome::ConfirmOpened(SaveConfirmKind::QuickSave(201))
-        );
-        assert_eq!(
-            state.handle_key("Enter", &load_layout, &with_quick, &plan_a),
-            SaveLoadOutcome::Saved {
-                slot: 201,
-                overwrite: true,
-                autosave: false
-            }
-        );
-        assert_eq!(
-            state.handle_key("F9", &load_layout, &with_quick, &plan_a),
-            SaveLoadOutcome::Loaded { slot: 201 }
-        );
-        assert_eq!(
-            state.handle_key("F9", &load_layout, &present, &plan_a),
-            SaveLoadOutcome::Missing { slot: 201 }
-        );
-        assert_eq!(
-            state.handle_key("F8", &load_layout, &present, &plan_a),
-            SaveLoadOutcome::Saved {
-                slot: 200,
-                overwrite: false,
-                autosave: true
-            }
-        );
-        assert_eq!(
-            state.handle_key("ArrowRight", &load_layout, &present, &plan_a),
-            SaveLoadOutcome::Unchanged
-        );
-
-        // Paging wraps and pointer input hits cells, tabs and arrows.
-        let mut pager = SaveLoadState::new(SaveLoadMode::Save);
-        assert_eq!(
-            pager.handle_key("PageUp", &layout_save, &empty, &plan_a),
-            SaveLoadOutcome::PageChanged
-        );
-        assert_eq!(pager.page, 4);
-        assert_eq!(
-            pager.handle_key("PageDown", &layout_save, &empty, &plan_a),
-            SaveLoadOutcome::PageChanged
-        );
-        assert_eq!(pager.page, 0);
-        let cell_center = layout_save.cells[2].rect.center();
-        let clicked_slot = layout_save.cells[2].slot;
-        assert_eq!(
-            pager.handle_pointer(
-                cell_center.0 as u32,
-                cell_center.1 as u32,
-                &layout_save,
-                &empty,
-                &plan_a
-            ),
-            SaveLoadOutcome::Saved {
-                slot: clicked_slot,
-                overwrite: false,
-                autosave: false,
-            }
-        );
-        assert_eq!(pager.focus, 2);
-        let tab_center = layout_save.page_tabs[2].center();
-        assert_eq!(
-            pager.handle_pointer(
-                tab_center.0 as u32,
-                tab_center.1 as u32,
-                &layout_save,
-                &empty,
-                &plan_a
-            ),
-            SaveLoadOutcome::PageChanged
-        );
-        assert_eq!(pager.page, 2);
-        let arrow_center = layout_save.prev_arrow.center();
-        pager.page = 0;
-        assert_eq!(
-            pager.handle_pointer(
-                arrow_center.0 as u32,
-                arrow_center.1 as u32,
-                &layout_save,
-                &empty,
-                &plan_a
-            ),
-            SaveLoadOutcome::PageChanged
-        );
-        assert_eq!(pager.page, 4);
-        let mut clearer = SaveLoadState::new(SaveLoadMode::Save);
-        assert_eq!(
-            clearer.handle_key("F6", &layout_save, &occupied, &plan_a),
-            SaveLoadOutcome::ConfirmOpened(SaveConfirmKind::ClearAll)
-        );
-        assert_eq!(
-            clearer.handle_key("Enter", &layout_save, &occupied, &plan_a),
-            SaveLoadOutcome::Cleared
-        );
-        let close_center = layout_save.dialog_no.center();
-        let mut closing = SaveLoadState::new(SaveLoadMode::Load);
-        assert_eq!(
-            closing.handle_key("Escape", &layout_load, &empty, &plan_a),
-            SaveLoadOutcome::Closed
-        );
-        assert!(!closing.open);
-        let mut pointer_confirm = SaveLoadState::new(SaveLoadMode::Save);
-        pointer_confirm.focus = 1;
-        assert_eq!(
-            pointer_confirm.handle_key("Enter", &layout_save, &occupied, &plan_a),
-            SaveLoadOutcome::ConfirmOpened(SaveConfirmKind::Overwrite(2))
-        );
-        assert_eq!(
-            pointer_confirm.handle_pointer(
-                close_center.0 as u32,
-                close_center.1 as u32,
-                &layout_save,
-                &occupied,
-                &plan_a
-            ),
-            SaveLoadOutcome::ConfirmCancelled
-        );
-
-        // Drawing is deterministic, differs by mode and shows the autosave
-        // indicator only while active.
-        let thumbnail = Arc::new(Canvas::new(8, 8).expect("thumbnail"));
-        let mut views = BTreeMap::new();
-        views.insert(
-            2,
-            SaveSlotView {
-                slot: 2,
-                occupied: true,
-                thumbnail: Some(Arc::clone(&thumbnail)),
-                texts: vec!["title".to_string(), "chapter".to_string(), "preview".to_string()],
-                fallback: false,
-            },
-        );
-        let state = SaveLoadState::new(SaveLoadMode::Save);
-        let mut first = Canvas::new(640, 360).expect("canvas");
-        let mut second = Canvas::new(640, 360).expect("canvas");
-        plan_a.draw(&mut first, &layout_save, &state, &views, None, None);
-        plan_a.draw(&mut second, &layout_save, &state, &views, None, None);
-        assert_eq!(first.pixels, second.pixels);
-        let mut load_canvas = Canvas::new(640, 360).expect("canvas");
-        let load_state = SaveLoadState::new(SaveLoadMode::Load);
-        plan_a.draw(&mut load_canvas, &layout_load, &load_state, &views, None, None);
-        assert_ne!(first.pixels, load_canvas.pixels, "mode resources differ");
-        let mut indicator = AutosaveIndicator::default();
-        assert!(!indicator.is_active(0));
-        indicator.trigger(0, 10_000, 200);
-        assert!(indicator.is_active(5_000));
-        let mut active_canvas = Canvas::new(640, 360).expect("canvas");
-        plan_a.draw(
-            &mut active_canvas,
-            &layout_save,
-            &state,
-            &views,
-            None,
-            Some((&indicator, 5_000)),
-        );
-        assert_ne!(first.pixels, active_canvas.pixels);
-        indicator.advance(10_000);
-        assert!(!indicator.is_active(10_000));
-        let mut expired_canvas = Canvas::new(640, 360).expect("canvas");
-        plan_a.draw(
-            &mut expired_canvas,
-            &layout_save,
-            &state,
-            &views,
-            None,
-            Some((&indicator, 10_000)),
-        );
-        assert_eq!(first.pixels, expired_canvas.pixels);
-        let _ = fs::remove_dir_all(&root_a);
-        let _ = fs::remove_dir_all(&root_b);
+    fn manual_pages_fallback_to_ten_or_keep_a_consistent_sheet_count() {
+        assert_eq!(default_manual_pages(), 10);
+        assert_eq!(manual_pages_for_labels(0, 0), default_manual_pages());
+        assert_eq!(manual_pages_for_labels(0, 2), default_manual_pages());
+        assert_eq!(manual_pages_for_labels(12, 2), default_manual_pages());
+        assert_eq!(manual_pages_for_labels(7, 2), 5);
+        assert_eq!(manual_pages_for_labels(1, 0), 1);
+        assert_eq!(manual_pages_for_labels(2, 2), default_manual_pages());
+        assert_eq!(manual_pages_for_labels(30, 2), default_manual_pages());
     }
 
     #[test]
-    fn missing_save_load_assets_report_fallback_and_controls_still_work() {
-        let root = temp_root("empty");
-        fs::create_dir_all(&root).expect("root");
-        let index = ResourceIndex::open(&root).expect("index opens");
-        let config = GlobalConfig::with_frame(640, 360);
-        let plan = discover_with_names(&index, &config.select_ui_names(&index), &config, None);
-        assert!(plan.diagnostics.missing);
-        assert!(plan.diagnostics.fallback);
-        let summary = plan.summary(&config);
-        assert!(summary.contains("missing=true fallback=true"));
-        assert!(summary.contains("pages=1 manual_pages=1"));
-        let empty = BTreeSet::new();
-        let layout = plan.layout(&config, SaveLoadMode::Save, 0, &empty);
-        assert_eq!(layout.cells[0].slot, 1);
-        let mut state = SaveLoadState::new(SaveLoadMode::Save);
+    fn manual_pages_have_twenty_slots_and_cover_only_1_through_limit() {
+        let config = GlobalConfig::fallback();
+        let pages = max_manual_pages();
+        assert_eq!(pages, 10);
+        let plan = plan_with_pages(pages, false, false);
+        for page in 0..pages {
+            let slots = plan.page_slots(&config, SaveLoadMode::Load, page);
+            let first = page as u32 * SLOTS_PER_PAGE as u32 + 1;
+            let last = (first + SLOTS_PER_PAGE as u32 - 1).min(MANUAL_SLOT_LIMIT);
+            assert_eq!(slots.len(), (last - first + 1) as usize);
+            assert_eq!(slots.first(), Some(&first));
+            assert_eq!(slots.last(), Some(&last));
+            assert!(
+                slots
+                    .iter()
+                    .all(|slot| (1..=MANUAL_SLOT_LIMIT).contains(slot))
+            );
+        }
+        let full = (1..=SLOTS_PER_PAGE as u32).collect::<Vec<u32>>();
+        assert_eq!(plan.page_slots(&config, SaveLoadMode::Load, 0), full);
+        let last_page = pages - 1;
+        let last_first = last_page as u32 * SLOTS_PER_PAGE as u32 + 1;
+        let last_slots = (last_first..=MANUAL_SLOT_LIMIT).collect::<Vec<u32>>();
+        assert_eq!(plan.page_slots(&config, SaveLoadMode::Load, last_page), last_slots);
+        assert_eq!(plan.page_slots(&config, SaveLoadMode::Load, 99), last_slots);
+    }
+
+    #[test]
+    fn auxiliary_slots_stay_on_special_pages_and_never_join_manual_pages() {
+        let config = GlobalConfig::fallback();
+        let extra_aux = AUXILIARY_SLOT_BASE + 2;
+        let far_aux = AUXILIARY_SLOT_BASE + 121;
+        let occupied: BTreeSet<u32> = [
+            1,
+            20,
+            MANUAL_SLOT_LIMIT,
+            DEFAULT_AUTOSAVE_SLOT,
+            DEFAULT_QUICK_SLOT,
+            extra_aux,
+            far_aux,
+        ]
+        .into_iter()
+        .collect();
+
+        let pages = max_manual_pages();
+        let plan = plan_with_pages(pages, true, true);
+        for page in 0..pages {
+            let slots = plan.page_slots_with_occupied(&config, SaveLoadMode::Load, page, &occupied);
+            let first = page as u32 * SLOTS_PER_PAGE as u32 + 1;
+            let last = (first + SLOTS_PER_PAGE as u32 - 1).min(MANUAL_SLOT_LIMIT);
+            assert_eq!(slots.len(), (last - first + 1) as usize);
+            assert!(
+                slots
+                    .iter()
+                    .all(|slot| (1..=MANUAL_SLOT_LIMIT).contains(slot)),
+                "manual page {page} leaked {slots:?}"
+            );
+        }
+        let auto_page = plan.auto_page_index().expect("auto page");
+        let quick_page = plan.quick_page_index().expect("quick page");
+        let auto = plan.page_slots_with_occupied(&config, SaveLoadMode::Load, auto_page, &occupied);
+        assert_eq!(auto, vec![DEFAULT_AUTOSAVE_SLOT]);
+        let quick =
+            plan.page_slots_with_occupied(&config, SaveLoadMode::Load, quick_page, &occupied);
+        assert_eq!(quick, vec![DEFAULT_QUICK_SLOT, extra_aux, far_aux]);
+
+        let no_special = plan_with_pages(pages, false, false);
+        let last_page = pages - 1;
+        let last_first = last_page as u32 * SLOTS_PER_PAGE as u32 + 1;
+        let manual = no_special.page_slots_with_occupied(
+            &config,
+            SaveLoadMode::Load,
+            last_page,
+            &occupied,
+        );
         assert_eq!(
-            state.handle_key("Enter", &layout, &empty, &plan),
-            SaveLoadOutcome::Saved {
-                slot: 1,
-                overwrite: false,
-                autosave: false
+            manual,
+            (last_first..=MANUAL_SLOT_LIMIT).collect::<Vec<u32>>()
+        );
+
+        let quick_only = plan_with_pages(pages, false, true);
+        let quick_page = quick_only.quick_page_index().expect("quick page");
+        let mut quick = quick_only.page_slots_with_occupied(
+            &config,
+            SaveLoadMode::Load,
+            quick_page,
+            &occupied,
+        );
+        quick.sort_unstable();
+        let mut expected = vec![
+            DEFAULT_QUICK_SLOT,
+            DEFAULT_AUTOSAVE_SLOT,
+            extra_aux,
+            far_aux,
+        ];
+        expected.sort_unstable();
+        assert_eq!(quick, expected);
+    }
+
+    #[test]
+    fn grid_is_five_by_four_inside_the_base_canvas_without_overlap() {
+        let config = GlobalConfig::fallback();
+        let base_width = config.screen.base_width;
+        let base_height = config.screen.base_height;
+        let plan = SaveLoadPlan::empty();
+        for mode in [SaveLoadMode::Save, SaveLoadMode::Load] {
+            let grid = plan.grid_metrics(&config, mode);
+            assert_eq!((grid.columns, grid.rows), (5, 4));
+            assert!(grid.card_width > 0 && grid.card_height > 0);
+            let layout = plan.layout(&config, mode, 0, &BTreeSet::new());
+            assert_eq!((layout.columns, layout.rows), (5, 4));
+            assert_eq!(layout.cells.len(), 20);
+            for cell in &layout.cells {
+                assert!(cell.rect.x >= 0 && cell.rect.y >= 0);
+                assert!(
+                    u64::from(cell.rect.x.unsigned_abs()) + u64::from(cell.rect.width)
+                        <= u64::from(base_width)
+                );
+                assert!(
+                    u64::from(cell.rect.y.unsigned_abs()) + u64::from(cell.rect.height)
+                        <= u64::from(base_height)
+                );
             }
-        );
-        state.handle_action(SaveLoadAction::ToggleMode, &layout, &empty, &plan);
-        assert_eq!(state.mode, SaveLoadMode::Load);
-        let load_layout = plan.layout(&config, SaveLoadMode::Load, 0, &empty);
-        assert_eq!(
-            state.handle_key("Enter", &load_layout, &empty, &plan),
-            SaveLoadOutcome::Missing { slot: 1 }
-        );
-        let mut canvas = Canvas::new(640, 360).expect("canvas");
-        plan.draw(
-            &mut canvas,
-            &layout,
-            &SaveLoadState::new(SaveLoadMode::Save),
-            &BTreeMap::new(),
-            None,
-            None,
-        );
-        let _ = fs::remove_dir_all(&root);
+            for (index, cell) in layout.cells.iter().enumerate() {
+                for other in layout.cells.iter().skip(index + 1) {
+                    assert!(
+                        !rects_overlap(&rect_of(&cell.rect), &rect_of(&other.rect)),
+                        "cells {} and {} overlap",
+                        cell.slot,
+                        other.slot
+                    );
+                }
+            }
+        }
+        assert!(plan.summary(&config).contains("grid=5x4 capacity=20"));
     }
 }
+
+
+

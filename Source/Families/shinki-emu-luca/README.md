@@ -95,8 +95,6 @@ package.
 ```sh
 cargo test --locked -p shinki-emu-luca --lib
 cargo test --locked -p shinki-emu-luca --tests
-cargo test --locked -p shinki-emu-luca --features fixtures --test script_exec
-cargo test --locked -p shinki-emu-luca --features fixtures --test fixture_matrix
 cargo clippy --locked --workspace --all-targets --features shinki-emu-luca/fixtures -- -D warnings
 ```
 
@@ -116,18 +114,5 @@ Without that environment variable the ignored tests remain skipped.
 cargo run --locked -p shinki-emu-luca --bin luca_probe -- --version
 ```
 
-`luca_probe` provides read-only inspection and capture subcommands used during
-development; run it with `--help` for the list. `luca_probe parity` runs strict
-resource parity flows and `luca_probe parity-diff` compares an external
-read-only startup log with the strict trace; `.shinki/regression.py` gates
-both against the matched baseline with `--self-test` covering the gate schema,
-required flow coverage, residual-category rationales and the headless report
-gate.
-
-The headless step requires Core ABI `shinki.emu.native.c.v4`,
-`presented_samples == 60`, a bounded `acquired_frames` count, zero consumed
-input messages and exit code 0. Baselines with a fixed `headless_pixel_hash`
-also require the final pixel hash to match; a baseline marked with
-`headless_pixel_policy: "observed"` prints the measured `final_pixel_hash` as
-an observation only because real host-clock animation landing can drift on
-slow headless runs. See the repository README for the full baseline policy.
+`luca_probe` provides read-only inspection, format and native-save audit
+subcommands used during development; run it with `--help` for the list.

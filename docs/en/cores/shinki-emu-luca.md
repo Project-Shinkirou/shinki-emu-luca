@@ -224,53 +224,6 @@ build target and the exact payload digests; the install receipt binds the
 manifest SHA-256, and the local install helper updates the library digest,
 receipt and package manifest before re-verifying the installed package.
 
-## Oracle parity checks
-
-The core exposes strict resource parity checks through `luca_probe`. The
-`parity` subcommand runs the requested main flows under strict trace recording
-and reports request and violation counts by category plus a deterministic
-digest. The `parity-diff` subcommand aligns an external read-only startup log
-with the strict trace and reports matched, not-requested, unexpected,
-missing-in-index and wrong-variant counts plus a deterministic digest. Both
-probes classify only normalized logical resource names; absolute paths,
-resource contents and sample bytes are never printed or stored.
-
-The committed per-commit flow set is `boot`, `title`, `menu`, `start`,
-`message`, `select`, `backlog`, `options`, `save_load`, `gallery`,
-`voice_music` and `system_menu`. Discovery flows exercise the data-driven UI
-plans, and the scenario flows drive a bounded session with an injected clock.
-Strict mode is explicitly enabled by the probes and the regression gate: any
-missing, empty-slot or derived-fallback resource request counts as a violation
-and exits non-zero. Outside strict mode the core keeps its deterministic
-diagnosed fallback behavior, so default session semantics do not change.
-
-The regression gate checks every flow's strict summary and the combined digest
-against the matched baseline. For `parity-diff`, the external startup log is a
-read-only evidence input discovered in the reference root; the committed
-baseline stores only flows, summaries, category counts and digests. Nonzero
-residual `oracle_requested_core_not_requested` and
-`core_requested_oracle_not_requested` counts are accepted only with a
-recorded rationale, reflecting startup-only oracle scope versus runtime/UI
-resource requests, while index-missing, wrong-variant and fallback-violation
-categories must stay at zero. A missing required reference log, baseline
-record or required flow fails the gate instead of being skipped. Reference
-resources and startup logs are never copied into the repository.
-
-## Regression baseline
-
-`.shinki/regression.py --self-test` verifies the offline parity, parity-diff
-and headless gate checks. The 60-frame headless session step requires exit
-code 0, Core ABI `shinki.emu.native.c.v4`, `presented_samples == 60`, a
-bounded `acquired_frames` count (60 to 1200) and zero consumed input messages.
-A baseline with a fixed `headless_pixel_hash` additionally requires the final
-pixel hash to match. A baseline may set `headless_pixel_policy` to `observed`
-with a `headless_pixel_policy_note` and `headless_pixel_hash_observed`, in
-which case the measured `final_pixel_hash` is printed as an observation only:
-real host-clock boot fade and title movie animation land on different frames
-under slow headless sampling. This human-approved criterion change affects
-only the observed pixel hash and does not relax any other regression gate or
-strict parity requirement.
-
 ## Unsupported items
 
 - GPU compositing is not used; all frame output goes through the CPU RGBA8

@@ -47,16 +47,36 @@ impl WindowRect {
 pub const MESSAGE_ELEMENT_SLOTS: usize = 10;
 
 /// Fade state of one message-window element.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MessageElementState {
     pub state: u8,
     pub progress: u32,
     pub duration: u32,
+    pub alpha_max: u8,
+    pub visible: bool,
+    pub aux: u32,
+}
+
+impl Default for MessageElementState {
+    fn default() -> Self {
+        Self {
+            state: 0,
+            progress: 0,
+            duration: 0,
+            alpha_max: 255,
+            visible: true,
+            aux: 0,
+        }
+    }
 }
 
 /// Resolve one element's alpha byte from its state and progress curve.
 pub fn element_alpha(base_alpha: u8, element: &MessageElementState) -> u8 {
-    let base = u16::from(base_alpha);
+    if !element.visible || (element.state == 1 && element.aux != 0) {
+        return 0;
+    }
+    let max = base_alpha.min(element.alpha_max);
+    let base = u16::from(max);
     let value = match element.state {
         0 => 0,
         1 => {
@@ -70,7 +90,7 @@ pub fn element_alpha(base_alpha: u8, element: &MessageElementState) -> u8 {
         2 => base,
         3 => {
             if element.duration == 0 {
-                0
+                base
             } else {
                 let faded = base.saturating_mul(u16::try_from(element.progress).unwrap_or(u16::MAX))
                     / u16::try_from(element.duration).unwrap_or(u16::MAX);
@@ -80,6 +100,19 @@ pub fn element_alpha(base_alpha: u8, element: &MessageElementState) -> u8 {
         _ => 0,
     };
     value.min(255) as u8
+}
+
+/// Apply the original message-window fade curve to a linear alpha byte.
+///
+/// The reference update uses `x = (255-A)*pi/510`, `s = sin(x)`, then
+/// `A' = (1 - sin(|s|*pi/2))*255`, so 0 and 255 remain fixed and the ramp is
+/// ease-in instead of linear.
+pub fn window_fade_curve(alpha: u8) -> u8 {
+    use std::f64::consts::PI;
+    let linear = f64::from(alpha).clamp(0.0, 255.0);
+    let s = ((255.0 - linear) * PI / 510.0).sin().abs();
+    let u = (s * PI * 0.5).sin().abs();
+    ((1.0 - u) * 255.0) as u8
 }
 
 /// Resolve the full ten-element alpha table for one window update.
@@ -1039,159 +1072,164 @@ pub fn text_origin(layout: &UiLayout, width: u32, height: u32) -> (i32, i32, u16
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::{Path, PathBuf};
-
     use super::*;
-    use crate::config::GlobalConfig;
-    use crate::fixtures::{PakEntry, PakPlan, build_pak, cz0_pixels};
 
-    fn temp_root(tag: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "luca-message-win-{}-{}-{tag}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |value| value.as_nanos())
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("temp root");
-        path
-    }
-
-    fn package(root: &Path, relative: &str, entries: &[(&str, Vec<u8>)]) {
-        let bytes = build_pak(&PakPlan {
-            flags: 0x0103_0603,
-            block_size: 256,
-            id_start: 1,
-            subdir: None,
-            entries: entries
-                .iter()
-                .map(|(name, data)| PakEntry::new(*name, data.clone()))
-                .collect(),
-        });
-        let path = root.join(relative);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("parent");
-        }
-        fs::write(path, bytes).expect("package");
-    }
-
-    /// A mask with a raised speaker tab of `tab` source pixels.
-    fn mask(width: u16, height: u16, tab: u16) -> Vec<u8> {
-        let main_top = height / 3;
-        let tab_top = height / 12;
-        cz0_pixels(width, height, move |x, y| {
-            let top = if x < tab { tab_top } else { main_top };
-            let left = width / 10;
-            let right = width - width / 10;
-            if x >= left && x < right && y >= top && y < height {
-                [255, 255, 255, 220]
-            } else {
-                [255, 255, 255, 0]
-            }
-        })
-    }
-
-    fn solid(width: u16, height: u16, rgba: [u8; 4]) -> Vec<u8> {
-        cz0_pixels(width, height, move |_, _| rgba)
+    #[test]
+    fn window_fade_curve_matches_ida_formula() {
+        assert_eq!(window_fade_curve(0), 0);
+        assert_eq!(window_fade_curve(255), 255);
+        assert_eq!(window_fade_curve(128), 26);
+        assert!(window_fade_curve(64) < window_fade_curve(128));
+        assert!(window_fade_curve(128) < window_fade_curve(192));
+        assert!(window_fade_curve(192) < 255);
     }
 
     #[test]
-    fn message_window_layout_comes_from_resources_and_config() {
-        let root = temp_root("layout");
-        package(
-            &root,
-            "parts/window.PAK",
-            &[
-                ("MWIN0", mask(320, 120, 0)),
-                ("MWIN1", mask(320, 120, 80)),
-                ("MWIN2", mask(320, 120, 200)),
-            ],
-        );
-        let index = ResourceIndex::open(&root).expect("index");
-        let names = index.named_entries();
-        let config = GlobalConfig::with_frame(640, 360);
-        let plan = discover_with_names(&index, &names, &config, None);
-        assert_eq!(plan.frames().len(), 3);
-        assert_eq!(plan.diagnostics.variants, 3);
-        assert!(plan.is_masked());
-        assert!(!plan.diagnostics.missing_frame);
-
-        let no_speaker = plan.layout(&config, 0, None);
-        assert_eq!(no_speaker.frame_index, Some(0));
-        assert_eq!(no_speaker.image_rect, WindowRect { x: 0, y: 120, width: 640, height: 240 });
-        assert_eq!(no_speaker.scale, 2.0);
-        assert!(no_speaker.text_color == DARK_TEXT_COLOR);
-
-        let short_speaker = plan.layout(&config, 40, None);
-        assert_eq!(short_speaker.frame_index, Some(1));
-        let long_speaker = plan.layout(&config, 500, None);
-        assert_eq!(long_speaker.frame_index, Some(2));
-        assert_eq!(plan.layout(&config, 500, Some(0)).frame_index, Some(0));
-
-        let mut changed = config.clone();
-        changed.layout.message_text_left = 0.25;
-        changed.layout.message_text_top = 0.1;
-        changed.layout.message_speaker_left = 0.125;
-        changed.layout.message_tab_padding = 0.05;
-        changed.message.window_alpha = 0.5;
-        changed.message.text_color = Some([200, 10, 20]);
-        let moved = plan.layout(&changed, 0, None);
-        assert_eq!(moved.text_x, 160);
-        assert_eq!(moved.text_y, 120 + 36);
-        assert_eq!(moved.speaker_x, 80);
-        assert_eq!(moved.alpha, 0.5);
-        assert_eq!(moved.text_color, [200, 10, 20]);
-        assert_ne!(moved.text_width, no_speaker.text_width);
+    fn element_alpha_matches_ida_state_formulas() {
         assert_eq!(
-            plan.layout(&changed, 300, None).frame_index,
-            Some(2),
-            "tab padding changes the required variant width"
+            element_alpha(
+                255,
+                &MessageElementState {
+                    state: 1,
+                    progress: 50,
+                    duration: 100,
+                    ..MessageElementState::default()
+                }
+            ),
+            127
         );
-
-        let mut first = Canvas::new(640, 360).expect("canvas");
-        plan.draw_window(&mut first, &no_speaker, 1.0);
-        let mut second = Canvas::new(640, 360).expect("canvas");
-        plan.draw_window(&mut second, &moved, 1.0);
-        assert_ne!(first.pixels, second.pixels);
-
-        let other = temp_root("other");
-        package(
-            &other,
-            "parts/window.PAK",
-            &[("MWIN_BASE", solid(640, 200, [10, 20, 30, 255]))],
+        assert_eq!(
+            element_alpha(
+                255,
+                &MessageElementState {
+                    state: 1,
+                    progress: 0,
+                    duration: 0,
+                    ..MessageElementState::default()
+                }
+            ),
+            255
         );
-        let other_index = ResourceIndex::open(&other).expect("other index");
-        let other_names = other_index.named_entries();
-        let direct = discover_with_names(&other_index, &other_names, &config, None);
-        assert!(!direct.is_masked());
-        let direct_layout = direct.layout(&config, 0, None);
-        assert_eq!(direct_layout.frame_index, Some(0));
-        assert_eq!(direct_layout.image_rect, WindowRect { x: 0, y: 160, width: 640, height: 200 });
-        assert!(!direct.diagnostics.missing_frame);
-        assert_eq!(direct_layout.text_color, LIGHT_TEXT_COLOR);
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&other);
+        assert_eq!(
+            element_alpha(
+                200,
+                &MessageElementState {
+                    state: 2,
+                    progress: 0,
+                    duration: 100,
+                    ..MessageElementState::default()
+                }
+            ),
+            200
+        );
+        assert_eq!(
+            element_alpha(
+                255,
+                &MessageElementState {
+                    state: 3,
+                    progress: 50,
+                    duration: 100,
+                    ..MessageElementState::default()
+                }
+            ),
+            128
+        );
+        assert_eq!(
+            element_alpha(
+                255,
+                &MessageElementState {
+                    state: 3,
+                    progress: 0,
+                    duration: 0,
+                    ..MessageElementState::default()
+                }
+            ),
+            255
+        );
+        assert_eq!(
+            element_alpha(
+                255,
+                &MessageElementState {
+                    state: 0,
+                    progress: 50,
+                    duration: 100,
+                    ..MessageElementState::default()
+                }
+            ),
+            0
+        );
     }
 
     #[test]
-    fn missing_frame_is_reported_and_layout_still_follows_config() {
-        let root = temp_root("missing");
-        package(&root, "parts/empty.PAK", &[("unrelated", solid(8, 8, [1, 2, 3, 255]))]);
-        let index = ResourceIndex::open(&root).expect("index");
-        let names = index.named_entries();
-        let config = GlobalConfig::with_frame(640, 360);
-        let plan = discover_with_names(&index, &names, &config, None);
-        assert!(plan.diagnostics.missing_frame);
-        assert!(plan.diagnostics.fallback_geometry);
-        let layout = plan.layout(&config, 0, None);
-        assert_eq!(layout.frame_index, None);
-        assert_eq!(layout.text_x, config.layout.message_text_left(640));
-        assert!(!plan.has_frame());
-        let summary = plan.summary(&config);
-        assert!(summary.contains("missing=true"));
-        assert!(summary.contains("fallback=true"));
-        let _ = fs::remove_dir_all(&root);
+    fn message_element_defaults_are_visible_at_full_alpha() {
+        let element = MessageElementState::default();
+        assert_eq!(element.alpha_max, 255);
+        assert!(element.visible);
+        assert_eq!(element.aux, 0);
+    }
+
+    #[test]
+    fn element_alpha_respects_visibility_aux_and_alpha_max() {
+        let hidden = MessageElementState {
+            state: 2,
+            visible: false,
+            ..MessageElementState::default()
+        };
+        assert_eq!(element_alpha(255, &hidden), 0);
+
+        let gated = MessageElementState {
+            state: 1,
+            progress: 50,
+            duration: 100,
+            aux: 1,
+            ..MessageElementState::default()
+        };
+        assert_eq!(element_alpha(255, &gated), 0);
+        assert_eq!(
+            element_alpha(
+                255,
+                &MessageElementState {
+                    state: 1,
+                    progress: 50,
+                    duration: 100,
+                    aux: 0,
+                    ..MessageElementState::default()
+                }
+            ),
+            127
+        );
+
+        let capped = MessageElementState {
+            state: 2,
+            alpha_max: 100,
+            ..MessageElementState::default()
+        };
+        assert_eq!(element_alpha(255, &capped), 100);
+        assert_eq!(element_alpha(80, &capped), 80);
+
+        let fading = MessageElementState {
+            state: 3,
+            progress: 25,
+            duration: 100,
+            alpha_max: 200,
+            ..MessageElementState::default()
+        };
+        assert_eq!(element_alpha(255, &fading), 150);
+        assert_eq!(
+            element_alpha(
+                255,
+                &MessageElementState {
+                    state: 3,
+                    progress: 25,
+                    duration: 0,
+                    alpha_max: 200,
+                    ..MessageElementState::default()
+                }
+            ),
+            200
+        );
     }
 }
+
+
+

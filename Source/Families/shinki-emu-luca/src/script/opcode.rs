@@ -61,10 +61,12 @@ const fn plain(opcode: u8, name: &'static str, flags: u16) -> OpcodeEntry {
 
 /// Entries read from the reference engine's own mnemonic table.
 ///
-/// The shipped engine keeps a 140-entry name table in its read-only section and
-/// a pointer array that indexes it by opcode number, so the numbering below is
-/// the engine's, not an inference. Every number the fact base had already
-/// pinned agrees with it, including `END` = 25 and `MESSAGE` = 36.
+/// The shipped engine keeps its executable mnemonics in a read-only name table
+/// and a pointer array that indexes it by opcode number, so the numbering below
+/// is the engine's, not an inference. Every number the fact base had already
+/// pinned agrees with it, including `END` = 25 and `MESSAGE` = 36. The three
+/// non-executable tail names (`MANPU`, `SCENARIO`, `UNKNOWN`) are deliberately
+/// absent: they are sentinels next to the table, not opcode entries.
 ///
 /// The flag masks are the values `luca_probe opcodes` observed; a zero mask
 /// means the reference scripts never execute that opcode, so its flag forms are
@@ -303,10 +305,15 @@ pub const DEFAULT: &[OpcodeEntry] = &[
     plain(134, "CLOSE_PRELOAD_FILE", 0),
     plain(135, "CLEAR_UNDO_INFO", 0),
     plain(136, "BACKJUMP_LOG_RESTORE_POINT", 0),
-    plain(137, "MANPU", 0),
-    plain(138, "SCENARIO", 0),
-    plain(139, "UNKNOWN", 0),
 ];
+
+/// Non-executable sentinel names stored beside the engine opcode table.
+const OPCODE_TAIL_NAMES: [&str; 3] = ["MANPU", "SCENARIO", "UNKNOWN"];
+
+/// Whether `name` is one of the non-executable sentinel tail names.
+fn is_opcode_tail_name(name: &str) -> bool {
+    OPCODE_TAIL_NAMES.contains(&name)
+}
 
 /// Name of an established opcode, or `None` for a number with no recorded
 /// meaning.
@@ -371,6 +378,7 @@ pub enum Sem {
     CloseWindow,
     LogBegin,
     LogBreak,
+    LogPause,
     LogEnd,
     Voice,
     VoiceStop,
@@ -405,6 +413,11 @@ pub enum Sem {
     EvScroll,
     Quake,
     Movie,
+    Ex,
+    Draw,
+    CharVolume,
+    Dialog,
+    Printf,
 }
 
 /// Map an engine mnemonic to the semantic slot this core handles. Names that
@@ -459,6 +472,7 @@ pub fn semantic_from_name(name: &str) -> Option<Sem> {
         "CLOSE_WINDOW" => Sem::CloseWindow,
         "LOG_BEGIN" => Sem::LogBegin,
         "LOG_BREAK" => Sem::LogBreak,
+        "LOG_PAUSE" => Sem::LogPause,
         "LOG_END" => Sem::LogEnd,
         "VOICE" => Sem::Voice,
         "VOICE_STOP" => Sem::VoiceStop,
@@ -493,6 +507,11 @@ pub fn semantic_from_name(name: &str) -> Option<Sem> {
         "EVSCROLL" => Sem::EvScroll,
         "QUAKE" => Sem::Quake,
         "MOVIE" => Sem::Movie,
+        "EX" => Sem::Ex,
+        "DRAW" => Sem::Draw,
+        "CHAR_VOLUME" => Sem::CharVolume,
+        "DIALOG" => Sem::Dialog,
+        "PRINTF" => Sem::Printf,
         _ => return None,
     })
 }
@@ -511,6 +530,33 @@ impl Lookup<'_> {
             Self::Unknown(_) => None,
         }
     }
+}
+
+/// Branch metadata recorded for a mnemonic, when the format fact base pins it.
+fn jump_for_name(name: &str) -> Option<Jump> {
+    match name {
+        "GOTO" | "GOSUB" | "IFN" => Some(Jump::TAIL_WITH_MODE),
+        _ => None,
+    }
+}
+
+/// Whether the recorded wait scan treats a mnemonic as host-blocking.
+fn blocks_for_name(name: &str) -> bool {
+    matches!(
+        name,
+        "MESSAGE_WAIT"
+            | "WAIT_COUNT"
+            | "WAIT_TIME"
+            | "WAIT_TEXTFEED"
+            | "COUNTER_WAIT"
+            | "WAIT"
+            | "WAIT_BSKIP"
+            | "BGM_WAIT_START"
+            | "BGM_WAIT_FADE"
+            | "SE_WAIT"
+            | "SE_WAIT_COUNT"
+            | "SE_WAIT_FADE"
+    )
 }
 
 /// A lookup table that an external engine profile can overlay on [`DEFAULT`].
@@ -543,15 +589,21 @@ impl Table {
     /// Build a table from an engine's own ordered mnemonic list.
     ///
     /// Index in `names` is the opcode number; names past 255 are ignored by the
-    /// one-byte opcode space. Entries carry only the name, because flags, jump
-    /// layouts and blocking behaviour are inferred per semantic slot by the
-    /// layers that execute the instruction.
+    /// one-byte opcode space. Entries carry only the name because the engine
+    /// list has no per-entry flags; jump layout and blocking metadata are
+    /// derived from the recorded mnemonic where the fact base pins it, and stay
+    /// absent/false for every other name instead of being fabricated. The
+    /// non-executable tail sentinels (`MANPU`, `SCENARIO`, `UNKNOWN`) are
+    /// ignored.
     pub fn from_names(names: &[String]) -> Self {
         let mut table = Self {
             entries: [None; 256],
             names: std::array::from_fn(|_| None),
         };
         for (opcode, name) in names.iter().take(256).enumerate() {
+            if is_opcode_tail_name(name) {
+                continue;
+            }
             table.names[opcode] = Some(name.clone());
         }
         table
@@ -561,7 +613,9 @@ impl Table {
     /// how a profile overrides the built-in recording.
     pub fn overlay(&mut self, entries: impl IntoIterator<Item = OpcodeEntry>) {
         for recorded in entries {
-            self.entries[usize::from(recorded.opcode)] = Some(recorded);
+            let opcode = usize::from(recorded.opcode);
+            self.entries[opcode] = Some(recorded);
+            self.names[opcode] = None;
         }
     }
 
@@ -587,14 +641,18 @@ impl Table {
     pub fn is_blocking(&self, opcode: u8) -> bool {
         match self.get(opcode) {
             Lookup::Known(recorded) => recorded.blocks,
-            Lookup::Unknown(_) => false,
+            Lookup::Unknown(_) => self.names[usize::from(opcode)]
+                .as_deref()
+                .is_some_and(blocks_for_name),
         }
     }
 
     pub fn jump(&self, opcode: u8) -> Option<Jump> {
         match self.get(opcode) {
             Lookup::Known(recorded) => recorded.jump,
-            Lookup::Unknown(_) => None,
+            Lookup::Unknown(_) => self.names[usize::from(opcode)]
+                .as_deref()
+                .and_then(jump_for_name),
         }
     }
 }
@@ -719,12 +777,19 @@ mod tests {
             );
         }
 
-        // The engine's table holds exactly this many entries, from EQU at 0 to
-        // UNKNOWN at the end; a shorter table would mean a name was dropped and
-        // every number after it shifted.
-        assert_eq!(DEFAULT.len(), 140);
+        // The executable table holds exactly this many entries, from EQU at 0
+        // through BACKJUMP_LOG_RESTORE_POINT at 136; a shorter table would mean
+        // a name was dropped and every number after it shifted. The three
+        // non-executable tail names are not entries.
+        assert_eq!(DEFAULT.len(), 137);
         assert_eq!(DEFAULT[0].name, "EQU");
-        assert_eq!(DEFAULT[DEFAULT.len() - 1].name, "UNKNOWN");
+        assert_eq!(DEFAULT[DEFAULT.len() - 1].name, "BACKJUMP_LOG_RESTORE_POINT");
+        for tail in ["MANPU", "SCENARIO", "UNKNOWN"] {
+            assert!(
+                DEFAULT.iter().all(|entry| entry.name != tail),
+                "tail sentinel {tail} must not be executable"
+            );
+        }
 
         // Only the numbers the reference actually executes carry a flag mask.
         let executed = DEFAULT.iter().filter(|entry| entry.flags != 0).count();
@@ -733,6 +798,55 @@ mod tests {
         let names: std::collections::BTreeSet<_> =
             DEFAULT.iter().map(|entry| entry.name).collect();
         assert_eq!(names.len(), DEFAULT.len(), "names must not repeat");
+    }
+
+    #[test]
+    fn flow_and_audio_semantics_cover_recorded_names() {
+        const SEMANTICS: [(&str, Sem); 5] = [
+            ("EX", Sem::Ex),
+            ("DRAW", Sem::Draw),
+            ("CHAR_VOLUME", Sem::CharVolume),
+            ("DIALOG", Sem::Dialog),
+            ("PRINTF", Sem::Printf),
+        ];
+        for (name, expected) in SEMANTICS {
+            assert!(
+                DEFAULT.iter().any(|entry| entry.name == name),
+                "{name} must be in the recorded executable table"
+            );
+            assert_eq!(semantic_from_name(name), Some(expected), "{name}");
+        }
+        assert_eq!(semantic_from_name("MANPU"), None);
+        assert_eq!(semantic_from_name("SCENARIO"), None);
+        assert_eq!(semantic_from_name("UNKNOWN"), None);
+    }
+
+    #[test]
+    fn profile_names_derive_metadata_and_ignore_tail_sentinels() {
+        let mut names: Vec<String> = DEFAULT
+            .iter()
+            .map(|entry| entry.name.to_owned())
+            .collect();
+        let main_len = names.len();
+        names.extend(["MANPU", "SCENARIO", "UNKNOWN"].map(str::to_owned));
+        let table = Table::from_names(&names);
+
+        for entry in DEFAULT {
+            assert_eq!(table.name(entry.opcode), Some(entry.name));
+            assert_eq!(table.jump(entry.opcode), entry.jump, "jump {}", entry.name);
+            assert_eq!(
+                table.is_blocking(entry.opcode),
+                entry.blocks,
+                "blocks {}",
+                entry.name
+            );
+        }
+        for offset in 0..3 {
+            let opcode = u8::try_from(main_len + offset).expect("tail fits opcode space");
+            assert_eq!(table.name(opcode), None, "tail opcode {opcode}");
+            assert_eq!(table.jump(opcode), None);
+            assert!(!table.is_blocking(opcode));
+        }
     }
 
     #[test]

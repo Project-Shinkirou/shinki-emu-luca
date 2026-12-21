@@ -30,13 +30,13 @@ use crate::discovery::{BootFailure, BootScript, discover_boot_script};
 use crate::error::LucaError;
 use crate::exe::EngineProfile;
 use crate::mvt::{MvtDecoder, MvtFrame, MvtLoop};
-use crate::oracle::{parity, trace};
 use crate::profile::ResourceIndex;
 use crate::save::Directories;
 use crate::save::format::SlotCoreState;
 use crate::save::manager::SaveDataManager;
 use crate::save::native::{
-    self as native_save, NativeBodyState, NativeScriptPosition, NativeSlotImport, NativeVariant,
+    self as native_save, NativeBodyFrame, NativeBodyState, NativeScriptPosition, NativeSlotImport,
+    NativeVariant,
 };
 use crate::save::system::SystemDataStore;
 use crate::scene::canvas::{self, Canvas, RenderStats, TextureSource};
@@ -56,16 +56,21 @@ use crate::ui::gallery::{
     self, GalleryMode, GalleryOutcome, GalleryPlan, GalleryState, GalleryVisuals,
 };
 use crate::ui::hud::{HudAction, HudButtonState, HudControlPlan, HudLayout};
-use crate::ui::message_win::{MessageWindowLayout, MessageWindowPlan};
+use crate::ui::message_win::{
+    MESSAGE_ELEMENT_SLOTS, MessageElementState, MessageWindowLayout, MessageWindowPlan,
+    element_alphas,
+    window_fade_curve,
+};
 use crate::ui::options::{OptionsOutcome, OptionsPlan, OptionsState};
 use crate::ui::save_load::{
     AutosaveIndicator, SaveConfirmKind, SaveLoadAction, SaveLoadMode, SaveLoadOutcome,
     SaveLoadPlan, SaveLoadState, SaveSlotView,
 };
 use crate::ui::select::{SelectLayout, SelectPlan};
+use crate::ui::input::SelectorDispatchGate;
 use crate::ui::system_menu::{
     LanguageListOutcome, LanguageListState, SystemMenuAction, SystemMenuConfirmKind,
-    SystemMenuOutcome, SystemMenuPlan, SystemMenuState,
+    SystemMenuOutcome, SystemMenuPlan, SystemMenuState, confirm_layout, language_list_layout,
 };
 use crate::ui::title::TitleMenuAction;
 use crate::ui::voice_music::{
@@ -73,8 +78,11 @@ use crate::ui::voice_music::{
     VoiceCollectionOutcome, VoiceCollectionState,
 };
 use crate::ui::{self, TitleScreen, UiDiagnostics, UiPack};
-use crate::vm::audio::{AudioCommand as VmAudioCommand, Volume};
-use crate::vm::exec::{Clock, StepOutcome, Vm};
+use crate::vm::audio::{
+    AudioCommand as VmAudioCommand, Bgm, Se, SeChannel, SeStop, Volume, allocate_se_channel,
+    decode_se_channel, ticks_to_frames,
+};
+use crate::vm::exec::{Clock, StepOutcome, Vm, VmScriptFrame};
 use crate::vm::flag::ControlEvent;
 use crate::vm::message::{Event, EventKind};
 use crate::vm::state::{State, StringVarSnapshot};
@@ -151,6 +159,7 @@ pub enum RuntimeWait {
     None,
     Message,
     MessageWait,
+    TextFeed,
     Select,
 }
 
@@ -160,6 +169,7 @@ impl RuntimeWait {
             Self::None => "none",
             Self::Message => "message",
             Self::MessageWait => "message_wait",
+            Self::TextFeed => "textfeed",
             Self::Select => "select",
         }
     }
@@ -220,6 +230,7 @@ pub struct VmOutcomeCounts {
     pub task_yields: BTreeMap<u16, usize>,
     pub fast_forward_stops: BTreeMap<u8, usize>,
     pub message_suspensions: usize,
+    pub textfeed_suspensions: usize,
     pub select_suspensions: usize,
     pub errors: usize,
     pub last_error: Option<RuntimeFailure>,
@@ -235,6 +246,7 @@ impl VmOutcomeCounts {
                 self.waiting += 1;
                 self.last_wait_until_micros = Some(until_micros);
             }
+            StepOutcome::TextFeed => self.textfeed_suspensions += 1,
             StepOutcome::Task { id } => *self.task_yields.entry(id).or_insert(0) += 1,
             StepOutcome::FastForwardStop { value } => {
                 *self.fast_forward_stops.entry(value).or_insert(0) += 1;
@@ -257,6 +269,7 @@ pub struct RuntimeEvents {
     pub close_windows: usize,
     pub log_begin: usize,
     pub log_break: usize,
+    pub log_pause: usize,
     pub log_end: usize,
     pub audio_bgm: usize,
     pub audio_se: usize,
@@ -301,6 +314,7 @@ pub struct RuntimeDiagnostics {
     pub events: RuntimeEvents,
     pub window_visible: bool,
     pub message_visible: bool,
+    pub window_element_alphas: [u8; MESSAGE_ELEMENT_SLOTS],
     pub message_frame: Option<usize>,
     pub select_visible: bool,
     pub select_style: &'static str,
@@ -333,6 +347,7 @@ pub struct RuntimeDiagnostics {
     pub auto_advances: usize,
     pub skip_advances: usize,
     pub skip_blocked: usize,
+    pub wait_skips: usize,
     pub voice_active: usize,
     pub voice_started: usize,
     pub voice_interrupted: usize,
@@ -482,13 +497,6 @@ pub struct RuntimeDiagnostics {
     pub task_compat_total: usize,
     /// Why boot discovery failed to select a script, when it did.
     pub boot_failure: Option<BootFailure>,
-    pub resource_trace_requests: usize,
-    pub resource_trace_fallbacks: usize,
-    pub resource_trace_missing: usize,
-    pub resource_trace_dropped: usize,
-    pub resource_trace_digest: String,
-    pub parity_violations: usize,
-    pub parity_categories: BTreeMap<String, usize>,
     pub input_ignored: usize,
     pub input_debounced: usize,
 }
@@ -533,7 +541,7 @@ impl TextureSource for IndexTextures<'_> {
             .resources
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        trace::with_purpose("background", || index.image_by_id(image))
+        index.image_by_id(image)
     }
 }
 
@@ -585,6 +593,7 @@ enum PendingWait {
     None,
     Message,
     MessageWait,
+    TextFeed,
     Select,
 }
 
@@ -599,6 +608,46 @@ enum OverlaySurface {
     Gallery,
     SaveLoad,
     Options,
+}
+/// Item kinds within one selector surface, folded into the dispatch gate id
+/// so equally numbered items on different overlays do not share a throttle.
+const SELECTOR_SURFACE_CHOICE: u32 = 1;
+const SELECTOR_SURFACE_SYSTEM_MENU: u32 = 2;
+const SELECTOR_SURFACE_OPTIONS: u32 = 3;
+const SELECTOR_SURFACE_LANGUAGE: u32 = 4;
+const SELECTOR_SURFACE_GALLERY: u32 = 5;
+const SELECTOR_SURFACE_SAVE_LOAD: u32 = 6;
+
+fn selector_pointer_dispatch(
+    gate: &mut SelectorDispatchGate,
+    surface: u32,
+    item: u32,
+    now_micros: u64,
+) -> bool {
+    let id = ((surface & 0xff) << 24) | (item & 0x00ff_ffff);
+    gate.try_dispatch(id, now_micros as f64 / 1000.0)
+}
+
+fn system_menu_pointer_target(
+    state: &SystemMenuState,
+    plan: &SystemMenuPlan,
+    config: &GlobalConfig,
+    x: u32,
+    y: u32,
+) -> Option<u32> {
+    let fx = f64::from(x);
+    let fy = f64::from(y);
+    if state.confirm().is_some() {
+        let layout = confirm_layout(config);
+        if layout.yes.contains(fx, fy) {
+            return Some(0x10_0000);
+        }
+        if layout.no.contains(fx, fy) {
+            return Some(0x10_0001);
+        }
+        return None;
+    }
+    plan.layout(config).hit(fx, fy).map(|index| index as u32)
 }
 
 /// One message line currently shown in the window.
@@ -632,12 +681,99 @@ enum AudioIntent {
         fade_frames: u64,
         looping: bool,
     },
-    BgmStop,
-    Se { channel: usize, word: u32 },
+    BgmStop {
+        fade_frames: u64,
+    },
+    Se {
+        channel: Option<u8>,
+        word: u32,
+    },
     Voice { voice_id: u16 },
     VoiceStop,
+    SeStop(SeStop),
     StopAllSe,
     Volume(Volume),
+}
+
+const AUDIO_SE_OBJECT_SLOTS: usize = crate::vm::audio::SE_CHANNEL_SLOTS as usize;
+
+fn bgm_fade_frames(duration: Option<u16>) -> u64 {
+    ticks_to_frames(u64::from(duration.unwrap_or(0)))
+}
+
+fn bgm_audio_intent(bgm: &Bgm) -> Option<AudioIntent> {
+    let fade_frames = bgm_fade_frames(bgm.duration);
+    if bgm.is_control() {
+        Some(AudioIntent::BgmStop { fade_frames })
+    } else {
+        bgm.id.map(|word| AudioIntent::Bgm {
+            word,
+            fade_frames,
+            looping: false,
+        })
+    }
+}
+
+fn se_audio_intent(se: &Se) -> Option<AudioIntent> {
+    let word = se.id?;
+    if word == 0 {
+        return None;
+    }
+    Some(AudioIntent::Se {
+        channel: se.channel,
+        word,
+    })
+}
+
+fn se_used_mask(slots: &[Option<u32>; AUDIO_SE_OBJECT_SLOTS]) -> u32 {
+    slots
+        .iter()
+        .enumerate()
+        .fold(0u32, |mask, (channel, slot)| {
+            if slot.is_some() {
+                mask | (1u32 << channel)
+            } else {
+                mask
+            }
+        })
+}
+
+fn resolve_se_channel(
+    raw: Option<u8>,
+    slots: &[Option<u32>; AUDIO_SE_OBJECT_SLOTS],
+) -> Option<usize> {
+    match raw.map(decode_se_channel).unwrap_or(SeChannel::Auto) {
+        SeChannel::Fixed(channel) => Some(usize::from(channel)),
+        SeChannel::Auto => allocate_se_channel(se_used_mask(slots)).map(usize::from),
+        SeChannel::Invalid(_) => None,
+    }
+}
+
+/// `None` means the legacy wildcard (`chOrId < 0`) stop-all path.
+fn se_stop_channels(
+    stop: &SeStop,
+    slots: &[Option<u32>; AUDIO_SE_OBJECT_SLOTS],
+) -> Option<Vec<usize>> {
+    let first = stop.channel_or_id_or_default();
+    if first < 0 {
+        return None;
+    }
+    if first < 1000 {
+        let channel = usize::try_from(first).ok()?;
+        return Some(if channel < AUDIO_SE_OBJECT_SLOTS {
+            vec![channel]
+        } else {
+            Vec::new()
+        });
+    }
+    let sound_id = u32::try_from(first).ok()?;
+    Some(
+        slots
+            .iter()
+            .enumerate()
+            .filter_map(|(channel, slot)| (*slot == Some(sound_id)).then_some(channel))
+            .collect(),
+    )
 }
 
 /// Reading modes, read history and skip-scope nesting.
@@ -652,6 +788,7 @@ struct ReadingRuntime {
     auto_advances: usize,
     skip_advances: usize,
     skip_blocked: usize,
+    wait_skips: usize,
 }
 
 /// Logical voice playback state used to apply the configured interruption
@@ -683,7 +820,10 @@ impl WindowFade {
         }
         let elapsed = now_micros.saturating_sub(self.start_micros).min(self.duration_micros);
         let progress = elapsed as f32 / self.duration_micros as f32;
-        self.from + (self.to - self.from) * progress.clamp(0.0, 1.0)
+        let linear = (self.from + (self.to - self.from) * progress.clamp(0.0, 1.0))
+            .clamp(0.0, 1.0);
+        let byte = (linear * 255.0).round() as u8;
+        f32::from(window_fade_curve(byte)) / 255.0
     }
 
     fn done(&self, now_micros: u64) -> bool {
@@ -750,6 +890,9 @@ struct Interface {
     window_visible: bool,
     window_alpha: f32,
     fade: Option<WindowFade>,
+    elements: [MessageElementState; MESSAGE_ELEMENT_SLOTS],
+    element_start_micros: u64,
+    element_duration_ticks: u32,
     forced_frame: Option<usize>,
     now_micros: u64,
     select: Option<SelectView>,
@@ -761,6 +904,7 @@ struct Interface {
     hud_requests: BTreeMap<&'static str, usize>,
     hud_blocked: usize,
     audio_queue: Vec<AudioIntent>,
+    selector_gate: SelectorDispatchGate,
 }
 
 impl Interface {
@@ -785,6 +929,9 @@ impl Interface {
             window_visible: false,
             window_alpha: 1.0,
             fade: None,
+            elements: [MessageElementState::default(); MESSAGE_ELEMENT_SLOTS],
+            element_start_micros: 0,
+            element_duration_ticks: 0,
             forced_frame: None,
             now_micros: 0,
             select: None,
@@ -796,6 +943,7 @@ impl Interface {
             hud_requests: BTreeMap::new(),
             hud_blocked: 0,
             audio_queue: Vec::new(),
+            selector_gate: SelectorDispatchGate::default(),
         }
     }
 
@@ -806,6 +954,9 @@ impl Interface {
         self.window_visible = false;
         self.window_alpha = 1.0;
         self.fade = None;
+        self.elements = [MessageElementState::default(); MESSAGE_ELEMENT_SLOTS];
+        self.element_start_micros = 0;
+        self.element_duration_ticks = 0;
         self.forced_frame = None;
         self.now_micros = 0;
         self.select = None;
@@ -818,6 +969,7 @@ impl Interface {
         self.hud_blocked = 0;
         self.backlog = BacklogRuntime::default();
         self.audio_queue.clear();
+        self.selector_gate = SelectorDispatchGate::default();
     }
 
     fn window_idle(&self) -> bool {
@@ -826,6 +978,116 @@ impl Interface {
                 .message
                 .as_ref()
                 .is_none_or(|view| view.feed.finished())
+    }
+
+    fn show_elements(&mut self) {
+        self.elements = [MessageElementState {
+            state: 2,
+            progress: 0,
+            duration: 0,
+            alpha_max: 255,
+            visible: true,
+            aux: 0,
+        }; MESSAGE_ELEMENT_SLOTS];
+        self.element_start_micros = 0;
+        self.element_duration_ticks = 0;
+    }
+
+    fn hide_elements(&mut self) {
+        self.elements = [MessageElementState::default(); MESSAGE_ELEMENT_SLOTS];
+        self.element_start_micros = 0;
+        self.element_duration_ticks = 0;
+    }
+
+    fn begin_element_fade(&mut self, now_micros: u64, duration_micros: u64, show: bool) {
+        if duration_micros == 0 {
+            if show {
+                self.show_elements();
+            } else {
+                self.hide_elements();
+            }
+            return;
+        }
+        let ticks = u32::try_from(
+            duration_micros
+                .saturating_mul(FRAMES_PER_SECOND)
+                .div_ceil(1_000_000)
+                .max(1),
+        )
+        .unwrap_or(u32::MAX);
+        self.element_start_micros = now_micros;
+        self.element_duration_ticks = ticks;
+        self.elements = [MessageElementState {
+            state: if show { 1 } else { 3 },
+            progress: 0,
+            duration: ticks,
+            alpha_max: 255,
+            visible: true,
+            aux: 0,
+        }; MESSAGE_ELEMENT_SLOTS];
+    }
+
+    fn advance_elements(&mut self, now_micros: u64) {
+        let first = self.elements[0];
+        if !matches!(first.state, 1 | 3) || self.element_duration_ticks == 0 {
+            return;
+        }
+        let elapsed = now_micros.saturating_sub(self.element_start_micros);
+        let ticks = elapsed
+            .saturating_mul(FRAMES_PER_SECOND)
+            / 1_000_000;
+        let progress = u32::try_from(ticks)
+            .unwrap_or(u32::MAX)
+            .min(self.element_duration_ticks);
+        let done = progress >= self.element_duration_ticks;
+        let state = if done {
+            if first.state == 1 { 2 } else { 0 }
+        } else {
+            first.state
+        };
+        for element in &mut self.elements {
+            element.progress = progress;
+            element.duration = self.element_duration_ticks;
+            element.state = state;
+        }
+    }
+
+    fn window_element_alphas(&self) -> [u8; MESSAGE_ELEMENT_SLOTS] {
+        element_alphas(255, &self.elements)
+    }
+
+    fn confirm_or_pointer(&self, input: &QueuedInput) -> bool {
+        let confirm = is_confirm_input(input);
+        let click = input.kind == abi::INPUT_POINTER_BUTTON
+            && input.button == abi::BUTTON_PRIMARY
+            && self.base_pointer(input).is_some();
+        let wheel = input.kind == abi::INPUT_WHEEL && input.y > 0.0;
+        confirm || click || wheel
+    }
+
+    /// Finish or resume the visible text feed for a confirm input.
+    /// Returns `true` when the input was consumed by the feed.
+    fn advance_text_feed(&mut self, input: &QueuedInput, now_micros: u64) -> bool {
+        if !self.confirm_or_pointer(input) {
+            return false;
+        }
+        let Some(view) = self.message.as_mut() else {
+            return false;
+        };
+        if view.feed.paused() {
+            view.feed.resume(now_micros);
+            self.reading.auto_ready_at = None;
+            self.reading.skip_ready_at = None;
+            return true;
+        }
+        if !view.feed.finished() {
+            view.feed.finish();
+            self.reading.auto_ready_at = None;
+            self.reading.skip_ready_at = None;
+            self.mark_seen();
+            return true;
+        }
+        false
     }
 
     fn refresh_window_layout(&mut self) {
@@ -1256,12 +1518,14 @@ impl Interface {
                         self.window_visible = false;
                         self.message = None;
                         self.fade = None;
+                        self.hide_elements();
                         let _ = vm.acknowledge();
                         continue;
                     }
                     self.window_visible = true;
                     self.window_alpha = 1.0;
                     self.fade = None;
+                    self.show_elements();
                     if let Some(font) = &self.font {
                         let substituted = substitute_variables(&raw, vm.state());
                         let resolved =
@@ -1374,6 +1638,7 @@ impl Interface {
                             self.window_alpha = 1.0;
                             self.message = None;
                         }
+                        self.begin_element_fade(now_micros, 0, show);
                     } else {
                         if show {
                             self.window_visible = true;
@@ -1385,6 +1650,7 @@ impl Interface {
                             start_micros: now_micros,
                             duration_micros: duration,
                         });
+                        self.begin_element_fade(now_micros, duration, show);
                     }
                 }
                 EventKind::Clear => {
@@ -1397,6 +1663,7 @@ impl Interface {
                     self.window_alpha = 1.0;
                     self.fade = None;
                     self.message = None;
+                    self.hide_elements();
                     self.reading.auto_ready_at = None;
                     self.reading.skip_ready_at = None;
                 }
@@ -1457,6 +1724,7 @@ impl Interface {
                         self.window_visible = true;
                         self.window_alpha = 1.0;
                         self.fade = None;
+                        self.show_elements();
                         if let Some(font) = &self.font {
                             let substituted = substitute_variables(&raw, vm.state());
                             let resolved = crate::text::markup::expand_conditions(
@@ -1498,7 +1766,7 @@ impl Interface {
                         }
                     }
                 }
-                EventKind::LogBreak => {
+                EventKind::LogBreak | EventKind::LogPause => {
                     self.backlog.chapter = self.backlog.chapter.saturating_add(1);
                     self.backlog.pending_log = None;
                 }
@@ -1508,21 +1776,22 @@ impl Interface {
                     {
                         entry.log_end_code = Some(log.code);
                     }
+                    if vm.auto_skip_cleanup_before_log_end(key.0, key.1) {
+                        self.reading.auto = false;
+                        self.reading.skip = false;
+                        self.reading.auto_ready_at = None;
+                        self.reading.skip_ready_at = None;
+                    }
                 }
                 EventKind::Audio(command) => match command {
                     VmAudioCommand::Bgm(bgm) => {
-                        if let Some(id) = bgm.id {
-                            self.audio_queue.push(AudioIntent::Bgm {
-                                word: id,
-                                fade_frames: u64::from(bgm.duration.unwrap_or(0)),
-                                looping: false,
-                            });
+                        if let Some(intent) = bgm_audio_intent(&bgm) {
+                            self.audio_queue.push(intent);
                         }
                     }
                     VmAudioCommand::Se(se) => {
-                        if let Some(id) = se.id {
-                            let channel = usize::from(se.channel.unwrap_or(0).min(15));
-                            self.audio_queue.push(AudioIntent::Se { channel, word: id });
+                        if let Some(intent) = se_audio_intent(&se) {
+                            self.audio_queue.push(intent);
                         }
                     }
                     VmAudioCommand::Voice { voice_id, .. } => {
@@ -1536,6 +1805,9 @@ impl Interface {
                     }
                     VmAudioCommand::SeStop => {
                         self.audio_queue.push(AudioIntent::StopAllSe);
+                    }
+                    VmAudioCommand::SeStopAt(stop) => {
+                        self.audio_queue.push(AudioIntent::SeStop(stop));
                     }
                     VmAudioCommand::BgmPush
                     | VmAudioCommand::BgmPop
@@ -1563,6 +1835,7 @@ impl Interface {
         if self.backlog.open {
             return;
         }
+        self.advance_elements(now_micros);
         if let Some(fade) = self.fade {
             self.window_alpha = fade.alpha_at(now_micros);
             if fade.done(now_micros) {
@@ -1571,6 +1844,7 @@ impl Interface {
                     self.window_visible = false;
                     self.window_alpha = 1.0;
                     self.message = None;
+                    self.hide_elements();
                 } else {
                     self.window_alpha = 1.0;
                 }
@@ -1667,6 +1941,28 @@ impl Interface {
                 let _ = vm.acknowledge();
             }
             self.pending = PendingWait::None;
+        }
+        if self.pending == PendingWait::TextFeed && self.window_idle() {
+            if let Some(vm) = vm.as_mut() {
+                let _ = vm.finish_textfeed();
+            }
+            self.pending = PendingWait::None;
+        }
+        if self.pending == PendingWait::None && self.reading.skip {
+            if let Some(view) = self.message.as_mut() {
+                if view.feed.paused() {
+                    view.feed.resume(now_micros);
+                }
+                if !view.feed.finished() {
+                    view.feed.finish();
+                    self.mark_seen();
+                }
+            }
+            if let Some(vm) = vm.as_mut()
+                && vm.skip_wait()
+            {
+                self.reading.wait_skips = self.reading.wait_skips.saturating_add(1);
+            }
         }
     }
 
@@ -1842,7 +2138,37 @@ impl Interface {
             }
         }
         match self.pending {
-            PendingWait::None | PendingWait::MessageWait => {}
+            PendingWait::None => {
+                if self.advance_text_feed(input, now_micros) {
+                    return;
+                }
+                if self.confirm_or_pointer(input)
+                    && let Some(vm) = vm
+                    && vm.skip_wait()
+                {
+                    self.reading.wait_skips = self.reading.wait_skips.saturating_add(1);
+                    self.reading.auto_ready_at = None;
+                    self.reading.skip_ready_at = None;
+                }
+            }
+            PendingWait::MessageWait | PendingWait::TextFeed => {
+                if !self.confirm_or_pointer(input) {
+                    return;
+                }
+                if self.advance_text_feed(input, now_micros) {
+                    return;
+                }
+                if self.window_idle() {
+                    if let Some(vm) = vm {
+                        if self.pending == PendingWait::TextFeed {
+                            let _ = vm.finish_textfeed();
+                        } else {
+                            let _ = vm.acknowledge();
+                        }
+                    }
+                    self.pending = PendingWait::None;
+                }
+            }
             PendingWait::Message => {
                 let confirm = is_confirm_input(input);
                 let click = input.kind == abi::INPUT_POINTER_BUTTON
@@ -1881,9 +2207,6 @@ impl Interface {
                     return;
                 }
                 let pointer = self.base_pointer(input);
-                let Some(view) = self.select.as_mut() else {
-                    return;
-                };
                 let action = if is_key(input, "ArrowUp") || is_key(input, "KeyW") {
                     Some(SelectAction::MoveUp)
                 } else if is_key(input, "ArrowDown") || is_key(input, "KeyS") {
@@ -1916,6 +2239,25 @@ impl Interface {
                     None
                 };
                 let Some(action) = action else {
+                    return;
+                };
+                if let SelectAction::Pointer { x, y } = action {
+                    let hit = self
+                        .select
+                        .as_ref()
+                        .and_then(|view| view.menu.hit_test(x, y));
+                    if let Some(index) = hit
+                        && !selector_pointer_dispatch(
+                            &mut self.selector_gate,
+                            SELECTOR_SURFACE_CHOICE,
+                            index as u32,
+                            now_micros,
+                        )
+                    {
+                        return;
+                    }
+                }
+                let Some(view) = self.select.as_mut() else {
                     return;
                 };
                 let outcome = view.menu.apply(action);
@@ -2324,6 +2666,7 @@ struct Pump {
     save_ui_last_slot: Option<u32>,
     save_ui_loaded_slot: Option<u32>,
     pending_load: Option<SlotCoreState>,
+    pending_load_frames: Vec<VmScriptFrame>,
     last_loaded_state: Option<SlotCoreState>,
     gallery_plan: GalleryPlan,
     gallery: Option<GalleryState>,
@@ -2374,6 +2717,7 @@ struct Pump {
     render_stats: Option<RenderStats>,
     boot_failure: Option<BootFailure>,
     audio: AudioOutput,
+    se_slots: [Option<u32>; AUDIO_SE_OBJECT_SLOTS],
     audio_config_applied: bool,
     published: Option<Published>,
     next_tick: u64,
@@ -2449,6 +2793,7 @@ impl Pump {
             save_ui_last_slot: None,
             save_ui_loaded_slot: None,
             pending_load: None,
+            pending_load_frames: Vec::new(),
             last_loaded_state: None,
             gallery_plan: GalleryPlan::empty(),
             gallery: None,
@@ -2499,6 +2844,7 @@ impl Pump {
             render_stats: None,
             boot_failure: None,
             audio,
+            se_slots: [None; AUDIO_SE_OBJECT_SLOTS],
             audio_config_applied: false,
             published: None,
             next_tick: 0,
@@ -2613,6 +2959,7 @@ impl Pump {
         self.save_ui_last_slot = None;
         self.save_ui_loaded_slot = None;
         self.pending_load = None;
+        self.pending_load_frames.clear();
         self.last_loaded_state = None;
         self.gallery_plan = gallery_plan;
         self.gallery = None;
@@ -2727,14 +3074,14 @@ impl Pump {
             let index = loader_resources
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            trace::with_purpose("script", || index.script(name))
+            index.script(name)
         });
         let movie_resources = Arc::clone(&resources);
         vm.set_movie_loader(move |name: &str| {
             let index = movie_resources
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            trace::with_purpose("script", || index.movie(name))
+            index.movie(name)
         });
         let info_resources = Arc::clone(&resources);
         vm.set_image_info(move |image: u16| {
@@ -2762,6 +3109,16 @@ impl Pump {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             index.script_slot(name)
         });
+        let meta_resources = Arc::clone(&resources);
+        vm.set_script_metadata_resolver(move |slot| {
+            let index = meta_resources
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                native_save::script_build_time(&index, slot).unwrap_or(0),
+                native_save::script_script_handle(&index, slot).unwrap_or(0),
+            )
+        });
         let boot_slot = u32::try_from(boot.entry)
             .ok()
             .and_then(|entry| entry.checked_add(1))
@@ -2774,6 +3131,7 @@ impl Pump {
                 .script_name
                 .clone()
                 .unwrap_or_else(|| boot.name.clone());
+            let frames = std::mem::take(&mut self.pending_load_frames);
             match vm.restore_snapshot(
                 state,
                 scene.clone(),
@@ -2781,7 +3139,12 @@ impl Pump {
                 pending.script_position,
             ) {
                 Ok(()) => {
-                    self.scene = scene;
+                    if let Err(error) = vm.restore_return_stack(&frames) {
+                        self.outcomes.errors = self.outcomes.errors.saturating_add(1);
+                        self.outcomes.last_error = Some(RuntimeFailure::classify(&error));
+                    } else {
+                        self.scene = scene;
+                    }
                 }
                 Err(error) => {
                     self.outcomes.errors = self.outcomes.errors.saturating_add(1);
@@ -2936,14 +3299,14 @@ impl Pump {
         now_micros: u64,
     ) {
         match overlay {
-            OverlaySurface::Language => self.handle_language_list_input(input),
+            OverlaySurface::Language => self.handle_language_list_input(input, now_micros),
             OverlaySurface::Manual => self.handle_manual_input(input),
             OverlaySurface::SystemMenu => self.handle_system_menu_input(input, now_micros),
             OverlaySurface::Music => self.handle_music_player_input(input),
             OverlaySurface::Voice => self.handle_voice_collection_input(input),
             OverlaySurface::Gallery => self.handle_gallery_input(input, now_micros),
             OverlaySurface::SaveLoad => self.handle_save_load_input(input, now_micros),
-            OverlaySurface::Options => self.handle_options_input(input),
+            OverlaySurface::Options => self.handle_options_input(input, now_micros),
         }
     }
 
@@ -2998,6 +3361,10 @@ impl Pump {
             self.interface.tick(self.vm.as_mut(), now_micros);
         }
         if self.vm.is_some() {
+            if let Some(vm) = self.vm.as_mut() {
+                vm.set_auto_skip_modes(self.interface.reading.auto, self.interface.reading.skip);
+                let _ = vm.scan_wait_current();
+            }
             if !self.script_done
                 && self.interface.pending == PendingWait::None
                 && !self.interface.backlog.open
@@ -3017,6 +3384,7 @@ impl Pump {
                 {
                     self.poll_host_task();
                 }
+                let mut textfeed_wait = false;
                 if self
                     .vm
                     .as_ref()
@@ -3031,7 +3399,10 @@ impl Pump {
                             self.script_done = true;
                             self.outcomes.record(StepOutcome::Ended);
                         }
-                        Some(Ok(outcome)) => self.outcomes.record(outcome),
+                        Some(Ok(outcome)) => {
+                            textfeed_wait = outcome == StepOutcome::TextFeed;
+                            self.outcomes.record(outcome)
+                        }
                         Some(Err(error)) => {
                             self.script_done = true;
                             self.outcomes.errors += 1;
@@ -3054,6 +3425,15 @@ impl Pump {
                 }
                 if let Some(vm) = self.vm.as_mut() {
                     self.interface.consume(vm, now_micros);
+                }
+                if textfeed_wait {
+                    if self.interface.window_idle() {
+                        if let Some(vm) = self.vm.as_mut() {
+                            let _ = vm.finish_textfeed();
+                        }
+                    } else {
+                        self.interface.pending = PendingWait::TextFeed;
+                    }
                 }
             }
             if let Some(vm) = self.vm.as_mut() {
@@ -3144,7 +3524,7 @@ impl Pump {
                         let index = resources
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        trace::with_purpose("audio", || index.audio_bytes_of_word(word))
+                        index.audio_bytes_of_word(word)
                     };
                     if let Some(bytes) = bytes {
                         let shared = Arc::new(bytes);
@@ -3156,23 +3536,29 @@ impl Pump {
                         let _ = self.audio.play_bgm_bytes(shared, loop_point, fade_frames);
                     }
                 }
-                AudioIntent::BgmStop => {
-                    let _ = self.audio.stop_bgm(0);
+                AudioIntent::BgmStop { fade_frames } => {
+                    let _ = self.audio.stop_bgm(fade_frames);
                 }
                 AudioIntent::Se { channel, word } => {
                     if word == 0 {
                         continue;
                     }
+                    let Some(channel) = resolve_se_channel(channel, &self.se_slots) else {
+                        continue;
+                    };
                     let bytes = {
                         let index = resources
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        trace::with_purpose("audio", || index.audio_bytes_of_word(word))
+                        index.audio_bytes_of_word(word)
                     };
-                    if let Some(bytes) = bytes {
-                        let _ = self
+                    if let Some(bytes) = bytes
+                        && self
                             .audio
-                            .play_se(channel, SourceFactory::bytes(Arc::new(bytes)));
+                            .play_se_object(channel, SourceFactory::bytes(Arc::new(bytes)))
+                            .is_ok()
+                    {
+                        self.se_slots[channel] = Some(word);
                     }
                 }
                 AudioIntent::Voice { voice_id } => {
@@ -3180,9 +3566,7 @@ impl Pump {
                         let index = resources
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        trace::with_purpose("audio", || {
-                            index.audio_bytes_of_word(u32::from(voice_id))
-                        })
+                        index.audio_bytes_of_word(u32::from(voice_id))
                     };
                     if let Some(bytes) = bytes {
                         let _ = self
@@ -3195,8 +3579,25 @@ impl Pump {
                 AudioIntent::VoiceStop => {
                     let _ = self.audio.stop_voice();
                 }
+                AudioIntent::SeStop(stop) => {
+                    match se_stop_channels(&stop, &self.se_slots) {
+                        None => {
+                            let _ = self.audio.stop_all_se();
+                            self.se_slots = [None; AUDIO_SE_OBJECT_SLOTS];
+                        }
+                        Some(channels) => {
+                            for channel in channels {
+                                let _ = self.audio.stop_se_object(channel);
+                                if let Some(slot) = self.se_slots.get_mut(channel) {
+                                    *slot = None;
+                                }
+                            }
+                        }
+                    }
+                }
                 AudioIntent::StopAllSe => {
                     let _ = self.audio.stop_all_se();
+                    self.se_slots = [None; AUDIO_SE_OBJECT_SLOTS];
                 }
                 AudioIntent::Volume(volume) => {
                     let _ = self.audio.apply_volume(volume);
@@ -3226,7 +3627,7 @@ impl Pump {
             let index = resources
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            trace::with_purpose("audio", || index.audio_bytes_of_word(word.word))
+            index.audio_bytes_of_word(word.word)
         };
         let Some(bytes) = bytes else {
             return;
@@ -3264,7 +3665,7 @@ impl Pump {
             let index = resources
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            trace::with_purpose("title", || index.movie(&movie.name))
+            index.movie(&movie.name)
         };
         let opened = source
             .and_then(|source| crate::scene::movie::mvt_bytes(&source))
@@ -3377,7 +3778,7 @@ impl Pump {
         }
     }
 
-    fn handle_options_input(&mut self, input: &QueuedInput) {
+    fn handle_options_input(&mut self, input: &QueuedInput, now_micros: u64) {
         if self.options.is_none() || !input.pressed || input.repeat {
             return;
         }
@@ -3401,6 +3802,31 @@ impl Pump {
                 let Some(layout) = layout else {
                     return;
                 };
+                let fx = f64::from(x);
+                let fy = f64::from(y);
+                let target = layout
+                    .hit_tab(fx, fy)
+                    .map(|index| 0x10_0000 + index as u32)
+                    .or_else(|| {
+                        layout
+                            .hit_row(fx, fy)
+                            .map(|index| 0x20_0000 + index as u32)
+                    })
+                    .or_else(|| {
+                        layout
+                            .hit_action(fx, fy)
+                            .map(|index| 0x30_0000 + index as u32)
+                    });
+                if let Some(target) = target
+                    && !selector_pointer_dispatch(
+                        &mut self.interface.selector_gate,
+                        SELECTOR_SURFACE_OPTIONS,
+                        target,
+                        now_micros,
+                    )
+                {
+                    return;
+                }
                 let before = self
                     .options
                     .as_ref()
@@ -3574,6 +4000,30 @@ impl Pump {
         if !input.pressed || input.repeat {
             return;
         }
+        if input.kind == abi::INPUT_POINTER_BUTTON
+            && input.button == abi::BUTTON_PRIMARY
+            && let Some((x, y)) = self.interface.base_pointer_u32(input)
+        {
+            let target = self.system_menu.as_ref().and_then(|state| {
+                system_menu_pointer_target(
+                    state,
+                    &self.system_menu_plan,
+                    &self.config,
+                    x,
+                    y,
+                )
+            });
+            if let Some(target) = target
+                && !selector_pointer_dispatch(
+                    &mut self.interface.selector_gate,
+                    SELECTOR_SURFACE_SYSTEM_MENU,
+                    target,
+                    now_micros,
+                )
+            {
+                return;
+            }
+        }
         let outcome = {
             let plan = &self.system_menu_plan;
             let config = &self.config;
@@ -3741,9 +4191,48 @@ impl Pump {
         self.language_list = None;
     }
 
-    fn handle_language_list_input(&mut self, input: &QueuedInput) {
+    fn handle_language_list_input(&mut self, input: &QueuedInput, now_micros: u64) {
         if !input.pressed || input.repeat {
             return;
+        }
+        if input.kind == abi::INPUT_POINTER_BUTTON
+            && input.button == abi::BUTTON_PRIMARY
+            && let Some((x, y)) = self.interface.base_pointer_u32(input)
+        {
+            let fx = f64::from(x);
+            let fy = f64::from(y);
+            let target = self.language_list.as_ref().and_then(|state| {
+                if state.confirm.is_some() {
+                    let layout = confirm_layout(&self.config);
+                    if layout.yes.contains(fx, fy) {
+                        Some(0x10_0000)
+                    } else if layout.no.contains(fx, fy) {
+                        Some(0x10_0001)
+                    } else {
+                        None
+                    }
+                } else {
+                    let layout = language_list_layout(
+                        &self.config,
+                        self.system_menu_plan.language_options.len(),
+                    );
+                    layout
+                        .rows
+                        .iter()
+                        .position(|rect| rect.contains(fx, fy))
+                        .map(|index| index as u32)
+                }
+            });
+            if let Some(target) = target
+                && !selector_pointer_dispatch(
+                    &mut self.interface.selector_gate,
+                    SELECTOR_SURFACE_LANGUAGE,
+                    target,
+                    now_micros,
+                )
+            {
+                return;
+            }
         }
         let outcome = {
             let options = &self.system_menu_plan.language_options;
@@ -3854,6 +4343,7 @@ impl Pump {
             let _ = self.audio.stop_voice();
             let _ = self.audio.stop_all_se();
         }
+        self.se_slots = [None; AUDIO_SE_OBJECT_SLOTS];
         self.title_audio_source = None;
         self.save_manager = None;
         self.save_load = None;
@@ -3866,6 +4356,7 @@ impl Pump {
         self.manual = None;
         self.vm = None;
         self.pending_load = None;
+        self.pending_load_frames.clear();
         self.task_registry = None;
         self.script_done = false;
         self.scene = Scene::new();
@@ -3972,7 +4463,7 @@ impl Pump {
                 let index = resources
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                trace::with_purpose("system_menu", || index.image(name).ok())
+                index.image(name).ok()
             };
             if let Some(image) = image
                 && image.width > 0
@@ -4182,10 +4673,64 @@ impl Pump {
             .map(|vm| vm.scene().clone())
             .unwrap_or_default();
         let thumbnail = self.capture_save_thumbnail();
-        let (script_position, script_name) = match self.vm.as_ref() {
-            Some(vm) => (vm.script_position(), vm.script_name()),
-            None => (None, None),
+        let (script_position, script_name, script_frames) = match self.vm.as_ref() {
+            Some(vm) => (
+                vm.script_position(),
+                vm.script_name(),
+                Some(vm.return_stack()),
+            ),
+            None => (None, None, None),
         };
+        let script_depth = script_frames
+            .as_ref()
+            .map(|frames| frames.len().min(8) as u16);
+        let script_frames = script_frames.map(|frames| {
+            let mut frames = frames;
+            frames.truncate(8);
+            let resources = self
+                .resources
+                .as_ref()
+                .map(|resources| {
+                    resources
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                });
+            frames
+                .into_iter()
+                .map(|frame| {
+                    let build_time = resources
+                        .as_deref()
+                        .and_then(|index| native_save::script_build_time(index, frame.slot))
+                        .unwrap_or(frame.build_time);
+                    let handle = resources
+                        .as_deref()
+                        .and_then(|index| native_save::script_script_handle(index, frame.slot))
+                        .unwrap_or(frame.handle);
+                    NativeBodyFrame {
+                        slot: u16::try_from(frame.slot).unwrap_or(0),
+                        aux: frame.aux,
+                        offset: frame.return_offset,
+                        build_time,
+                        handle,
+                    }
+                })
+                .collect()
+        });
+        let (script_build_count, script_build_time, script_var_counts, script_handle) =
+            script_position
+                .and_then(|position| {
+                    let resources = self.resources.as_ref()?;
+                    let index = resources
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    Some((
+                        native_save::script_build_count(&index, position.script_slot),
+                        native_save::script_build_time(&index, position.script_slot),
+                        native_save::script_var_counts(&index),
+                        native_save::script_script_handle(&index, position.script_slot),
+                    ))
+                })
+                .unwrap_or((None, None, None, None));
         let title = self.native_save_title();
         let trailer = self
             .save_trailer_override
@@ -4199,6 +4744,12 @@ impl Pump {
                 crate::save::manager::SaveSlotContext {
                     script_position,
                     script_name,
+                    script_build_count,
+                    script_build_time,
+                    script_handle,
+                    script_var_counts,
+                    script_depth,
+                    script_frames,
                     confirmed_overwrite: overwrite_confirmed,
                     backup: true,
                     title,
@@ -4248,11 +4799,49 @@ impl Pump {
         index.script_name_for_slot(slot, offset)
     }
 
+    fn native_script_frames(&self, body: &NativeBodyState) -> Option<Vec<VmScriptFrame>> {
+        let depth = usize::from(body.script_array_index);
+        if depth == 0 {
+            return Some(Vec::new());
+        }
+        if depth > body.script_frames.len() {
+            return None;
+        }
+        let resources = self.resources.as_ref()?;
+        let index = resources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut frames = Vec::with_capacity(depth);
+        for frame in body.script_frames.iter().take(depth) {
+            let slot = u32::from(frame.slot);
+            if slot == 0 {
+                return None;
+            }
+            let name = index
+                .script_name_for_slot(slot, frame.offset)
+                .or_else(|| index.script_name_for_slot(slot, 0))?;
+            frames.push(VmScriptFrame {
+                slot,
+                name,
+                return_offset: frame.offset,
+                aux: frame.aux,
+                build_time: frame.build_time,
+                handle: frame.handle,
+            });
+        }
+        Some(frames)
+    }
+
     fn restored_native_state(
         &self,
         body: &NativeBodyState,
     ) -> (crate::vm::state::StateSnapshot, crate::scene::SceneSnapshot) {
         let mut state = State::new().snapshot();
+        state.ints.extend(
+            body.script_vars
+                .iter()
+                .map(|(id, value)| (*id, *value)),
+        );
         for (id, texts) in &body.string_vars {
             state.texts.insert(
                 *id,
@@ -4261,6 +4850,16 @@ impl Pump {
                     capacities: [None; 3],
                 },
             );
+        }
+        for (index, pair) in body.script_pairs.iter().enumerate() {
+            if pair.script_slot == 0 && pair.text_id == 0 {
+                continue;
+            }
+            if let Ok(id) = u16::try_from(index + 1) {
+                state
+                    .pairs
+                    .insert(id, (pair.script_slot, pair.text_id));
+            }
         }
         let mut scene = Scene::new();
         if !body.scene_layers.is_empty() {
@@ -4316,6 +4915,33 @@ impl Pump {
         index.script_position_valid(name, position)
     }
 
+    fn native_body_build_count_valid(&self, body: &NativeBodyState) -> bool {
+        if body.script_slot == 0 {
+            return true;
+        }
+        let Some(resources) = self.resources.as_ref() else {
+            return true;
+        };
+        let index = resources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match body.variant {
+            NativeVariant::Md5 => native_save::script_build_count_matches(
+                body,
+                native_save::script_build_count(&index, body.script_slot),
+            ),
+            NativeVariant::Xxh64 => {
+                native_save::script_build_time_matches(
+                    body,
+                    native_save::script_build_time(&index, body.script_slot),
+                ) && native_save::script_script_handle_matches(
+                    body,
+                    native_save::script_script_handle(&index, body.script_slot),
+                )
+            }
+        }
+    }
+
     fn reject_save_load(&mut self) {
         self.save_ui_load_rejected = self.save_ui_load_rejected.saturating_add(1);
         self.save_ui_errors = self.save_ui_errors.saturating_add(1);
@@ -4343,6 +4969,13 @@ impl Pump {
         }
         let restored: Result<SlotCoreState, ()> = (|| {
             let manager = self.save_manager.as_ref().ok_or(())?;
+            if let Some(body) = manager
+                .native_slot(slot)
+                .and_then(|native| native.decode_body().ok())
+                && !self.native_body_build_count_valid(&body)
+            {
+                return Err(());
+            }
             let mut restored = if let Some(state) = manager.slot_state(slot) {
                 Some(state.clone())
             } else if let Some(fallback) = manager.fallback_slot(slot) {
@@ -4409,6 +5042,21 @@ impl Pump {
             self.reject_save_load();
             return;
         };
+        let script_frames = match self
+            .save_manager
+            .as_ref()
+            .and_then(|manager| manager.native_slot(slot))
+        {
+            Some(native) => match native.decode_body() {
+                Ok(body) => self.native_script_frames(&body),
+                Err(_) => Some(Vec::new()),
+            },
+            None => Some(Vec::new()),
+        };
+        if script_frames.is_none() {
+            self.reject_save_load();
+            return;
+        }
         if let Some(vm) = self.vm.as_mut() {
             let next_state = State::from_snapshot(state.state.clone());
             let next_scene = Scene::from_snapshot(state.scene.clone());
@@ -4433,11 +5081,19 @@ impl Pump {
                 self.reject_save_load();
                 return;
             }
+            if let Some(frames) = script_frames.as_deref()
+                && vm.restore_return_stack(frames).is_err()
+            {
+                self.reject_save_load();
+                return;
+            }
             self.scene = next_scene;
             self.pending_load = None;
+            self.pending_load_frames.clear();
             self.script_done = false;
         } else {
             self.pending_load = Some(state.clone());
+            self.pending_load_frames = script_frames.unwrap_or_default();
             if let Some(Frontend::Title { state: title }) = self.frontend.as_mut()
                 && title.transition_to_game.is_none()
             {
@@ -4527,6 +5183,46 @@ impl Pump {
         let layout = self
             .save_load_plan
             .layout(&self.config, mode, page, &occupied);
+        if input.kind == abi::INPUT_POINTER_BUTTON
+            && input.button == abi::BUTTON_PRIMARY
+            && let Some((x, y)) = self.interface.base_pointer_u32(input)
+        {
+            let fx = f64::from(x);
+            let fy = f64::from(y);
+            let confirming = self
+                .save_load
+                .as_ref()
+                .is_some_and(|state| state.confirm().is_some());
+            let target = if confirming {
+                if layout.dialog_yes.contains(fx, fy) {
+                    Some(0x40_0000)
+                } else if layout.dialog_no.contains(fx, fy) {
+                    Some(0x40_0001)
+                } else {
+                    None
+                }
+            } else if layout.prev_arrow.contains(fx, fy) {
+                Some(0x10_0000)
+            } else if layout.next_arrow.contains(fx, fy) {
+                Some(0x10_0001)
+            } else if let Some(tab) = layout.hit_tab(fx, fy) {
+                Some(0x20_0000 + tab as u32)
+            } else {
+                layout
+                    .hit_cell(fx, fy)
+                    .map(|index| 0x30_0000 + index as u32)
+            };
+            if let Some(target) = target
+                && !selector_pointer_dispatch(
+                    &mut self.interface.selector_gate,
+                    SELECTOR_SURFACE_SAVE_LOAD,
+                    target,
+                    now_micros,
+                )
+            {
+                return;
+            }
+        }
         let outcome = match input.kind {
             abi::INPUT_KEY => {
                 let key = if input.physical_key.is_empty() {
@@ -4669,7 +5365,7 @@ impl Pump {
         }
     }
 
-    fn handle_gallery_input(&mut self, input: &QueuedInput, _now_micros: u64) {
+    fn handle_gallery_input(&mut self, input: &QueuedInput, now_micros: u64) {
         if self.gallery.is_none() || !input.pressed || input.repeat {
             return;
         }
@@ -4701,6 +5397,30 @@ impl Pump {
                         Some(state) => self.gallery_plan.layout(&self.config, state, store),
                         None => return,
                     };
+                    let fx = f64::from(x);
+                    let fy = f64::from(y);
+                    let target = layout
+                        .hit_tab(fx, fy)
+                        .map(|index| 0x10_0000 + index as u32)
+                        .or_else(|| {
+                            layout.hit_cell(fx, fy).map(|index| {
+                                let global = layout
+                                    .cells
+                                    .get(index)
+                                    .map_or(index, |cell| cell.global);
+                                0x20_0000 + u32::try_from(global).unwrap_or(u32::MAX)
+                            })
+                        });
+                    if let Some(target) = target
+                        && !selector_pointer_dispatch(
+                            &mut self.interface.selector_gate,
+                            SELECTOR_SURFACE_GALLERY,
+                            target,
+                            now_micros,
+                        )
+                    {
+                        return;
+                    }
                     self.gallery
                         .as_mut()
                         .map(|state| {
@@ -4756,14 +5476,13 @@ impl Pump {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for global in gallery::visible_preview_globals(&layout) {
                 if let Some(name) = self.gallery_plan.preview_name(global)
-                    && let Ok(image) = trace::with_purpose("gallery", || index.image(name))
+                    && let Ok(image) = index.image(name)
                 {
                     visuals.previews.insert(global, image);
                 }
             }
             if let Some(id) = gallery::view_image_id(&self.gallery_plan, state)
-                && let Some(image) =
-                    trace::with_purpose("gallery", || index.image_by_id(id))
+                && let Some(image) = index.image_by_id(id)
             {
                 visuals.full = Some(image);
             }
@@ -5036,7 +5755,9 @@ impl Pump {
                 });
             }
             MusicPlayerOutcome::Stopped => {
-                self.interface.audio_queue.push(AudioIntent::BgmStop);
+                self.interface
+                    .audio_queue
+                    .push(AudioIntent::BgmStop { fade_frames: 0 });
             }
             MusicPlayerOutcome::LoopingChanged { looping } => {
                 if let Some(word) = self
@@ -5057,7 +5778,9 @@ impl Pump {
                     .as_ref()
                     .is_some_and(|state| state.playing.is_some());
                 if was_playing {
-                    self.interface.audio_queue.push(AudioIntent::BgmStop);
+                    self.interface.audio_queue.push(AudioIntent::BgmStop {
+                        fade_frames: 0,
+                    });
                 }
                 self.music_player = None;
                 if self.voice_collection.is_none() && self.gallery.is_none() {
@@ -5912,6 +6635,7 @@ impl Session {
             PendingWait::None => RuntimeWait::None,
             PendingWait::Message => RuntimeWait::Message,
             PendingWait::MessageWait => RuntimeWait::MessageWait,
+            PendingWait::TextFeed => RuntimeWait::TextFeed,
             PendingWait::Select => RuntimeWait::Select,
         };
         let (
@@ -5936,6 +6660,7 @@ impl Session {
                         EventKind::CloseWindow(_) => events.close_windows += 1,
                         EventKind::LogBegin(_) => events.log_begin += 1,
                         EventKind::LogBreak => events.log_break += 1,
+                        EventKind::LogPause => events.log_pause += 1,
                         EventKind::LogEnd(_) => events.log_end += 1,
                         EventKind::Audio(command) => {
                             use crate::vm::audio::AudioCommand as VmAudio;
@@ -5946,6 +6671,7 @@ impl Session {
                                 VmAudio::VoiceStop => events.audio_voice_stop += 1,
                                 VmAudio::Volume(_) => events.audio_volume += 1,
                                 VmAudio::SeStop
+                                | VmAudio::SeStopAt(_)
                                 | VmAudio::BgmPush
                                 | VmAudio::BgmPop
                                 | VmAudio::BgmAsyncFadeStop => events.audio_other += 1,
@@ -6060,9 +6786,6 @@ impl Session {
             .map_or(&pump.voice_fallback_store, |manager| manager.store());
         let voice_favorites = audio_store.progress().voice_favorites.len();
         let music_favorites = audio_store.progress().music_favorites.len();
-        let resource_trace = trace::global_summary();
-        let parity_violations = parity::global_violation_count();
-        let parity_categories = parity::global_categories();
         let body_totals = native_bodies_totals(&pump.native_bodies);
         RuntimeDiagnostics {
             phase,
@@ -6078,6 +6801,7 @@ impl Session {
             events,
             window_visible: pump.interface.window_visible,
             message_visible: pump.interface.message.is_some(),
+            window_element_alphas: pump.interface.window_element_alphas(),
             message_frame: pump
                 .interface
                 .message
@@ -6130,6 +6854,7 @@ impl Session {
             auto_advances: pump.interface.reading.auto_advances,
             skip_advances: pump.interface.reading.skip_advances,
             skip_blocked: pump.interface.reading.skip_blocked,
+            wait_skips: pump.interface.reading.wait_skips,
             voice_active: pump.interface.voice.active,
             voice_started: pump.interface.voice.started,
             voice_interrupted: pump.interface.voice.interrupted,
@@ -6304,13 +7029,6 @@ impl Session {
             task_compat,
             task_compat_total,
             boot_failure: pump.boot_failure.clone(),
-            resource_trace_requests: resource_trace.requests,
-            resource_trace_fallbacks: resource_trace.fallbacks,
-            resource_trace_missing: resource_trace.missing,
-            resource_trace_dropped: resource_trace.dropped,
-            resource_trace_digest: resource_trace.digest_hex(),
-            parity_violations,
-            parity_categories,
             input_ignored: pump.input_ignored,
             input_debounced: pump.input_debounced,
         }
@@ -6557,16 +7275,6 @@ impl Session {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
-
-    #[cfg(test)]
-    fn lease_count(&self) -> usize {
-        self.leases.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    fn lease_counter(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.leases)
-    }
 }
 
 fn native_slots_digest(slots: &BTreeMap<u32, NativeSlotImport>) -> u64 {
@@ -6610,5153 +7318,150 @@ fn native_bodies_totals(bodies: &BTreeMap<u32, NativeBodyState>) -> NativeBodyTo
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::sync::atomic::AtomicU64;
-    use std::time::Duration;
-
-    use crate::font::atlas::Atlas;
-    use crate::font::metrics::MetricsTable;
-    use crate::script;
-
     use super::*;
 
-    const RASTER_WIDTH: u32 = crate::config::ENGINE_FALLBACK_WIDTH;
-    const RASTER_HEIGHT: u32 = crate::config::ENGINE_FALLBACK_HEIGHT;
-
-    struct FakeClock(Arc<AtomicU64>);
-
-    impl Clock for FakeClock {
-        fn now_micros(&self) -> u64 {
-            self.0.load(Ordering::Acquire)
-        }
-    }
-
-    fn clocked_session(epoch: u64) -> (Session, Arc<AtomicU64>) {
-        let now = Arc::new(AtomicU64::new(0));
-        let session = Session::with_clock(epoch, FakeClock(Arc::clone(&now)));
-        (session, now)
-    }
-
-    fn key_event(physical: &'static str, logical: &'static str, pressed: u32) -> abi::InputEvent {
-        abi::InputEvent {
-            kind: abi::INPUT_KEY,
-            pressed,
-            repeat: 0,
-            button: 0,
-            physical_key: abi::Bytes::from_static(physical.as_bytes()),
-            logical_key: abi::Bytes::from_static(logical.as_bytes()),
-            x: 0.0,
-            y: 0.0,
-            displayed: abi::FrameIdentity::default(),
-            window: abi::WindowState {
-                drawable_width: 1920,
-                drawable_height: 1080,
-                scale_factor: 1.0,
-                focused: 1,
-                suspended: 0,
-            },
-        }
-    }
-
-    fn adopt(surface: abi::FrameSurface, epoch: u64) -> abi::CpuFrame {
-        unsafe { abi::CpuFrame::adopt(surface, epoch) }.expect("lease is valid")
-    }
-
-    fn code(error: &NativeFailure) -> String {
-        let diagnostic = error.diagnostic();
-        String::from_utf8_lossy(&diagnostic.code[..diagnostic.code_len as usize]).into_owned()
-    }
-
-    /// Frame publication advances only when the injected host clock reaches a
-    /// 60 Hz tick; a frozen clock returns immediately without real-time waits.
     #[test]
-    fn session_step_is_clock_driven() {
-        let (session, now) = clocked_session(7);
-        let first = session.frame(abi::FrameIdentity::default()).expect("first frame");
-        assert_eq!(first.state, abi::FRAME_READY);
-        assert_eq!(first.identity.session_epoch, 7);
-        assert_eq!(first.identity.output_epoch, OUTPUT_EPOCH);
-        assert_eq!(first.identity.generation, 1);
-        assert_eq!(first.timestamp_ns, 0);
-        assert_eq!(first.info.raster.width, RASTER_WIDTH);
-        assert_eq!(first.info.raster.height, RASTER_HEIGHT);
-        assert_eq!(first.info.stride, u64::from(RASTER_WIDTH) * 4);
-        assert_eq!(first.info.pixel_format, abi::PIXEL_RGBA8);
-        assert_eq!(first.validate_cpu(7), Ok(()));
-
-        let lease = adopt(first, 7);
-        let identity = lease.identity();
-        assert_eq!(
-            lease.pixels().len(),
-            (RASTER_WIDTH as usize) * (RASTER_HEIGHT as usize) * 4
-        );
-        assert_eq!(session.lease_count(), 1);
-        drop(lease);
-        assert_eq!(session.lease_count(), 0);
-
-        // Frozen clock: no new generation, no lease, no real-time sleep.
-        let started = Instant::now();
-        for _ in 0..100 {
-            let surface = session.frame(identity).expect("frozen poll");
-            assert_eq!(surface.state, abi::FRAME_UNCHANGED);
-            assert_eq!(surface.identity, identity);
-            assert!(surface.cpu.release.is_none());
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "frame polls on a frozen clock must not wait for real time"
-        );
-        assert_eq!(now.load(Ordering::Acquire), 0);
-
-        // Reaching the next 60 Hz deadline publishes generation 2 stably.
-        now.store(frame_micros(1), Ordering::Release);
-        let second = session.frame(identity).expect("second tick");
-        assert_eq!(second.state, abi::FRAME_READY);
-        assert_eq!(second.identity.generation, 2);
-        assert_ne!(second.identity, identity);
-        assert_eq!(second.timestamp_ns, frame_micros(1) * 1000);
-        let lease = adopt(second, 7);
-        assert_eq!(lease.identity().generation, 2);
-        let second_identity = lease.identity();
-        drop(lease);
-        let unchanged = session.frame(second_identity).expect("unchanged poll");
-        assert_eq!(unchanged.state, abi::FRAME_UNCHANGED);
-        assert_eq!(unchanged.identity, second_identity);
-    }
-
-    /// Identities from another session, output epoch or a future generation
-    /// must be rejected instead of being reported as unchanged.
-    #[test]
-    fn stale_epoch_frames_are_rejected() {
-        let (session, _now) = clocked_session(7);
-        let first = session.frame(abi::FrameIdentity::default()).expect("first frame");
-        let current = first.identity;
-        drop(adopt(first, 7));
-
-        for previous in [
-            abi::FrameIdentity {
-                session_epoch: 8,
-                ..current
-            },
-            abi::FrameIdentity {
-                output_epoch: current.output_epoch + 1,
-                ..current
-            },
-            abi::FrameIdentity {
-                generation: current.generation + 1,
-                ..current
-            },
-        ] {
-            let error = session.frame(previous).expect_err("stale identity");
-            assert_eq!(error.status, abi::STALE_CONTEXT);
-            assert_eq!(code(&error), "LUCA_STALE");
-        }
-
-        let mut event = key_event("Enter", "Enter", 1);
-        event.displayed = abi::FrameIdentity {
-            session_epoch: 8,
-            ..current
+    fn bgm_control_and_tick_durations_map_to_fade_intents() {
+        let control = Bgm {
+            op0: Some(0),
+            id: None,
+            duration: Some(60),
+            flag: Some(1),
+            tail: Vec::new(),
         };
-        let error = session.input(&[event]).expect_err("stale input frame");
-        assert_eq!(error.status, abi::STALE_CONTEXT);
-
-        // A surface from this session cannot be adopted under another epoch.
-        let fresh = session
-            .frame(abi::FrameIdentity::default())
-            .expect("fresh request");
-        assert_eq!(fresh.state, abi::FRAME_READY);
         assert_eq!(
-            unsafe { abi::CpuFrame::adopt(fresh, 8) }.err(),
-            Some(abi::STALE_CONTEXT)
-        );
-        assert_eq!(session.lease_count(), 0);
-    }
-
-    /// Each lease is released exactly once, at most three are outstanding,
-    /// and outstanding leases survive `release_frame` and session close.
-    #[test]
-    fn frame_lease_released_once() {
-        let (session, _now) = clocked_session(7);
-        let first = session.frame(abi::FrameIdentity::default()).expect("first frame");
-        assert_eq!(first.state, abi::FRAME_READY);
-        assert_eq!(session.lease_count(), 1);
-        let lease = adopt(first, 7);
-        assert_eq!(session.lease_count(), 1);
-        drop(lease);
-        assert_eq!(session.lease_count(), 0);
-
-        let mut surfaces = Vec::new();
-        for _ in 0..3 {
-            let surface = session.frame(abi::FrameIdentity::default()).expect("lease");
-            assert_eq!(surface.state, abi::FRAME_READY);
-            surfaces.push(surface);
-        }
-        assert_eq!(session.lease_count(), 3);
-        let error = session.frame(abi::FrameIdentity::default()).expect_err("fourth lease");
-        assert_eq!(error.status, abi::CAPACITY);
-        assert_eq!(code(&error), "LUCA_FRAME_LEASES");
-
-        let returned = surfaces.pop().expect("three surfaces");
-        drop(adopt(returned, 7));
-        assert_eq!(session.lease_count(), 2);
-        let replacement = session.frame(abi::FrameIdentity::default()).expect("lease again");
-        assert_eq!(replacement.state, abi::FRAME_READY);
-        assert_eq!(session.lease_count(), 3);
-        drop(adopt(replacement, 7));
-        assert_eq!(session.lease_count(), 2);
-
-        let leases = session.lease_counter();
-        session.release_frame();
-        drop(session);
-        for surface in surfaces {
-            let lease = adopt(surface, 7);
-            assert_eq!(
-                lease.pixels().len(),
-                (RASTER_WIDTH as usize) * (RASTER_HEIGHT as usize) * 4
-            );
-            drop(lease);
-        }
-        assert_eq!(leases.load(Ordering::Acquire), 0);
-    }
-
-    /// Pause and resume move the reported state; a paused pump ignores clock
-    /// advance until it resumes.
-    #[test]
-    fn control_pauses_and_resumes_the_pump() {
-        let (session, now) = clocked_session(7);
-        let first = session.frame(abi::FrameIdentity::default()).expect("first frame");
-        let identity = first.identity;
-        drop(adopt(first, 7));
-
-        session.control(abi::CONTROL_PAUSE).expect("pause");
-        assert_eq!(session.state().state, abi::SESSION_PAUSED);
-        now.store(frame_micros(1), Ordering::Release);
-        let held = session.frame(identity).expect("paused poll");
-        assert_eq!(held.state, abi::FRAME_UNCHANGED);
-        assert_eq!(held.identity, identity);
-
-        session.control(abi::CONTROL_RESUME).expect("resume");
-        assert_eq!(session.state().state, abi::SESSION_RUNNING);
-        let next = session.frame(identity).expect("resumed poll");
-        assert_eq!(next.state, abi::FRAME_READY);
-        assert_eq!(next.identity.generation, 2);
-        drop(adopt(next, 7));
-
-        let error = session.control(abi::CONTROL_RETRY).expect_err("retry");
-        assert_eq!(error.status, abi::UNSUPPORTED);
-
-        session.cancel();
-        assert_eq!(session.state().state, abi::SESSION_FINISHED);
-        assert_eq!(
-            session.frame(abi::FrameIdentity::default()).expect_err("cancelled frame").status,
-            abi::CANCELLED
-        );
-        assert_eq!(
-            session.control(abi::CONTROL_PAUSE).expect_err("cancelled control").status,
-            abi::CANCELLED
-        );
-    }
-
-    /// The queue keeps host event order and owns copies after the host memory
-    /// goes away; malformed events and overflow are rejected.
-    #[test]
-    fn input_queue_preserves_order_and_copies_host_storage() {
-        let (session, _now) = clocked_session(7);
-        let expected = ["KeyA", "KeyB", "KeyC"];
-        let mut events = Vec::new();
-        {
-            let physical = expected.map(str::to_owned);
-            let logical = [String::from("a"), String::from("b"), String::from("c")];
-            for index in 0..3 {
-                events.push(abi::InputEvent {
-                    kind: abi::INPUT_KEY,
-                    pressed: 1,
-                    repeat: 0,
-                    button: 0,
-                    physical_key: abi::Bytes::new(physical[index].as_bytes()),
-                    logical_key: abi::Bytes::new(logical[index].as_bytes()),
-                    x: 0.0,
-                    y: 0.0,
-                    displayed: abi::FrameIdentity::default(),
-                    window: abi::WindowState {
-                        drawable_width: 1920,
-                        drawable_height: 1080,
-                        scale_factor: 1.0,
-                        focused: 1,
-                        suspended: 0,
-                    },
-                });
-            }
-            session.input(&events).expect("events queue");
-        }
-        drop(events);
-
-        {
-            let pump = session.lock_pump();
-            let queued: Vec<_> = pump.inputs.iter().collect();
-            assert_eq!(queued.len(), 3);
-            for (index, item) in queued.iter().enumerate() {
-                assert_eq!(item.physical_key, expected[index]);
-                assert_eq!(item.logical_key, ["a", "b", "c"][index]);
-                assert!(item.pressed);
-                assert!(!item.repeat);
-                assert!(item.window.focused);
-            }
-        }
-
-        let mut bad = key_event("KeyA", "a", 1);
-        bad.pressed = 2;
-        assert_eq!(
-            session.input(&[bad]).expect_err("bad pressed").status,
-            abi::INVALID_ARGUMENT
-        );
-        let mut bad_kind = key_event("KeyA", "a", 1);
-        bad_kind.kind = 99;
-        assert_eq!(
-            session.input(&[bad_kind]).expect_err("bad kind").status,
-            abi::INVALID_ARGUMENT
-        );
-        let mut bad_utf8 = key_event("KeyA", "a", 1);
-        let invalid = [0xffu8, 0xfe];
-        bad_utf8.logical_key = abi::Bytes::new(&invalid);
-        assert_eq!(
-            session.input(&[bad_utf8]).expect_err("bad utf8").status,
-            abi::INVALID_ARGUMENT
-        );
-
-        // The queue stays ordered and bounded.
-        for _ in 0..15 {
-            let batch: Vec<_> = (0..MAX_INPUT_EVENTS)
-                .map(|_| key_event("KeyA", "a", 1))
-                .collect();
-            session.input(&batch).expect("batch queues");
-        }
-        let remaining = INPUT_QUEUE_CAPACITY - 3 - 15 * MAX_INPUT_EVENTS;
-        let tail: Vec<_> = (0..remaining)
-            .map(|_| key_event("KeyA", "a", 1))
-            .collect();
-        session.input(&tail).expect("tail fits");
-        assert_eq!(
-            session
-                .input(&[key_event("KeyA", "a", 1)])
-                .expect_err("queue full")
-                .status,
-            abi::CAPACITY
-        );
-        let pump = session.lock_pump();
-        assert_eq!(pump.inputs.len(), INPUT_QUEUE_CAPACITY);
-        assert_eq!(pump.inputs.front().expect("front").physical_key, "KeyA");
-        assert_eq!(pump.inputs.back().expect("back").physical_key, "KeyA");
-    }
-
-    /// Repeated polls on a frozen clock must return immediately rather than
-    /// sleeping or spinning for the next host tick.
-    #[test]
-    fn no_wallclock_sleep() {
-        let (session, now) = clocked_session(7);
-        let first = session.frame(abi::FrameIdentity::default()).expect("first frame");
-        let identity = first.identity;
-        drop(adopt(first, 7));
-
-        let started = Instant::now();
-        for _ in 0..100 {
-            let surface = session.frame(identity).expect("frozen poll");
-            assert_eq!(surface.state, abi::FRAME_UNCHANGED);
-            let state = session.state();
-            assert_eq!(state.state, abi::SESSION_RUNNING);
-            session.input(&[key_event("Enter", "Enter", 1)]).expect("input");
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "pump polls must not sleep until the next deadline"
-        );
-        assert_eq!(now.load(Ordering::Acquire), 0);
-    }
-
-    /// Runtime diagnostics keep the identifiers and counts needed to report a
-    /// gap; task yields, fast-forward stops and VM failures are never folded
-    /// into an anonymous "unsupported" total.
-    #[test]
-    fn runtime_diagnostics_keep_yield_and_error_categories() {
-        let mut outcomes = VmOutcomeCounts::default();
-        outcomes.record(StepOutcome::Task { id: 2 });
-        outcomes.record(StepOutcome::Task { id: 4 });
-        outcomes.record(StepOutcome::Task { id: 2 });
-        outcomes.record(StepOutcome::FastForwardStop { value: 255 });
-        outcomes.record(StepOutcome::Waiting { until_micros: 42 });
-        outcomes.record(StepOutcome::Message);
-        outcomes.record(StepOutcome::Select);
-        assert_eq!(outcomes.task_yields, BTreeMap::from([(2, 2), (4, 1)]));
-        assert_eq!(outcomes.fast_forward_stops, BTreeMap::from([(255, 1)]));
-        assert_eq!(outcomes.waiting, 1);
-        assert_eq!(outcomes.last_wait_until_micros, Some(42));
-        assert_eq!(outcomes.message_suspensions, 1);
-        assert_eq!(outcomes.select_suspensions, 1);
-
-        assert_eq!(
-            RuntimeFailure::classify(&LucaError::Invalid("expression syntax".to_string())),
-            RuntimeFailure::Expression
-        );
-        assert_eq!(
-            RuntimeFailure::classify(&LucaError::Invalid(
-                "return stack underflow".to_string()
-            )),
-            RuntimeFailure::ReturnStackUnderflow
-        );
-        assert_eq!(
-            RuntimeFailure::classify(&LucaError::Unsupported("codec".to_string())).as_str(),
-            "unsupported"
-        );
-
-        let mut events = RuntimeEvents {
-            audio_bgm: 1,
-            audio_se: 2,
-            audio_voice: 3,
-            audio_other: 4,
-            ..RuntimeEvents::default()
-        };
-        assert_eq!(events.audio_total(), 10);
-        events.messages += 1;
-        assert_eq!(events.messages, 1);
-    }
-
-    fn fixture_font() -> FontFace {
-        let cell = 5usize;
-        let width = 10usize;
-        let height = 11usize;
-        let mut pixels = vec![0u8; width * height * 4];
-        for row in 0..2usize {
-            for column in 0..2usize {
-                let id = (row * 2 + column) as u8;
-                let alpha = if id == 0 { 0 } else { 255 };
-                for line in 0..cell {
-                    let start = ((row * cell + line) * width + column * cell) * 4;
-                    for pixel in 0..cell {
-                        let at = start + pixel * 4;
-                        pixels[at..at + 4].copy_from_slice(&[255, 255, 255, alpha]);
-                    }
-                }
-            }
-        }
-        let metrics = MetricsTable::parse(&crate::fixtures::metrics_table(
-            4,
-            &[[0, 4, 0], [0, 4, 0], [0, 4, 0], [0, 4, 0]],
-            &[(u32::from('A') as u16, 1), (u32::from('B') as u16, 2)],
-            &[],
-        ))
-        .expect("fixture metrics");
-        let image = Image {
-            width: width as u32,
-            height: height as u32,
-            pixels,
-            anchor: [0, 0],
-            canvas: None,
-        };
-        FontFace::from_atlas(Atlas::new(image, metrics).expect("fixture atlas"))
-    }
-
-    fn fixture_words(values: &[u16]) -> Vec<u8> {
-        values.iter().flat_map(|value| value.to_le_bytes()).collect()
-    }
-
-    fn fixture_text16(body: &mut Vec<u8>, text: &str) {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        body.extend_from_slice(&u16::try_from(units.len()).expect("short").to_le_bytes());
-        for unit in units {
-            body.extend_from_slice(&unit.to_le_bytes());
-        }
-        if !text.is_empty() {
-            body.extend_from_slice(&0u16.to_le_bytes());
-        }
-    }
-
-    fn fixture_message_voice(jp: &str, voice_id: u16) -> crate::fixtures::Instr {
-        let mut body = voice_id.to_le_bytes().to_vec();
-        fixture_text16(&mut body, jp);
-        fixture_text16(&mut body, "");
-        fixture_text16(&mut body, "");
-        body.push(0x0b);
-        let mut params = vec![0u8; 4];
-        params.extend_from_slice(&body);
-        crate::fixtures::Instr::new(36, 3, params)
-    }
-
-    fn fixture_message(jp: &str) -> crate::fixtures::Instr {
-        fixture_message_voice(jp, 1)
-    }
-
-    fn fixture_hud_plan(root: &Path) -> (crate::config::GlobalConfig, crate::ui::hud::HudControlPlan) {
-        fixture_package(
-            root,
-            "parts/hud.PAK",
-            &[
-                ("hud_skip_640", fixture_solid(20, 10, [200, 40, 40, 255])),
-                ("hud_auto_640", fixture_solid(20, 10, [40, 200, 40, 255])),
-                ("hud_voice_640", fixture_solid(20, 10, [40, 40, 200, 255])),
-                ("hud_menu_640", fixture_solid(20, 10, [200, 200, 40, 255])),
-                ("hud_backlog_640", fixture_solid(20, 10, [40, 200, 200, 255])),
-                ("hud_save_640", fixture_solid(20, 10, [200, 40, 200, 255])),
-                ("hud_load_640", fixture_solid(20, 10, [200, 120, 40, 255])),
-                ("hud_close_640", fixture_solid(20, 10, [120, 120, 120, 255])),
-            ],
-        );
-        let index = ResourceIndex::open(root).expect("hud index");
-        let names = index.named_entries();
-        let config = GlobalConfig::with_frame(640, 360);
-        let hud = crate::ui::hud::discover_with_names(&index, &names, &config, None);
-        (config, hud)
-    }
-
-    fn hud_button_click(
-        interface: &Interface,
-        action: crate::ui::hud::HudAction,
-    ) -> QueuedInput {
-        let layout = interface.current_hud_layout();
-        let button = layout.button(action).expect("hud button present");
-        let x = f64::from(button.rect.x) + f64::from(button.rect.width) / 2.0;
-        let y = f64::from(button.rect.y) + f64::from(button.rect.height) / 2.0;
-        let mut click = pointer_click(x, y);
-        click.x = x;
-        click.y = y;
-        click
-    }
-
-    fn fixture_select_sheet() -> Vec<u8> {
-        let width = 320usize;
-        let height = 160usize;
-        let mut pixels = vec![[0u8; 4]; width * height];
-        for (y0, y1, color) in [
-            (5usize, 45usize, [220u8, 220, 240, 255]),
-            (55usize, 100usize, [20u8, 40, 90, 255]),
-            (110usize, 150usize, [240u8, 200, 60, 255]),
-        ] {
-            for y in y0..y1 {
-                for x in 20..300usize {
-                    pixels[y * width + x] = color;
-                }
-            }
-        }
-        crate::fixtures::cz0_pixels(320, 160, move |x, y| {
-            pixels[y as usize * width + x as usize]
-        })
-    }
-
-    fn fixture_indicator_sheet() -> Vec<u8> {
-        let width = 320usize;
-        let height = 200usize;
-        let cell_w = width / 4;
-        let cell_h = height / 5;
-        crate::fixtures::cz0_pixels(320, 200, move |x, y| {
-            let cell_x = x as usize % cell_w;
-            let cell_y = y as usize % cell_h;
-            if cell_x >= 2 && cell_y >= 2 && cell_x + 2 < cell_w && cell_y + 2 < cell_h {
-                let frame = (x as usize / cell_w) as u8;
-                let tone = 240u8.saturating_sub(frame.saturating_mul(40));
-                [tone, tone, 250, 255]
-            } else {
-                [0, 0, 0, 0]
-            }
-        })
-    }
-
-    fn fixture_select(variable: u16, jp: &str) -> crate::fixtures::Instr {
-        let mut body = fixture_words(&[variable, 0, 0, 0]);
-        fixture_text16(&mut body, jp);
-        fixture_text16(&mut body, "");
-        fixture_text16(&mut body, "");
-        body.extend_from_slice(&fixture_words(&[0, 2]));
-        let mut params = vec![0u8; 2];
-        params.extend_from_slice(&body);
-        crate::fixtures::Instr::new(40, 1, params)
-    }
-
-    fn pointer_click(x: f64, y: f64) -> QueuedInput {
-        QueuedInput {
-            kind: abi::INPUT_POINTER_BUTTON,
-            pressed: true,
-            repeat: false,
-            button: abi::BUTTON_PRIMARY,
-            physical_key: String::new(),
-            logical_key: String::new(),
-            x,
-            y,
-            displayed: abi::FrameIdentity::default(),
-            window: QueuedWindow {
-                drawable_width: RASTER_WIDTH,
-                drawable_height: RASTER_HEIGHT,
-                focused: true,
-                suspended: false,
-            },
-        }
-    }
-
-    fn pointer_event(kind: u32, pressed: bool, button: u32, x: f64, y: f64) -> QueuedInput {
-        QueuedInput {
-            kind,
-            pressed,
-            repeat: false,
-            button,
-            physical_key: String::new(),
-            logical_key: String::new(),
-            x,
-            y,
-            displayed: abi::FrameIdentity::default(),
-            window: QueuedWindow {
-                drawable_width: RASTER_WIDTH,
-                drawable_height: RASTER_HEIGHT,
-                focused: true,
-                suspended: false,
-            },
-        }
-    }
-
-    fn wheel_input(delta_y: f64) -> QueuedInput {
-        QueuedInput {
-            kind: abi::INPUT_WHEEL,
-            pressed: false,
-            repeat: false,
-            button: 0,
-            physical_key: String::new(),
-            logical_key: String::new(),
-            x: 0.0,
-            y: delta_y,
-            displayed: abi::FrameIdentity::default(),
-            window: QueuedWindow {
-                drawable_width: RASTER_WIDTH,
-                drawable_height: RASTER_HEIGHT,
-                focused: true,
-                suspended: false,
-            },
-        }
-    }
-
-    fn fixture_log_begin(text: &str) -> crate::fixtures::Instr {
-        let mut body = fixture_words(&[0]);
-        body.push(0);
-        fixture_text16(&mut body, text);
-        fixture_text16(&mut body, "");
-        fixture_text16(&mut body, "");
-        body.push(0x10);
-        let mut params = vec![0u8; 4];
-        params.extend_from_slice(&body);
-        crate::fixtures::Instr::new(43, 3, params)
-    }
-
-    fn fixture_log_break() -> crate::fixtures::Instr {
-        crate::fixtures::Instr::new(44, 0, Vec::new())
-    }
-
-    fn fixture_log_end(code: u16) -> crate::fixtures::Instr {
-        crate::fixtures::Instr::new(45, 0, code.to_le_bytes().to_vec())
-    }
-
-    fn fixture_backlog_plan(
-        root: &Path,
-        bar_width: u16,
-        bar_height: u16,
-        background: [u8; 4],
-    ) -> (
-        crate::config::GlobalConfig,
-        crate::ui::hud::HudControlPlan,
-        BacklogPlan,
-    ) {
-        let (config, hud) = fixture_hud_plan(root);
-        let bar_name = format!("BackLogBar_{}", config.screen.base_width);
-        fixture_package(
-            root,
-            "parts/backlog.PAK",
-            &[
-                (
-                    bar_name.as_str(),
-                    fixture_solid(bar_width, bar_height, [180, 180, 180, 255]),
-                ),
-                (
-                    "backlog_texture",
-                    fixture_solid(
-                        fits_u16(config.screen.base_width),
-                        fits_u16(config.screen.base_height),
-                        background,
-                    ),
-                ),
-            ],
-        );
-        let index = ResourceIndex::open(root).expect("backlog index");
-        let names = index.named_entries();
-        let backlog =
-            crate::ui::backlog::discover_with_names(&index, &names, &config, None);
-        (config, hud, backlog)
-    }
-
-    fn fits_u16(value: u32) -> u16 {
-        u16::try_from(value).expect("fixture frame fits u16")
-    }
-
-    fn interface_canvas_hash(
-        interface: &Interface,
-        width: u32,
-        height: u32,
-    ) -> u64 {
-        let mut canvas = canvas::Canvas::new(width, height).expect("canvas");
-        interface.render(&mut canvas);
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for byte in &canvas.pixels {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        hash
-    }
-
-    /// A message blocks until clicked: the first click completes the reveal and
-    /// the second acknowledges the line. A choice menu waits for a pointer
-    /// choice, writes the index into the destination variable and only then
-    /// lets the script end.
-    #[test]
-    fn interface_waits_for_click_and_choice() {
-        let script_bytes = crate::fixtures::script(&[
-            fixture_message("A"),
-            fixture_select(6001, "A$dB"),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        let decoded = script::decode(&script_bytes).expect("fixture decodes");
-        let mut vm = Vm::with_seed(1);
-        vm.set_host_blocking(true);
-        vm.begin("main", decoded);
-        let mut interface = Interface::new(
-            Some(fixture_font()),
-            &GlobalConfig::with_frame(RASTER_WIDTH, RASTER_HEIGHT),
-            MessageWindowPlan::empty(),
-            HudControlPlan::empty(),
-            SelectPlan::empty(),
-            BacklogPlan::empty(),
-    );
-
-        assert_eq!(vm.step(64).expect("message suspends"), StepOutcome::Message);
-        interface.consume(&mut vm, 0);
-        assert_eq!(interface.pending, PendingWait::Message);
-        assert!(interface.window_visible);
-        let view = interface.message.as_ref().expect("message view");
-        assert_eq!(view.layout.characters, 1);
-        assert_eq!(view.feed.revealed(), 0);
-
-        // First click finishes the reveal but keeps waiting for the next one.
-        interface.handle_input(Some(&mut vm), &pointer_click(960.0, 540.0), 1_000);
-        assert_eq!(interface.pending, PendingWait::Message);
-        assert!(interface.message.as_ref().expect("view").feed.finished());
-        interface.handle_input(Some(&mut vm), &pointer_click(960.0, 540.0), 1_000);
-        assert_eq!(interface.pending, PendingWait::None);
-
-        assert_eq!(vm.step(64).expect("select suspends"), StepOutcome::Select);
-        interface.consume(&mut vm, 1_000);
-        assert_eq!(interface.pending, PendingWait::Select);
-        let menu = interface.select.as_ref().expect("select view");
-        assert_eq!(menu.menu.items.len(), 2);
-        assert_eq!(menu.menu.focus, 0);
-        let second = menu.menu.items[1].rect;
-
-        // Pointer input is already in base-frame coordinates and hits the
-        // asset-derived rectangle; cancel keeps the menu open.
-        let cancel_key = QueuedInput {
-            kind: abi::INPUT_KEY,
-            pressed: true,
-            repeat: false,
-            button: 0,
-            physical_key: "Escape".to_string(),
-            logical_key: "Escape".to_string(),
-            x: 0.0,
-            y: 0.0,
-            displayed: abi::FrameIdentity::default(),
-            window: QueuedWindow {
-                drawable_width: RASTER_WIDTH,
-                drawable_height: RASTER_HEIGHT,
-                focused: true,
-                suspended: false,
-            },
-        };
-        interface.handle_input(Some(&mut vm), &cancel_key, 1_500);
-        assert_eq!(interface.pending, PendingWait::Select);
-        assert_eq!(interface.select.as_ref().expect("still open").menu.focus, 0);
-
-        let (x, y) = second.center();
-        assert!(x > 0 && y > 0, "fallback layout still places choices on the frame");
-        interface.handle_input(Some(&mut vm), &pointer_click(f64::from(x), f64::from(y)), 2_000);
-        assert_eq!(interface.pending, PendingWait::None);
-        assert!(interface.select.is_none());
-        assert_eq!(vm.state().int(6001), 1, "chosen index written to variable");
-
-        assert_eq!(vm.step(64).expect("script ends"), StepOutcome::Ended);
-    }
-
-    fn select_driver(
-        config: &GlobalConfig,
-        plan: &SelectPlan,
-        script_bytes: &[u8],
-    ) -> (Vm, Interface) {
-        let decoded = script::decode(script_bytes).expect("fixture decodes");
-        let mut vm = Vm::with_seed(1);
-        vm.set_host_blocking(true);
-        vm.begin("main", decoded);
-        let mut interface = Interface::new(
-            Some(fixture_font()),
-            config,
-            MessageWindowPlan::empty(),
-            HudControlPlan::empty(),
-            plan.clone(),
-            BacklogPlan::empty(),
-    );
-        assert_eq!(vm.step(64).expect("select suspends"), StepOutcome::Select);
-        interface.consume(&mut vm, 0);
-        assert_eq!(interface.pending, PendingWait::Select);
-        (vm, interface)
-    }
-
-    fn key_input(name: &str, x: f64, y: f64) -> QueuedInput {
-        QueuedInput {
-            kind: abi::INPUT_KEY,
-            pressed: true,
-            repeat: false,
-            button: 0,
-            physical_key: name.to_string(),
-            logical_key: name.to_string(),
-            x,
-            y,
-            displayed: abi::FrameIdentity::default(),
-            window: QueuedWindow {
-                drawable_width: RASTER_WIDTH,
-                drawable_height: RASTER_HEIGHT,
-                focused: true,
-                suspended: false,
-            },
-        }
-    }
-
-    /// Choice geometry, focus highlight and selection come from the sheet and
-    /// a replayable input sequence leaves the same frames and variable state.
-    #[test]
-    fn select_interface_follows_assets_and_replays_input_deterministically() {
-        let root = fixture_root("select-assets");
-        fixture_package(
-            &root,
-            "parts/select.PAK",
-            &[("SELECT", fixture_select_sheet())],
-        );
-        let index = ResourceIndex::open(&root).expect("index");
-        let names = index.named_entries();
-        let config = GlobalConfig::with_frame(640, 360);
-        let plan = crate::ui::select::discover_with_names(&index, &names, &config, None);
-        assert!(plan.has_sheet());
-        let script_bytes = crate::fixtures::script(&[
-            fixture_select(6001, "A$dB$dA"),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-
-        let run = || {
-            let (mut vm, mut interface) = select_driver(&config, &plan, &script_bytes);
-            let mut hashes = Vec::new();
-            let render_hash = |interface: &Interface| {
-                let mut canvas = canvas::Canvas::new(640, 360).expect("canvas");
-                interface.render(&mut canvas);
-                let mut hash = 0xcbf2_9ce4_8422_2325u64;
-                for byte in &canvas.pixels {
-                    hash ^= u64::from(*byte);
-                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-                }
-                (hash, canvas)
-            };
-            let (first_hash, first_canvas) = render_hash(&interface);
-            assert!(
-                first_canvas.pixels.as_chunks::<4>().0.iter().any(|pixel| {
-                    pixel[0] == 20 && pixel[1] == 40 && pixel[2] == 90 && pixel[3] == 255
-                }),
-                "normal items paint the sheet band color"
-            );
-            assert!(
-                !first_canvas.pixels.as_chunks::<4>().0.iter().any(|pixel| {
-                    pixel[0] == 46 && pixel[1] == 126 && pixel[2] == 196
-                }),
-                "fixed selection color blocks are gone"
-            );
-            hashes.push(first_hash);
-            {
-                let view = interface.select.as_ref().expect("select view");
-                assert_eq!(view.menu.items.len(), 3);
-                assert_eq!(view.menu.focus, 0);
-                let expected = plan.layout(&config, &view.menu);
-                assert_eq!(view.layout, expected);
-                assert_eq!(
-                    view.layout.items[0].state,
-                    crate::ui::select::SelectState::Focused
-                );
-                assert_eq!(
-                    view.layout.items[1].state,
-                    crate::ui::select::SelectState::Normal
-                );
-                assert_eq!(view.layout.items[1].rect.x, 180);
-                assert_eq!(view.layout.items[1].rect.width, 280);
-                assert_eq!(view.layout.items[1].rect.height, 45);
-                assert_ne!(view.layout.items[0].rect.y, view.layout.items[1].rect.y);
-            }
-            for input in [
-                key_input("Escape", 0.0, 0.0),
-                key_input("ArrowDown", 0.0, 0.0),
-                key_input("ArrowDown", 0.0, 0.0),
-                key_input("ArrowUp", 0.0, 0.0),
-                key_input("ArrowDown", 0.0, 0.0),
-            ] {
-                interface.handle_input(Some(&mut vm), &input, 10);
-                hashes.push(render_hash(&interface).0);
-            }
-            interface.handle_input(
-                Some(&mut vm),
-                &key_input("Enter", 0.0, 0.0),
-                20,
-            );
-            hashes.push(render_hash(&interface).0);
-            assert_eq!(interface.pending, PendingWait::None);
-            assert_eq!(vm.state().int(6001), 2);
-            (hashes, vm.state().int(6001))
-        };
-        let first = run();
-        let second = run();
-        assert_eq!(first, second, "same inputs reproduce frames and state");
-        assert!(first.0.windows(2).any(|pair| pair[0] != pair[1]));
-        let _ = std::fs::remove_dir_all(&root);
-
-        let scaled_root = fixture_root("select-scaled");
-        fixture_package(
-            &scaled_root,
-            "parts/select.PAK",
-            &[("SELECT", fixture_select_sheet())],
-        );
-        let scaled_index = ResourceIndex::open(&scaled_root).expect("scaled index");
-        let scaled_names = scaled_index.named_entries();
-        let scaled_config = GlobalConfig::with_frame(640, 360).with_scale(0.5);
-        let scaled_plan =
-            crate::ui::select::discover_with_names(&scaled_index, &scaled_names, &scaled_config, None);
-        let (mut vm, mut interface) = select_driver(&scaled_config, &scaled_plan, &script_bytes);
-        let last = interface
-            .select
-            .as_ref()
-            .expect("select view")
-            .layout
-            .items[2]
-            .rect;
-        let (base_x, base_y) = last.center();
-        let mut click = pointer_click(f64::from(base_x) * 0.5, f64::from(base_y) * 0.5);
-        click.window.drawable_width = 320;
-        click.window.drawable_height = 180;
-        interface.handle_input(Some(&mut vm), &click, 30);
-        assert_eq!(vm.state().int(6001), 2, "host pointer maps into base layout");
-        let _ = std::fs::remove_dir_all(&scaled_root);
-    }
-
-    fn message_window_mask(width: u16, height: u16, tab: u16) -> Vec<u8> {
-        let main_top = height / 3;
-        let tab_top = height / 12;
-        crate::fixtures::cz0_pixels(width, height, move |x, y| {
-            let top = if x < tab { tab_top } else { main_top };
-            let left = width / 10;
-            let right = width - width / 10;
-            if x >= left && x < right && y >= top && y < height {
-                [255, 255, 255, 220]
-            } else {
-                [255, 255, 255, 0]
-            }
-        })
-    }
-
-    /// Message text layout, window geometry and the message-family opcodes
-    /// are driven by resources, configuration and the injected host clock.
-    #[test]
-    fn message_window_family_and_layout_follow_assets_config_and_clock() {
-        let root = fixture_root("message-window");
-        fixture_package(
-            &root,
-            "parts/window.PAK",
-            &[
-                ("MWIN0", message_window_mask(320, 120, 0)),
-                ("MWIN1", message_window_mask(320, 120, 80)),
-                ("MWIN2", message_window_mask(320, 120, 200)),
-            ],
-        );
-        let index = ResourceIndex::open(&root).expect("index");
-        let names = index.named_entries();
-        let mut config = GlobalConfig::with_frame(640, 360);
-        config.text.reveal_micros = 2_000;
-        config.message.window_alpha = 0.5;
-        let plan = crate::ui::message_win::discover_with_names(&index, &names, &config, None);
-        assert_eq!(plan.frames().len(), 3);
-
-        let first_text = "@AB@A$d$[A$/A$]$(101)$w$dB";
-        let script_bytes = crate::fixtures::script(&[
-            fixture_message(first_text),
-            crate::fixtures::Instr::new(37, 0, Vec::new()),
-            fixture_message("AB"),
-            crate::fixtures::Instr::new(39, 0, vec![2, 0]),
-            crate::fixtures::Instr::new(42, 0, vec![0, 0, 10, 0]),
-            crate::fixtures::Instr::new(38, 0, Vec::new()),
-            crate::fixtures::Instr::new(41, 0, Vec::new()),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        let decoded = script::decode(&script_bytes).expect("fixture decodes");
-        let mut vm = Vm::with_seed(1);
-        vm.set_host_blocking(true);
-        vm.state_mut().set_int(101, 42);
-        vm.begin("main", decoded);
-        let mut interface =
-            Interface::new(Some(fixture_font()), &config, plan.clone(), HudControlPlan::empty(), SelectPlan::empty(), BacklogPlan::empty());
-
-        assert_eq!(vm.step(64).expect("message suspends"), StepOutcome::Message);
-        interface.consume(&mut vm, 0);
-        assert_eq!(interface.pending, PendingWait::Message);
-        assert!(interface.window_visible);
-        {
-            let view = interface.message.as_ref().expect("message view");
-            assert_eq!(view.speaker.as_deref(), Some("AB"));
-            assert_eq!(view.window.frame_index, Some(1));
-            assert_eq!(view.window.alpha, 0.5);
-            assert_eq!(view.window.image_rect.x, 0);
-            assert_eq!(view.window.image_rect.y, 120);
-            assert_eq!(view.window.image_rect.width, 640);
-            assert_eq!(view.window.image_rect.height, 240);
-            assert_eq!(view.layout.pauses, vec![4]);
-            assert!(view.layout.lines.len() >= 3, "breaks split wrapped lines");
-            assert!(view.layout.glyphs().any(|glyph| glyph.ruby.is_some()));
-            assert_eq!(view.layout.characters, 5);
-        }
-
-        interface.tick(Some(&mut vm), 10_000);
-        {
-            let view = interface.message.as_ref().expect("message view");
-            assert_eq!(view.feed.revealed(), 4, "the pause holds the reveal");
-            assert!(view.feed.paused());
-        }
-        let click = pointer_click(320.0, 180.0);
-        interface.handle_input(Some(&mut vm), &click, 10_000);
-        assert!(!interface.message.as_ref().expect("view").feed.paused());
-        interface.tick(Some(&mut vm), 20_000);
-        assert!(interface.message.as_ref().expect("view").feed.finished());
-        interface.handle_input(Some(&mut vm), &click, 20_000);
-        assert_eq!(interface.pending, PendingWait::None);
-
-        assert!(matches!(
-            vm.step(1).expect("clear advances"),
-            StepOutcome::BudgetExhausted
-        ));
-        interface.consume(&mut vm, 20_000);
-        assert!(interface.message.is_none(), "clear drops the line text");
-        assert!(interface.window_visible, "clear keeps the window frame");
-
-        assert_eq!(vm.step(64).expect("second message"), StepOutcome::Message);
-        interface.consume(&mut vm, 20_000);
-        assert!(interface.message.is_some());
-        let mut before = canvas::Canvas::new(640, 360).expect("canvas");
-        interface.render(&mut before);
-        assert!(before.has_visible_pixel());
-        interface.tick(Some(&mut vm), 30_000);
-        assert!(interface.message.as_ref().expect("view").feed.finished());
-        interface.handle_input(Some(&mut vm), &click, 30_000);
-        assert_eq!(interface.pending, PendingWait::None);
-
-        assert_eq!(
-            vm.step(64).expect("fade and message wait suspend"),
-            StepOutcome::Message
-        );
-        interface.consume(&mut vm, 30_000);
-        assert_eq!(interface.pending, PendingWait::MessageWait);
-        {
-            let view = interface.message.as_ref().expect("message view");
-            assert_eq!(interface.forced_frame, Some(2));
-            assert_eq!(view.window.frame_index, Some(2));
-        }
-        assert!(interface.fade.is_some());
-        let mut after = canvas::Canvas::new(640, 360).expect("canvas");
-        interface.render(&mut after);
-        assert_ne!(before.pixels, after.pixels, "AR set switches the window frame");
-
-        interface.tick(Some(&mut vm), 30_000 + 80_000);
-        assert!(interface.window_visible);
-        assert!((interface.window_alpha - 0.5).abs() < 0.06);
-        assert_eq!(interface.pending, PendingWait::MessageWait);
-        interface.tick(Some(&mut vm), 30_000 + 200_000);
-        assert!(!interface.window_visible);
-        assert!(interface.message.is_none());
-        assert_eq!(interface.pending, PendingWait::None);
-
-        assert_eq!(vm.step(64).expect("close and end"), StepOutcome::Ended);
-        interface.consume(&mut vm, 30_000 + 200_000);
-        assert!(!interface.window_visible);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// Reading modes advance only when the injected clock reaches their
-    /// configured delay or when an explicit input acknowledges the line.
-    #[test]
-    fn reading_modes_advance_only_on_clock_and_input() {
-        use crate::ui::hud::HudAction;
-
-        let root = fixture_root("reading-modes");
-        let (mut config, hud) = fixture_hud_plan(&root);
-        config.text.reveal_micros = 1_000;
-        config.reading.auto_wait_micros = 5_000;
-        config.reading.skip_interval_micros = 3_000;
-        config.reading.skip_unread = false;
-
-        let script_bytes = crate::fixtures::script(&[
-            fixture_message_voice("A", 0),
-            crate::fixtures::Instr::new(104, 0, Vec::new()),
-            fixture_message_voice("B", 0),
-            crate::fixtures::Instr::new(105, 0, Vec::new()),
-            fixture_message_voice("C", 0),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        let decoded = script::decode(&script_bytes).expect("reading fixture decodes");
-        let mut vm = Vm::with_seed(1);
-        vm.set_host_blocking(true);
-        vm.begin("main", decoded);
-        let mut interface = Interface::new(
-            Some(fixture_font()),
-            &config,
-            MessageWindowPlan::empty(),
-            hud.clone(),
-            SelectPlan::empty(),
-            BacklogPlan::empty(),
-    );
-
-        assert_eq!(
-            vm.step(64).expect("first message suspends"),
-            StepOutcome::Message
-        );
-        interface.consume(&mut vm, 0);
-        assert_eq!(interface.pending, PendingWait::Message);
-
-        let auto = hud_button_click(&interface, HudAction::Auto);
-        interface.handle_input(Some(&mut vm), &auto, 0);
-        assert!(interface.reading.auto);
-        assert!(!interface.reading.skip);
-        assert_eq!(
-            interface.pending,
-            PendingWait::Message,
-            "toggling auto does not advance the line"
-        );
-        assert_eq!(interface.reading.auto_advances, 0);
-
-        interface.tick(Some(&mut vm), 500);
-        assert_eq!(interface.pending, PendingWait::Message);
-        assert!(!interface.message.as_ref().expect("view").feed.finished());
-        interface.tick(Some(&mut vm), 1_000);
-        assert!(interface.message.as_ref().expect("view").feed.finished());
-        assert_eq!(interface.reading.auto_ready_at, Some(6_000));
-        assert_eq!(
-            interface.pending,
-            PendingWait::Message,
-            "auto waits the configured hold after reveal"
-        );
-        interface.tick(Some(&mut vm), 5_999);
-        assert_eq!(interface.pending, PendingWait::Message);
-        interface.tick(Some(&mut vm), 6_000);
-        assert_eq!(interface.pending, PendingWait::None);
-        assert_eq!(interface.reading.auto_advances, 1);
-
-        assert_eq!(
-            vm.step(64).expect("scoped message suspends"),
-            StepOutcome::Message
-        );
-        interface.consume(&mut vm, 6_000);
-        assert_eq!(interface.reading.skip_scope_depth, 1);
-        assert_eq!(interface.pending, PendingWait::Message);
-
-        let auto_off = hud_button_click(&interface, HudAction::Auto);
-        interface.handle_input(Some(&mut vm), &auto_off, 6_000);
-        assert!(!interface.reading.auto);
-        let skip_on = hud_button_click(&interface, HudAction::Skip);
-        interface.handle_input(Some(&mut vm), &skip_on, 6_000);
-        assert!(interface.reading.skip);
-        assert_eq!(interface.pending, PendingWait::Message);
-        assert_eq!(interface.reading.skip_advances, 0);
-
-        interface.tick(Some(&mut vm), 6_000);
-        assert!(interface.message.as_ref().expect("view").feed.finished());
-        assert_eq!(interface.reading.skip_ready_at, Some(9_000));
-        assert_eq!(interface.pending, PendingWait::Message);
-        interface.tick(Some(&mut vm), 8_999);
-        assert_eq!(interface.pending, PendingWait::Message);
-        interface.tick(Some(&mut vm), 9_000);
-        assert_eq!(interface.pending, PendingWait::None);
-        assert_eq!(interface.reading.skip_advances, 1);
-
-        assert_eq!(
-            vm.step(64).expect("unscoped message suspends"),
-            StepOutcome::Message
-        );
-        interface.consume(&mut vm, 9_000);
-        assert_eq!(interface.reading.skip_scope_depth, 0);
-        assert!(interface.reading.skip);
-        interface.tick(Some(&mut vm), 9_000);
-        assert!(!interface.reading.skip);
-        assert_eq!(interface.reading.skip_blocked, 1);
-        assert_eq!(
-            interface.pending,
-            PendingWait::Message,
-            "unread unscoped text blocks skip"
-        );
-        let click = pointer_click(100.0, 100.0);
-        interface.handle_input(Some(&mut vm), &click, 9_000);
-        assert_eq!(interface.pending, PendingWait::Message);
-        interface.handle_input(Some(&mut vm), &click, 9_000);
-        assert_eq!(interface.pending, PendingWait::None);
-
-        let mut faster = config.clone();
-        faster.text.reveal_micros = 2_000;
-        faster.reading.auto_wait_micros = 9_000;
-        let script_bytes = crate::fixtures::script(&[
-            fixture_message_voice("Z", 0),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        let decoded = script::decode(&script_bytes).expect("auto fixture decodes");
-        let mut vm = Vm::with_seed(1);
-        vm.set_host_blocking(true);
-        vm.begin("main", decoded);
-        let mut interface = Interface::new(
-            Some(fixture_font()),
-            &faster,
-            MessageWindowPlan::empty(),
-            hud.clone(),
-            SelectPlan::empty(),
-            BacklogPlan::empty(),
-    );
-        assert_eq!(
-            vm.step(64).expect("second config message"),
-            StepOutcome::Message
-        );
-        interface.consume(&mut vm, 0);
-        let auto = hud_button_click(&interface, HudAction::Auto);
-        interface.handle_input(Some(&mut vm), &auto, 0);
-        interface.tick(Some(&mut vm), 1_999);
-        assert_eq!(interface.pending, PendingWait::Message);
-        interface.tick(Some(&mut vm), 2_000);
-        assert_eq!(interface.reading.auto_ready_at, Some(11_000));
-        interface.tick(Some(&mut vm), 10_999);
-        assert_eq!(interface.pending, PendingWait::Message);
-        interface.tick(Some(&mut vm), 11_000);
-        assert_eq!(interface.pending, PendingWait::None);
-
-        let mut unread = config.clone();
-        unread.reading.skip_unread = true;
-        unread.reading.skip_interval_micros = 7_000;
-        let script_bytes = crate::fixtures::script(&[
-            fixture_message_voice("U", 0),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        let decoded = script::decode(&script_bytes).expect("skip fixture decodes");
-        let mut vm = Vm::with_seed(1);
-        vm.set_host_blocking(true);
-        vm.begin("main", decoded);
-        let mut interface = Interface::new(
-            Some(fixture_font()),
-            &unread,
-            MessageWindowPlan::empty(),
-            hud,
-            SelectPlan::empty(),
-            BacklogPlan::empty(),
-    );
-        assert_eq!(
-            vm.step(64).expect("skip unread message"),
-            StepOutcome::Message
-        );
-        interface.consume(&mut vm, 0);
-        let skip = hud_button_click(&interface, HudAction::Skip);
-        interface.handle_input(Some(&mut vm), &skip, 0);
-        assert_eq!(interface.pending, PendingWait::Message);
-        interface.tick(Some(&mut vm), 0);
-        assert_eq!(interface.reading.skip_ready_at, Some(7_000));
-        interface.tick(Some(&mut vm), 6_999);
-        assert_eq!(interface.pending, PendingWait::Message);
-        interface.tick(Some(&mut vm), 7_000);
-        assert_eq!(interface.pending, PendingWait::None);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// HUD buttons are mutually exclusive: skip/auto toggle each other and
-    /// only one panel request can be open at a time.
-    #[test]
-    fn hud_buttons_are_mutually_exclusive_and_route_interfaces() {
-        use crate::ui::hud::HudAction;
-
-        let root = fixture_root("hud-buttons");
-        let (config, hud) = fixture_hud_plan(&root);
-        let script_bytes = crate::fixtures::script(&[
-            fixture_message_voice("A", 0),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        let decoded = script::decode(&script_bytes).expect("hud fixture decodes");
-        let mut vm = Vm::with_seed(1);
-        vm.set_host_blocking(true);
-        vm.begin("main", decoded);
-        let mut interface = Interface::new(
-            Some(fixture_font()),
-            &config,
-            MessageWindowPlan::empty(),
-            hud,
-            SelectPlan::empty(),
-            BacklogPlan::empty(),
-    );
-        assert_eq!(vm.step(64).expect("message"), StepOutcome::Message);
-        interface.consume(&mut vm, 0);
-        assert_eq!(interface.pending, PendingWait::Message);
-
-        for action in [HudAction::Skip, HudAction::Auto, HudAction::Skip] {
-            let click = hud_button_click(&interface, action);
-            interface.handle_input(Some(&mut vm), &click, 0);
-        }
-        assert!(interface.reading.skip);
-        assert!(!interface.reading.auto);
-        assert_eq!(interface.pending, PendingWait::Message);
-
-        let menu = hud_button_click(&interface, HudAction::Menu);
-        interface.handle_input(Some(&mut vm), &menu, 0);
-        assert_eq!(interface.panel, Some(HudAction::Menu));
-        assert_eq!(interface.hud_requests.get("SystemMenu"), Some(&1));
-
-        let backlog = hud_button_click(&interface, HudAction::Backlog);
-        interface.handle_input(Some(&mut vm), &backlog, 0);
-        assert_eq!(interface.panel, Some(HudAction::Menu));
-        assert_eq!(interface.hud_blocked, 1);
-        assert_eq!(interface.hud_requests.get("MessageLog"), None);
-
-        let menu_again = hud_button_click(&interface, HudAction::Menu);
-        interface.handle_input(Some(&mut vm), &menu_again, 0);
-        assert_eq!(interface.panel, None);
-
-        let backlog = hud_button_click(&interface, HudAction::Backlog);
-        interface.handle_input(Some(&mut vm), &backlog, 0);
-        assert_eq!(interface.panel, Some(HudAction::Backlog));
-        assert_eq!(interface.hud_requests.get("MessageLog"), Some(&1));
-
-        let close = hud_button_click(&interface, HudAction::Close);
-        interface.handle_input(Some(&mut vm), &close, 0);
-        assert_eq!(interface.panel, None);
-
-        let save = hud_button_click(&interface, HudAction::Save);
-        interface.handle_input(Some(&mut vm), &save, 0);
-        assert_eq!(interface.panel, Some(HudAction::Save));
-        let load = hud_button_click(&interface, HudAction::Load);
-        interface.handle_input(Some(&mut vm), &load, 0);
-        assert_eq!(interface.panel, Some(HudAction::Save));
-        assert_eq!(interface.hud_blocked, 2);
-        assert_eq!(interface.hud_requests.get("SaveLoad"), Some(&1));
-        assert_eq!(interface.pending, PendingWait::Message);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// Voice commands apply the configured interruption policy and stop
-    /// cleanly, and the voice button replays the current line's voice.
-    #[test]
-    fn voice_playback_follows_policy_and_stops() {
-        use crate::audio::mixer::VoiceInterrupt;
-        use crate::ui::hud::HudAction;
-
-        fn run(policy: VoiceInterrupt) -> (VoiceRuntime, Vec<AudioIntent>) {
-            let root = fixture_root("voice-policy");
-            let (mut config, hud) = fixture_hud_plan(&root);
-            config.audio.voice_policy = policy;
-            let script_bytes = crate::fixtures::script(&[
-                fixture_message_voice("A", 1),
-                fixture_message_voice("B", 2),
-                crate::fixtures::Instr::new(47, 0, Vec::new()),
-                fixture_message_voice("C", 3),
-                crate::fixtures::Instr::new(47, 0, Vec::new()),
-                crate::fixtures::Instr::new(25, 0, Vec::new()),
-            ]);
-            let decoded = script::decode(&script_bytes).expect("voice fixture decodes");
-            let mut vm = Vm::with_seed(1);
-            vm.set_host_blocking(true);
-            vm.begin("main", decoded);
-            let mut interface = Interface::new(
-                Some(fixture_font()),
-                &config,
-                MessageWindowPlan::empty(),
-                hud,
-                SelectPlan::empty(),
-                BacklogPlan::empty(),
-        );
-            let mut intents = Vec::new();
-            assert_eq!(vm.step(64).expect("first voiced line"), StepOutcome::Message);
-            interface.consume(&mut vm, 0);
-            assert_eq!(interface.voice.active, 1);
-            assert_eq!(interface.voice.current_id, Some(1));
-            intents.append(&mut interface.audio_queue);
-            let voice_button = hud_button_click(&interface, HudAction::Voice);
-            interface.handle_input(Some(&mut vm), &voice_button, 0);
-            intents.append(&mut interface.audio_queue);
-            assert_eq!(interface.pending, PendingWait::Message);
-
-            let confirm = pointer_click(100.0, 100.0);
-            interface.handle_input(Some(&mut vm), &confirm, 0);
-            interface.handle_input(Some(&mut vm), &confirm, 0);
-            assert_eq!(interface.pending, PendingWait::None);
-            assert_eq!(vm.step(64).expect("second voiced line"), StepOutcome::Message);
-            interface.consume(&mut vm, 0);
-            intents.append(&mut interface.audio_queue);
-
-            interface.handle_input(Some(&mut vm), &confirm, 0);
-            interface.handle_input(Some(&mut vm), &confirm, 0);
-            assert_eq!(vm.step(64).expect("stop and third line"), StepOutcome::Message);
-            interface.consume(&mut vm, 0);
-            intents.append(&mut interface.audio_queue);
-
-            interface.handle_input(Some(&mut vm), &confirm, 0);
-            interface.handle_input(Some(&mut vm), &confirm, 0);
-            assert_eq!(vm.step(64).expect("stop and end"), StepOutcome::Ended);
-            interface.consume(&mut vm, 0);
-            intents.append(&mut interface.audio_queue);
-            let state = interface.voice.clone();
-            let _ = fs::remove_dir_all(&root);
-            (state, intents)
-        }
-
-        let (interrupt, intents) = run(VoiceInterrupt::Interrupt);
-        assert_eq!(interrupt.started, 4);
-        assert_eq!(interrupt.interrupted, 2);
-        assert_eq!(interrupt.stopped, 2);
-        assert_eq!(interrupt.active, 0);
-        assert_eq!(
-            intents.iter().filter(|intent| matches!(intent, AudioIntent::Voice { .. })).count(),
-            4
-        );
-        assert_eq!(
-            intents.iter().filter(|intent| matches!(intent, AudioIntent::VoiceStop)).count(),
-            2
-        );
-
-        let (ignore, intents) = run(VoiceInterrupt::Ignore);
-        assert_eq!(ignore.started, 2);
-        assert_eq!(ignore.dropped, 2);
-        assert_eq!(ignore.stopped, 2);
-        assert_eq!(ignore.active, 0);
-        assert_eq!(
-            intents.iter().filter(|intent| matches!(intent, AudioIntent::Voice { .. })).count(),
-            2
-        );
-
-        let (mix, intents) = run(VoiceInterrupt::Mix);
-        assert_eq!(mix.started, 4);
-        assert_eq!(mix.interrupted, 0);
-        assert_eq!(mix.stopped, 2);
-        assert_eq!(mix.active, 0);
-        assert_eq!(
-            intents.iter().filter(|intent| matches!(intent, AudioIntent::Voice { .. })).count(),
-            4
-        );
-    }
-
-    /// Frame output for the HUD and reading modes is deterministic for the
-    /// same input and clock timeline.
-    #[test]
-    fn hud_reading_modes_and_draw_are_deterministic() {
-        use crate::scene::capture::frame_hash;
-        use crate::ui::hud::HudAction;
-
-        let root = fixture_root("hud-determinism");
-        let (config, hud) = fixture_hud_plan(&root);
-        let script_bytes = crate::fixtures::script(&[
-            fixture_message_voice("A", 0),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        let decoded = script::decode(&script_bytes).expect("determinism fixture");
-
-        let render = || {
-            let mut vm = Vm::with_seed(1);
-            vm.set_host_blocking(true);
-            vm.begin("main", decoded.clone());
-            let mut interface = Interface::new(
-                Some(fixture_font()),
-                &config,
-                MessageWindowPlan::empty(),
-                hud.clone(),
-                SelectPlan::empty(),
-                BacklogPlan::empty(),
-        );
-            assert_eq!(vm.step(64).expect("message"), StepOutcome::Message);
-            interface.consume(&mut vm, 0);
-            let auto = hud_button_click(&interface, HudAction::Auto);
-            interface.handle_input(Some(&mut vm), &auto, 0);
-            interface.tick(Some(&mut vm), 500);
-            let mut canvas = canvas::Canvas::new(640, 360).expect("canvas");
-            interface.render(&mut canvas);
-            (frame_hash(&canvas), interface.pending, interface.reading)
-        };
-        let (first_hash, first_pending, first_reading) = render();
-        let (second_hash, second_pending, second_reading) = render();
-        assert_eq!(first_hash, second_hash);
-        assert_eq!(first_pending, PendingWait::Message);
-        assert_eq!(first_pending, second_pending);
-        assert_eq!(first_reading, second_reading);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// VM audio records become ordered resolution/volume intents for the
-    /// pump; configuration volumes target the master, BGM, SE and voice buses.
-    #[test]
-    fn audio_records_become_ordered_bgm_se_and_volume_intents() {
-        use crate::config::AudioConfig;
-        use crate::vm::audio::Volume;
-
-        let root = fixture_root("audio-intents");
-        let (config, hud) = fixture_hud_plan(&root);
-        let mut params = Vec::new();
-        params.extend_from_slice(&100001u32.to_le_bytes());
-        let bgm = crate::fixtures::Instr::new(107, 0, params);
-        let mut se_body = vec![2u8];
-        se_body.extend_from_slice(&200001u32.to_le_bytes());
-        let se = crate::fixtures::Instr::new(113, 0, se_body);
-        let mut volume_body = vec![0u8, 0u8];
-        volume_body.extend_from_slice(&0x3400u16.to_le_bytes());
-        volume_body.extend_from_slice(&60u16.to_le_bytes());
-        let volume = crate::fixtures::Instr::new(118, 0, volume_body);
-        let script_bytes = crate::fixtures::script(&[
-            bgm,
-            se,
-            volume.clone(),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        let decoded = script::decode(&script_bytes).expect("audio fixture decodes");
-        let mut vm = Vm::with_seed(1);
-        vm.set_host_blocking(true);
-        vm.begin("main", decoded);
-        let mut interface = Interface::new(
-            Some(fixture_font()),
-            &config,
-            MessageWindowPlan::empty(),
-            hud,
-            SelectPlan::empty(),
-            BacklogPlan::empty(),
-    );
-        assert!(matches!(
-            vm.step(64).expect("audio script runs"),
-            StepOutcome::Ended | StepOutcome::BudgetExhausted
-        ));
-        interface.consume(&mut vm, 0);
-        assert_eq!(
-            interface.audio_queue,
-            vec![
-                AudioIntent::Bgm {
-                    word: 100001,
-                    fade_frames: 0,
-                    looping: false,
-                },
-                AudioIntent::Se {
-                    channel: 2,
-                    word: 200001
-                },
-                AudioIntent::Volume(Volume {
-                    target: 0,
-                    channel: 0,
-                    level: 0x3400,
-                    duration: Some(60),
-                }),
-            ]
-        );
-        let audio = AudioConfig::default();
-        assert_eq!(
-            (audio.master, audio.bgm, audio.se, audio.voice),
-            (100, 100, 100, 100)
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// `$(id)` tags are replaced with the current variable value before
-    /// layout so the digits are measured as ordinary characters.
-    #[test]
-    fn variable_substitution_keeps_numbers_in_layout() {
-        let mut state = State::default();
-        state.set_int(101, 42);
-        assert_eq!(substitute_variables("値$(101)!", &state), "値42!");
-        assert_eq!(substitute_variables("$(99999)", &state), "$(99999)");
-    }
-
-    /// Recorded messages, choices and log instructions append to the backlog;
-    /// wheel/page/drag/keys scroll it, `LogVoice` replays stored voices and the
-    /// same input sequence produces the same frames and state.
-    #[test]
-    fn backlog_records_history_scrolls_replays_voice_and_is_deterministic() {
-        use crate::ui::hud::HudAction;
-
-        let root = fixture_root("backlog-history");
-        let (mut config, hud, backlog) =
-            fixture_backlog_plan(&root, 160, 80, [20, 40, 80, 255]);
-        config.text.reveal_micros = 1_000;
-        assert!(backlog.has_bar() && backlog.has_background());
-        let five = "A\nA\nA\nA\nA";
-        let mut instructions = Vec::new();
-        for voice in [11u16, 0, 12, 0, 0, 0, 0] {
-            instructions.push(fixture_message_voice(five, voice));
-        }
-        instructions.push(fixture_select(6001, "A$dB"));
-        instructions.push(fixture_log_begin("A"));
-        instructions.push(fixture_log_end(0));
-        instructions.push(fixture_log_break());
-        instructions.push(fixture_log_begin("A"));
-        instructions.push(fixture_log_end(0xffff));
-        instructions.push(fixture_message_voice(five, 0));
-        instructions.push(crate::fixtures::Instr::new(25, 0, Vec::new()));
-        let script_bytes = crate::fixtures::script(&instructions);
-
-        let run = || {
-            let decoded = script::decode(&script_bytes).expect("backlog script decodes");
-            let mut vm = Vm::with_seed(1);
-            vm.set_host_blocking(true);
-            vm.begin("main", decoded);
-            let mut interface = Interface::new(
-                Some(fixture_font()),
-                &config,
-                MessageWindowPlan::empty(),
-                hud.clone(),
-                SelectPlan::empty(),
-                backlog.clone(),
-            );
-            let mut hashes = Vec::new();
-            let mut now = 0u64;
-            for _ in 0..7 {
-                assert_eq!(vm.step(64).expect("message"), StepOutcome::Message);
-                interface.consume(&mut vm, now);
-                now = now.saturating_add(1_000);
-                let confirm = key_input("Enter", 0.0, 0.0);
-                interface.handle_input(Some(&mut vm), &confirm, now);
-                interface.handle_input(Some(&mut vm), &confirm, now);
-                assert_eq!(interface.pending, PendingWait::None);
-                now = now.saturating_add(1_000);
-            }
-            assert_eq!(vm.step(64).expect("select"), StepOutcome::Select);
-            interface.consume(&mut vm, now);
-            assert_eq!(interface.pending, PendingWait::Select);
-            interface.handle_input(Some(&mut vm), &key_input("Enter", 0.0, 0.0), now);
-            assert_eq!(interface.pending, PendingWait::None);
-            assert_eq!(vm.state().int(6001), 0);
-            assert_eq!(
-                vm.step(64).expect("logs and final message"),
-                StepOutcome::Message
-            );
-            interface.consume(&mut vm, now);
-            assert_eq!(interface.backlog.entries.len(), 11);
-            assert_eq!(interface.backlog.entries[0].kind, BacklogKind::Message);
-            assert_eq!(interface.backlog.entries[0].voice_id, 11);
-            assert_eq!(interface.backlog.entries[2].voice_id, 12);
-            assert_eq!(interface.backlog.entries[7].kind, BacklogKind::Choice);
-            assert_eq!(interface.backlog.entries[7].text, "A");
-            assert_eq!(interface.backlog.entries[8].kind, BacklogKind::Log);
-            assert_eq!(interface.backlog.entries[8].log_header, Some(0));
-            assert_eq!(interface.backlog.entries[8].log_end_code, Some(0));
-            assert_eq!(interface.backlog.entries[8].chapter, 0);
-            assert_eq!(interface.backlog.entries[9].kind, BacklogKind::Log);
-            assert_eq!(interface.backlog.entries[9].log_end_code, Some(0xffff));
-            assert_eq!(interface.backlog.entries[9].chapter, 1);
-            assert_eq!(interface.backlog.chapter_count(), 2);
-            assert_eq!(
-                interface.backlog.entries[10].kind,
-                BacklogKind::Message
-            );
-            interface.audio_queue.clear();
-
-            let open = hud_button_click(&interface, HudAction::Backlog);
-            interface.handle_input(Some(&mut vm), &open, now);
-            assert_eq!(interface.panel, Some(HudAction::Backlog));
-            assert!(interface.backlog.open);
-            let layout = interface.backlog_layout();
-            assert_eq!(layout.total_lines, 43);
-            assert_eq!(layout.visible_lines, 40);
-            assert_eq!(layout.max_scroll, 3);
-            assert_eq!(interface.backlog.scroll, 3);
-            assert_eq!(interface.backlog.focus, Some(2));
-            hashes.push(interface_canvas_hash(&interface, 640, 360));
-
-            interface.handle_input(Some(&mut vm), &key_input("Enter", 0.0, 0.0), now);
-            assert_eq!(interface.backlog.replays, 1);
-            assert_eq!(interface.backlog.last_replay, Some(12));
-            interface.handle_input(Some(&mut vm), &wheel_input(1.0), now);
-            assert_eq!(interface.backlog.scroll, 2);
-            hashes.push(interface_canvas_hash(&interface, 640, 360));
-            interface.handle_input(Some(&mut vm), &key_input("ArrowUp", 0.0, 0.0), now);
-            assert_eq!(interface.backlog.scroll, 1);
-            interface.handle_input(Some(&mut vm), &wheel_input(-1.0), now);
-            assert_eq!(interface.backlog.scroll, 2);
-            interface.handle_input(Some(&mut vm), &key_input("Home", 0.0, 0.0), now);
-            assert_eq!(interface.backlog.scroll, 0);
-            hashes.push(interface_canvas_hash(&interface, 640, 360));
-            interface.handle_input(Some(&mut vm), &key_input("PageDown", 0.0, 0.0), now);
-            assert_eq!(interface.backlog.scroll, 3);
-            interface.handle_input(Some(&mut vm), &key_input("PageUp", 0.0, 0.0), now);
-            assert_eq!(interface.backlog.scroll, 0);
-            interface.handle_input(Some(&mut vm), &key_input("End", 0.0, 0.0), now);
-            assert_eq!(interface.backlog.scroll, 3);
-            interface.handle_input(Some(&mut vm), &key_input("Home", 0.0, 0.0), now);
-
-            let layout = interface.backlog_layout();
-            let bar = layout.bar;
-            let grab_x = f64::from(bar.x) + f64::from(bar.width) / 2.0;
-            let grab_y = f64::from(bar.y) + f64::from(bar.height) / 2.0;
-            interface.handle_input(Some(&mut vm), &pointer_click(grab_x, grab_y), now);
-            assert!(interface.backlog.drag.is_some());
-            let bottom = f64::from(layout.track.bottom());
-            interface.handle_input(
-                Some(&mut vm),
-                &pointer_event(abi::INPUT_POINTER_MOVE, false, 0, grab_x, bottom),
-                now,
-            );
-            assert_eq!(interface.backlog.scroll, layout.max_scroll);
-            interface.handle_input(
-                Some(&mut vm),
-                &pointer_event(
-                    abi::INPUT_POINTER_BUTTON,
-                    false,
-                    abi::BUTTON_PRIMARY,
-                    grab_x,
-                    bottom,
-                ),
-                now,
-            );
-            assert!(interface.backlog.drag.is_none());
-            hashes.push(interface_canvas_hash(&interface, 640, 360));
-
-            let layout = interface.backlog_layout();
-            let placed = layout
-                .entries
-                .iter()
-                .find(|placed| placed.entry == 2)
-                .expect("voiced entry is laid out");
-            let entry_y = f64::from(layout.list.y)
-                + (placed.first_line - layout.scroll) as f64 * f64::from(layout.line_height)
-                + f64::from(layout.line_height) / 2.0;
-            let entry_x = f64::from(layout.list.x) + 2.0;
-            interface.handle_input(Some(&mut vm), &pointer_click(entry_x, entry_y), now);
-            assert_eq!(interface.backlog.focus, Some(2));
-            assert_eq!(interface.backlog.replays, 2);
-            let placed = layout
-                .entries
-                .iter()
-                .find(|placed| placed.entry == 3)
-                .expect("unvoiced entry is laid out");
-            let unvoiced_y = f64::from(layout.list.y)
-                + (placed.first_line - layout.scroll) as f64 * f64::from(layout.line_height)
-                + f64::from(layout.line_height) / 2.0;
-            interface.handle_input(Some(&mut vm), &pointer_click(entry_x, unvoiced_y), now);
-            assert_eq!(interface.backlog.focus, Some(3));
-            assert_eq!(interface.backlog.replays, 2);
-            interface.handle_input(Some(&mut vm), &key_input("Home", 0.0, 0.0), now);
-            let layout = interface.backlog_layout();
-            let placed = layout
-                .entries
-                .iter()
-                .find(|placed| placed.entry == 0)
-                .expect("first entry is laid out");
-            let first_y = f64::from(layout.list.y)
-                + (placed.first_line - layout.scroll) as f64 * f64::from(layout.line_height)
-                + f64::from(layout.line_height) / 2.0;
-            interface.handle_input(Some(&mut vm), &pointer_click(entry_x, first_y), now);
-            assert_eq!(interface.backlog.focus, Some(0));
-            assert_eq!(interface.backlog.replays, 3);
-            assert_eq!(interface.backlog.last_replay, Some(11));
-
-            interface.handle_input(
-                Some(&mut vm),
-                &key_input("Escape", 0.0, 0.0),
-                now.saturating_add(500),
-            );
-            assert_eq!(interface.panel, None);
-            assert!(!interface.backlog.open);
-            assert_eq!(interface.pending, PendingWait::Message);
-            let voices: Vec<u16> = interface
-                .audio_queue
-                .iter()
-                .filter_map(|intent| match intent {
-                    AudioIntent::Voice { voice_id } => Some(*voice_id),
-                    _ => None,
-                })
-                .collect();
-            (
-                hashes,
-                interface.backlog.entries.len(),
-                interface.backlog.chapter_count(),
-                interface.backlog.scroll,
-                interface.backlog.replays,
-                interface.backlog.focus,
-                interface.backlog.last_replay,
-                interface.backlog.open,
-                voices,
-            )
-        };
-        let first = run();
-        let second = run();
-        assert_eq!(first, second, "replayed inputs reproduce frames and state");
-        assert_eq!(first.8, vec![12, 12, 11], "LogVoice replays recorded voices");
-        assert!(first.0.windows(2).any(|pair| pair[0] != pair[1]));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// Opening the backlog, scrolling or replaying it never advances, finishes
-    /// or acknowledges the message behind it; the reveal resumes at the same
-    /// character after the backlog closes.
-    #[test]
-    fn backlog_input_never_desyncs_message_reveal() {
-        use crate::ui::hud::HudAction;
-
-        let root = fixture_root("backlog-reveal");
-        let (mut config, hud, backlog) =
-            fixture_backlog_plan(&root, 160, 80, [30, 30, 50, 255]);
-        config.text.reveal_micros = 1_000;
-        let script_bytes = crate::fixtures::script(&[
-            fixture_message_voice("A\nA\nA\nA\nA", 5),
-            fixture_message_voice("B", 0),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        let decoded = script::decode(&script_bytes).expect("script decodes");
-        let mut vm = Vm::with_seed(1);
-        vm.set_host_blocking(true);
-        vm.begin("main", decoded);
-        let mut interface = Interface::new(
-            Some(fixture_font()),
-            &config,
-            MessageWindowPlan::empty(),
-            hud,
-            SelectPlan::empty(),
-            backlog,
-        );
-        assert_eq!(vm.step(64).expect("first message"), StepOutcome::Message);
-        interface.consume(&mut vm, 0);
-        interface.tick(Some(&mut vm), 3_500);
-        assert_eq!(interface.pending, PendingWait::Message);
-        assert_eq!(
-            interface.message.as_ref().expect("message").feed.revealed(),
-            3
-        );
-        assert!(
-            !interface.message.as_ref().expect("message").feed.finished(),
-            "the reveal is mid-line before the backlog opens"
-        );
-
-        let open = hud_button_click(&interface, HudAction::Backlog);
-        interface.handle_input(Some(&mut vm), &open, 3_500);
-        assert!(interface.backlog.open);
-        let layout = interface.backlog_layout();
-        let list_center = (
-            f64::from(layout.list.x) + f64::from(layout.list.width) / 2.0,
-            f64::from(layout.list.y) + f64::from(layout.list.height) / 2.0,
-        );
-        let bar_center = (
-            f64::from(layout.bar.x) + f64::from(layout.bar.width) / 2.0,
-            f64::from(layout.bar.y) + f64::from(layout.bar.height) / 2.0,
-        );
-        let inputs: Vec<QueuedInput> = vec![
-            wheel_input(-1.0),
-            wheel_input(1.0),
-            key_input("ArrowDown", 0.0, 0.0),
-            key_input("PageDown", 0.0, 0.0),
-            key_input("Enter", 0.0, 0.0),
-            key_input("Space", 0.0, 0.0),
-            pointer_click(list_center.0, list_center.1),
-            pointer_click(bar_center.0, bar_center.1),
-            pointer_event(
-                abi::INPUT_POINTER_MOVE,
-                false,
-                0,
-                bar_center.0,
-                f64::from(layout.track.bottom()),
-            ),
-            pointer_event(
-                abi::INPUT_POINTER_BUTTON,
-                false,
-                abi::BUTTON_PRIMARY,
-                bar_center.0,
-                f64::from(layout.track.bottom()),
-            ),
-        ];
-        for (step, input) in inputs.iter().enumerate() {
-            let now = 4_000 + step as u64 * 2_000;
-            interface.handle_input(Some(&mut vm), input, now);
-            assert!(interface.backlog.open, "backlog stays open during input");
-            assert_eq!(interface.pending, PendingWait::Message);
-            {
-                let view = interface.message.as_ref().expect("message");
-                assert_eq!(view.feed.revealed(), 3);
-                assert!(!view.feed.finished());
-            }
-            if step % 3 == 0 {
-                interface.tick(Some(&mut vm), now.saturating_add(1_000));
-                let view = interface.message.as_ref().expect("message");
-                assert_eq!(view.feed.revealed(), 3);
-                assert!(!view.feed.finished());
-                assert_eq!(interface.pending, PendingWait::Message);
-            }
-        }
-        interface.handle_input(
-            Some(&mut vm),
-            &key_input("Escape", 0.0, 0.0),
-            100_000,
-        );
-        assert!(!interface.backlog.open);
-        assert_eq!(interface.panel, None);
-        assert_eq!(interface.pending, PendingWait::Message);
-        assert_eq!(
-            interface.message.as_ref().expect("message").feed.revealed(),
-            3
-        );
-        interface.tick(Some(&mut vm), 100_000);
-        let view = interface.message.as_ref().expect("message");
-        assert_eq!(
-            view.feed.revealed(),
-            3,
-            "closing resumes at the character revealed before opening"
-        );
-        assert!(!view.feed.finished());
-        assert_eq!(interface.pending, PendingWait::Message);
-        interface.tick(Some(&mut vm), 102_000);
-        assert!(
-            interface.message.as_ref().expect("message").feed.finished(),
-            "the remaining characters reveal after closing"
-        );
-        assert_eq!(
-            interface.pending,
-            PendingWait::Message,
-            "finishing the reveal still waits for the player"
-        );
-        interface.handle_input(Some(&mut vm), &pointer_click(320.0, 180.0), 102_000);
-        assert_eq!(interface.pending, PendingWait::None);
-        assert_eq!(vm.step(64).expect("second message"), StepOutcome::Message);
-        interface.consume(&mut vm, 102_000);
-        assert_eq!(interface.backlog.entries.len(), 2);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    fn fixture_package(root: &Path, relative: &str, entries: &[(&str, Vec<u8>)]) {
-        fixture_package_from(root, relative, 1, entries);
-    }
-
-    fn fixture_package_from(
-        root: &Path,
-        relative: &str,
-        id_start: u32,
-        entries: &[(&str, Vec<u8>)],
-    ) {
-        use crate::fixtures::{PakEntry, PakPlan, build_pak};
-
-        let bytes = build_pak(&PakPlan {
-            flags: 0x0103_0603,
-            block_size: 256,
-            id_start,
-            subdir: None,
-            entries: entries
-                .iter()
-                .map(|(name, data)| PakEntry::new(*name, data.clone()))
-                .collect(),
-        });
-        let path = root.join(relative);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("parent");
-        }
-        std::fs::write(path, bytes).expect("package");
-    }
-
-    fn fixture_root(tag: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "shinki-luca-session-{}-{}-{tag}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |value| value.as_nanos())
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("root");
-        root
-    }
-
-    fn fixture_solid(width: u16, height: u16, rgba: [u8; 4]) -> Vec<u8> {
-        crate::fixtures::cz0_pixels(width, height, move |_, _| rgba)
-    }
-
-    fn fixture_horizontal_menu() -> Vec<u8> {
-        let mut pixels = vec![[0u8; 4]; 320 * 40];
-        for y in 8..20u16 {
-            for range in [20..60u16, 130..175u16] {
-                for x in range {
-                    pixels[y as usize * 320 + x as usize] = [240, 240, 248, 255];
-                }
-            }
-        }
-        crate::fixtures::cz0_pixels(320, 40, move |x, y| pixels[y as usize * 320 + x as usize])
-    }
-
-    fn fixture_grid_menu() -> Vec<u8> {
-        let mut pixels = vec![[0u8; 4]; 160 * 120];
-        for row in 0..3u16 {
-            let y0 = 10 + row * 30;
-            let y1 = y0 + 12;
-            for y in y0..y1 {
-                for x in 10..40u16 {
-                    pixels[y as usize * 160 + x as usize] = [225, 230, 240, 255];
-                }
-                for x in 70..140u16 {
-                    pixels[y as usize * 160 + x as usize] = [120, 150, 210, 255];
-                }
-            }
-        }
-        crate::fixtures::cz0_pixels(160, 120, move |x, y| pixels[y as usize * 160 + x as usize])
-    }
-
-    fn fixture_boot_script() -> Vec<u8> {
-        crate::fixtures::script(&[
-            crate::fixtures::Instr::new(26, 0, Vec::new()),
-            crate::fixtures::Instr::new(27, 0, Vec::new()),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ])
-    }
-
-    fn fixture_helper_script() -> Vec<u8> {
-        crate::fixtures::script(&[crate::fixtures::Instr::new(25, 0, Vec::new())])
-    }
-
-    fn published_hash(pump: &Pump) -> u64 {
-        use crate::scene::canvas::Canvas;
-        use crate::scene::capture::frame_hash;
-
-        let published = pump.published.as_ref().expect("a published frame");
-        let canvas = Canvas {
-            width: RASTER_WIDTH,
-            height: RASTER_HEIGHT,
-            pixels: published.pixels.as_ref().clone(),
-        };
-        frame_hash(&canvas)
-    }
-
-    /// Boot entries and frontend assets are found from package contents, entry
-    /// names, script references and pixel structure under two unrelated naming
-    /// layouts, without any work-specific entry or asset names.
-    #[test]
-    fn boot_entry_and_ui_assets_are_discovered_by_data_not_work_name() {
-        let cases = [
-            (
-                "first",
-                "alpha.PAK",
-                "story/ui.PAK",
-                vec![
-                    ("meta", b"metadata".to_vec()),
-                    ("00_flow", fixture_boot_script()),
-                    ("zz_helper", fixture_helper_script()),
-                ],
-                "alpha",
-                "00_flow",
-                1usize,
-                vec![
-                    ("title_bg", fixture_solid(320, 180, [30, 60, 90, 255])),
-                    ("title_logo_banner", fixture_solid(80, 32, [220, 220, 220, 255])),
-                    ("title_menu", fixture_horizontal_menu()),
-                ],
-                2usize,
-                false,
-            ),
-            (
-                "second",
-                "story/flow.PAK",
-                "skin/back.PAK",
-                vec![
-                    ("meta_a", b"metadata".to_vec()),
-                    ("meta_b", b"metadata".to_vec()),
-                    ("a000_helper", fixture_helper_script()),
-                    ("a_main", fixture_boot_script()),
-                    ("zz_tail", fixture_helper_script()),
-                ],
-                "story/flow",
-                "a_main",
-                3usize,
-                vec![
-                    ("title_background", fixture_solid(320, 180, [70, 40, 30, 255])),
-                    ("title_logo_art", fixture_solid(80, 32, [230, 230, 230, 255])),
-                    ("title_menu_sheet", fixture_grid_menu()),
-                ],
-                3usize,
-                true,
-            ),
-        ];
-        let mut hashes = Vec::new();
-        for (
-            tag,
-            script_package,
-            ui_package,
-            scripts,
-            package_label,
-            entry_name,
-            entry_index,
-            assets,
-            menu_items,
-            grid,
-        ) in cases
-        {
-            let root = fixture_root(tag);
-            fixture_package(&root, script_package, &scripts);
-            fixture_package(&root, ui_package, &assets);
-
-            let profile = if grid {
-                ScriptProfile::new(
-                    crate::script::opcode::Table::default(),
-                    crate::script::profile::ScriptLayout::SINGLE,
-                )
-            } else {
-                ScriptProfile::default()
-            };
-            let discovery = discover_boot_script(&root, &profile);
-            let boot = discovery.script.expect("boot script discovered");
-            assert_eq!(boot.package, package_label);
-            assert_eq!(boot.name, entry_name);
-            assert_eq!(boot.entry, entry_index);
-            assert_eq!(discovery.diagnostics.references_unresolved, 0);
-
-            let resources = Arc::new(Mutex::new(
-                ResourceIndex::open(&root).expect("resource index"),
-            ));
-            let now = Arc::new(AtomicU64::new(0));
-            let session = Session::with_clock(3, FakeClock(Arc::clone(&now)));
-            session.attach_boot_script(resources, boot, profile.clone());
-
-            let first = session
-                .frame(abi::FrameIdentity::default())
-                .expect("title frame");
-            assert_eq!(first.state, abi::FRAME_READY);
-            drop(adopt(first, 3));
-            let pump = session.lock_pump();
-            assert!(matches!(pump.frontend, Some(Frontend::Title { .. })));
-            let ui = pump.ui.as_ref().expect("ui pack");
-            assert!(!ui.diagnostics.missing_title_background);
-            assert!(!ui.diagnostics.missing_title_logo);
-            assert!(!ui.diagnostics.missing_title_menu);
-            let title = ui.title.as_ref().expect("title screen");
-            let menu = title.menu.as_ref().expect("menu strip");
-            assert_eq!(title.items.len(), menu_items);
-            assert_eq!(menu.selection_box, !grid);
-            assert_eq!(
-                menu.items.iter().all(|item| item.selected.is_some()),
-                grid
-            );
-            hashes.push(published_hash(&pump));
-            drop(pump);
-
-            // Selecting the first title item starts a clock-driven transition
-            // and then hands over to the discovered boot script.
-            now.store(20_000, Ordering::Release);
-            session
-                .input(&[key_event("Enter", "Enter", 1)])
-                .expect("confirm input");
-            let transition = session
-                .frame(abi::FrameIdentity::default())
-                .expect("transition frame");
-            drop(adopt(transition, 3));
-            {
-                let pump = session.lock_pump();
-                assert!(matches!(pump.frontend, Some(Frontend::Title { .. })));
-                assert_eq!(pump.title_transition, Some("title_to_game"));
-            }
-            now.store(1_020_000, Ordering::Release);
-            let handover = session
-                .frame(abi::FrameIdentity::default())
-                .expect("transition end frame");
-            drop(adopt(handover, 3));
-            now.store(1_040_000, Ordering::Release);
-            let next = session
-                .frame(abi::FrameIdentity::default())
-                .expect("first script frame");
-            drop(adopt(next, 3));
-            let pump = session.lock_pump();
-            assert!(pump.frontend.is_none());
-            assert_eq!(
-                pump.vm.as_ref().map(|vm| vm.profile()),
-                Some(&profile),
-                "the session hands the active profile to the VM"
-            );
-            assert!(pump.script_done, "boot script ran to its end record");
-            drop(pump);
-            let _ = std::fs::remove_dir_all(&root);
-        }
-        assert_eq!(hashes.len(), 2);
-        assert_ne!(hashes[0], hashes[1], "asset configurations differ on screen");
-    }
-
-    /// A synthetic frame sequence drives the title animation from the
-    /// injected clock; identical clock samples are reproducible, different
-    /// samples change the frame, and non-START menu items route to the task
-    /// entries named by the profile instead of being swallowed.
-    #[test]
-    fn title_animation_is_clock_driven_and_reproducible() {
-        let root = fixture_root("title-animation");
-        fixture_package(
-            &root,
-            "image/skin.PAK",
-            &[
-                ("title_bg", fixture_solid(320, 180, [20, 40, 80, 255])),
-                ("title_logo", fixture_solid(80, 32, [230, 230, 230, 255])),
-                ("title_menu", fixture_horizontal_menu()),
-                ("ef_a", fixture_solid(320, 180, [200, 30, 30, 255])),
-                ("ef_b", fixture_solid(320, 180, [30, 200, 30, 255])),
-            ],
-        );
-        fixture_package(
-            &root,
-            "story/flow.PAK",
-            &[("main", fixture_boot_script())],
-        );
-        let resources = Arc::new(Mutex::new(
-            ResourceIndex::open(&root).expect("resource index"),
-        ));
-        let profile = EngineProfile::fixture_title_profile_extended(
-            &[1, 2, 3, 4, 5],
-            &[],
-            &["SaveLoad", "Options"],
-            Some(6),
-        );
-        let script_profile = ScriptProfile::default();
-        let discovery =
-            crate::discovery::discover_boot_script(&root, &script_profile);
-        let boot = discovery.script.expect("boot script");
-
-        let run = || -> (Vec<u64>, RuntimeDiagnostics) {
-            let now = Arc::new(AtomicU64::new(0));
-            let session = Session::with_clock_and_audio(
-                5,
-                FakeClock(Arc::clone(&now)),
-                AudioDevice::Null,
-            );
-            session.attach_boot_script_with_engine(
-                resources.clone(),
-                boot.clone(),
-                script_profile.clone(),
-                Some(&profile),
-            );
-            let mut hashes = Vec::new();
-            for time in [0u64, 20_000, 120_000, 240_000] {
-                now.store(time, Ordering::Release);
-                let surface = session
-                    .frame(abi::FrameIdentity::default())
-                    .expect("frame poll");
-                if surface.state == abi::FRAME_READY {
-                    drop(adopt(surface, 5));
-                }
-                let pump = session.lock_pump();
-                hashes.push(published_hash(&pump));
-            }
-            let diagnostics = session.diagnostics();
-            let _ = session.close();
-            (hashes, diagnostics)
-        };
-        let (first, first_diagnostics) = run();
-        let (second, _) = run();
-        assert_eq!(first, second, "same clock samples produce same frames");
-        assert_ne!(first[0], first[2], "animation advances at the tick interval");
-        assert_eq!(first[1], first[0], "no frame change before the interval");
-        assert_eq!(first_diagnostics.title_animation_frames, 4);
-        assert_eq!(first_diagnostics.title_movie_unsupported, 0);
-        let ui = first_diagnostics.ui.expect("ui diagnostics");
-        assert!(!ui.missing_title_background);
-        assert!(!ui.missing_title_logo);
-        assert!(!ui.missing_title_menu);
-        let discovery = crate::ui::title::discover(
-            &resources
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            1920,
-            1080,
-            Some(&profile),
-        );
-        let screen = discovery.screen.as_ref().expect("synthetic title screen");
-        assert_eq!(discovery.diagnostics.animation_frames, 2);
-        assert_eq!(screen.menu_routes.len(), 2);
-        assert_eq!(screen.menu_routes[0], TitleMenuAction::Start);
-        assert_eq!(
-            screen.menu_routes[1],
-            TitleMenuAction::Task("SaveLoad".to_string())
-        );
-
-        // Non-START item routes to the profile task entry; START begins the
-        // title-to-game transition and hands over after its clock length.
-        let now = Arc::new(AtomicU64::new(0));
-        let session = Session::with_clock_and_audio(
-            5,
-            FakeClock(Arc::clone(&now)),
-            AudioDevice::Null,
-        );
-        session.attach_boot_script_with_engine(
-            resources,
-            boot,
-            script_profile,
-            Some(&profile),
-        );
-        let first = session
-            .frame(abi::FrameIdentity::default())
-            .expect("title frame");
-        drop(adopt(first, 5));
-        session
-            .input(&[key_event("ArrowRight", "ArrowRight", 1)])
-            .expect("move right");
-        now.store(20_000, Ordering::Release);
-        let moved = session
-            .frame(abi::FrameIdentity::default())
-            .expect("moved frame");
-        drop(adopt(moved, 5));
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("route confirm");
-        now.store(40_000, Ordering::Release);
-        let routed = session
-            .frame(abi::FrameIdentity::default())
-            .expect("routed frame");
-        drop(adopt(routed, 5));
-        let diagnostics = session.diagnostics();
-        assert_eq!(diagnostics.phase, RuntimePhase::Title);
-        assert_eq!(diagnostics.title_menu_action.as_deref(), Some("SaveLoad"));
-        assert_eq!(diagnostics.title_pending_task.as_deref(), Some("SaveLoad"));
-        assert_eq!(
-            diagnostics.title_menu_actions.get("SaveLoad").copied(),
-            Some(1)
-        );
-        assert_eq!(diagnostics.title_unrouted, 0);
-        assert!(diagnostics.save_ui_open, "the save/load route opens the UI");
-
-        session
-            .input(&[key_event("Escape", "Escape", 1)])
-            .expect("close save/load");
-        now.store(50_000, Ordering::Release);
-        let closed = session
-            .frame(abi::FrameIdentity::default())
-            .expect("closed save/load frame");
-        drop(adopt(closed, 5));
-        assert!(!session.diagnostics().save_ui_open);
-
-        session
-            .input(&[key_event("ArrowLeft", "ArrowLeft", 1)])
-            .expect("move left");
-        now.store(60_000, Ordering::Release);
-        let left = session
-            .frame(abi::FrameIdentity::default())
-            .expect("left frame");
-        drop(adopt(left, 5));
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("start confirm");
-        now.store(80_000, Ordering::Release);
-        let transition = session
-            .frame(abi::FrameIdentity::default())
-            .expect("transition frame");
-        drop(adopt(transition, 5));
-        let diagnostics = session.diagnostics();
-        assert_eq!(diagnostics.phase, RuntimePhase::Title);
-        assert_eq!(diagnostics.title_transition, Some("title_to_game"));
-        now.store(200_000, Ordering::Release);
-        let handover = session
-            .frame(abi::FrameIdentity::default())
-            .expect("handover frame");
-        drop(adopt(handover, 5));
-        let diagnostics = session.diagnostics();
-        assert_eq!(diagnostics.phase, RuntimePhase::Scenario);
-        let _ = session.close();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    fn fixture_gallery_table_bytes() -> Vec<u8> {
-        let words: Vec<u16> = vec![
-            0, 0, 0, 2, 2,
-            3, 100, 0xFFFF, 102, 0, 0, 0,
-            2, 103, 104, 0, 0,
-            1,
-            2, 101, 105,
-            100, 0, 6, 0, 1, 2, 3, 4, 5,
-        ];
-        let mut out = Vec::with_capacity(words.len() * 2);
-        for word in words {
-            out.extend_from_slice(&word.to_le_bytes());
-        }
-        out
-    }
-
-    #[test]
-    fn gallery_opens_from_title_route_isolates_input_and_closes() {
-        let root = fixture_root("gallery-route");
-        fixture_package(
-            &root,
-            "image/skin.PAK",
-            &[
-                ("title_bg", fixture_solid(320, 180, [20, 40, 80, 255])),
-                ("title_logo", fixture_solid(80, 32, [230, 230, 230, 255])),
-                ("title_menu", fixture_horizontal_menu()),
-                ("_cggallery", fixture_gallery_table_bytes()),
-                ("CGTEST_CH01_001", fixture_solid(48, 27, [10, 20, 30, 255])),
-                ("CGTEST_CH01_002", fixture_solid(48, 27, [20, 20, 30, 255])),
-                ("CGTEST_CH01_003", fixture_solid(48, 27, [30, 20, 30, 255])),
-                ("CGTEST_CH02_001", fixture_solid(48, 27, [40, 20, 30, 255])),
-                ("CGTEST_CH02_002", fixture_solid(48, 27, [50, 20, 30, 255])),
-                ("extra_bg", fixture_solid(320, 180, [8, 12, 20, 255])),
-                ("extra_closed", fixture_solid(80, 50, [70, 30, 30, 255])),
-                ("extra_cursor", fixture_solid(84, 54, [240, 240, 240, 255])),
-            ],
-        );
-        fixture_package(
-            &root,
-            "story/flow.PAK",
-            &[("main", fixture_boot_script())],
-        );
-        let resources = Arc::new(Mutex::new(
-            ResourceIndex::open(&root).expect("resource index"),
-        ));
-        let profile = EngineProfile::fixture_title_gallery_profile(
-            &[1, 2, 3, 4, 5],
-            &["CGGallery"],
-            &["cgtest_ch%02d_%03d"],
-        );
-        let script_profile = ScriptProfile::default();
-        let discovery = crate::discovery::discover_boot_script(&root, &script_profile);
-        let boot = discovery.script.expect("boot script");
-        let now = Arc::new(AtomicU64::new(0));
-        let session = Session::with_clock_and_audio(
-            7,
-            FakeClock(Arc::clone(&now)),
-            AudioDevice::Null,
-        );
-        session.attach_boot_script_with_engine(
-            resources,
-            boot,
-            script_profile,
-            Some(&profile),
-        );
-        let first = session
-            .frame(abi::FrameIdentity::default())
-            .expect("title frame");
-        drop(adopt(first, 7));
-        session
-            .input(&[key_event("ArrowRight", "ArrowRight", 1)])
-            .expect("select gallery item");
-        now.store(20_000, Ordering::Release);
-        let moved = session
-            .frame(abi::FrameIdentity::default())
-            .expect("moved frame");
-        drop(adopt(moved, 7));
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("route confirm");
-        now.store(40_000, Ordering::Release);
-        let routed = session
-            .frame(abi::FrameIdentity::default())
-            .expect("routed frame");
-        drop(adopt(routed, 7));
-        let diagnostics = session.diagnostics();
-        assert_eq!(diagnostics.phase, RuntimePhase::Title);
-        assert_eq!(diagnostics.title_menu_action.as_deref(), Some("CGGallery"));
-        assert_eq!(diagnostics.title_pending_task.as_deref(), Some("CGGallery"));
-        assert_eq!(
-            diagnostics.title_menu_actions.get("CGGallery").copied(),
-            Some(1)
-        );
-        assert!(diagnostics.gallery_open);
-        assert_eq!(diagnostics.gallery_mode, Some("list"));
-        assert_eq!(diagnostics.gallery_pages, 2);
-        assert_eq!(diagnostics.gallery_items, 5);
-        assert_eq!(diagnostics.gallery_unlocked, 0);
-        assert_eq!(diagnostics.gallery_locked, 5);
-        assert_eq!(diagnostics.gallery_opened, 1);
-
-        session
-            .input(&[key_event("ArrowRight", "ArrowRight", 1)])
-            .expect("move gallery focus");
-        now.store(60_000, Ordering::Release);
-        let focus_frame = session
-            .frame(abi::FrameIdentity::default())
-            .expect("focus frame");
-        drop(adopt(focus_frame, 7));
-        let diagnostics = session.diagnostics();
-        assert_eq!(diagnostics.gallery_focus, 1);
-        {
-            let pump = session.lock_pump();
-            match pump.frontend.as_ref() {
-                Some(Frontend::Title { state }) => assert_eq!(state.selection, 1),
-                _ => panic!("title should stay behind the gallery overlay"),
-            }
-        }
-
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("locked confirm");
-        now.store(80_000, Ordering::Release);
-        let locked_frame = session
-            .frame(abi::FrameIdentity::default())
-            .expect("locked frame");
-        drop(adopt(locked_frame, 7));
-        let diagnostics = session.diagnostics();
-        assert_eq!(diagnostics.gallery_mode, Some("list"));
-        assert_eq!(diagnostics.gallery_locked_attempts, 1);
-
-        session
-            .input(&[key_event("Escape", "Escape", 1)])
-            .expect("close gallery");
-        now.store(100_000, Ordering::Release);
-        let closed_frame = session
-            .frame(abi::FrameIdentity::default())
-            .expect("closed frame");
-        drop(adopt(closed_frame, 7));
-        let diagnostics = session.diagnostics();
-        assert!(!diagnostics.gallery_open);
-        assert_eq!(diagnostics.gallery_closed, 1);
-        assert_eq!(diagnostics.gallery_last_action, Some("close"));
-        assert_eq!(diagnostics.phase, RuntimePhase::Title);
-        let _ = session.close();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    fn fixture_voice_param_bytes() -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&2u32.to_le_bytes());
-        out.extend_from_slice(&1u32.to_le_bytes());
-        for name in ["Alpha", "Beta"] {
-            out.extend_from_slice(name.as_bytes());
-            out.push(0);
-        }
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&4u32.to_le_bytes());
-        out.extend_from_slice(&[0u8, 1, 0, 0]);
-        out.extend_from_slice(&4u32.to_le_bytes());
-        out.extend_from_slice(&[1u8, 2, 1, 2]);
-        out.extend_from_slice(&8u32.to_le_bytes());
-        for _ in 0..4 {
-            out.extend_from_slice(&0u16.to_le_bytes());
-        }
-        out.extend_from_slice(&55001u32.to_le_bytes());
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&[0xAA, 0xBB]);
-        out
-    }
-
-    fn fixture_voice_sheet() -> Vec<u8> {
-        crate::fixtures::cz0_pixels(64, 16, |x, _| {
-            if x < 28 || (36..64).contains(&x) {
-                [200, 200, 200, 255]
-            } else {
-                [0, 0, 0, 0]
-            }
-        })
-    }
-
-    fn fixture_audio_skin_package(root: &Path) {
-        fixture_package(
-            root,
-            "image/skin.PAK",
-            &[
-                ("title_bg", fixture_solid(320, 180, [20, 40, 80, 255])),
-                ("title_logo", fixture_solid(80, 32, [230, 230, 230, 255])),
-                ("title_menu", fixture_horizontal_menu()),
-                ("_voice_param", fixture_voice_param_bytes()),
-                ("_char_volume", vec![1, 0, 0, 0, 0, 0, 0, 0]),
-                ("record_bg", fixture_solid(320, 180, [25, 30, 40, 255])),
-                ("record_frame1", fixture_solid(272, 12, [40, 50, 60, 255])),
-                ("record_frame2", fixture_solid(272, 12, [60, 70, 80, 255])),
-                ("record_number1", fixture_solid(30, 12, [90, 90, 90, 255])),
-                ("record_number2", fixture_solid(30, 12, [150, 150, 150, 255])),
-                ("voice_icon", fixture_voice_sheet()),
-                ("speaker", fixture_solid(24, 24, [240, 240, 240, 255])),
-                ("music_icon", fixture_solid(8, 8, [200, 100, 50, 255])),
-                ("music_shadow", fixture_solid(40, 8, [10, 10, 10, 255])),
-            ],
-        );
-    }
-
-    fn fixture_music_package(root: &Path) {
-        let bytes = crate::fixtures::build_pak(&crate::fixtures::PakPlan {
-            flags: 0x0103_0603,
-            block_size: 256,
-            id_start: 100001,
-            subdir: None,
-            entries: vec![
-                crate::fixtures::PakEntry::new("first", b"OggS-first".to_vec()),
-                crate::fixtures::PakEntry::new("second", b"OggS-second".to_vec()),
-            ],
-        });
-        let dir = root.join("music");
-        std::fs::create_dir_all(&dir).expect("music dir");
-        std::fs::write(dir.join("MUSIC.PAK"), bytes).expect("music package");
-    }
-
-    #[test]
-    fn voice_collection_opens_from_title_route_persists_favorites() {
-        let root = fixture_root("voice-route");
-        fixture_audio_skin_package(&root);
-        fixture_package(
-            &root,
-            "story/flow.PAK",
-            &[("main", fixture_boot_script())],
-        );
-        std::fs::create_dir_all(root.join("savedata")).expect("savedata dir");
-        let resources = Arc::new(Mutex::new(
-            ResourceIndex::open(&root).expect("resource index"),
-        ));
-        let profile = EngineProfile::fixture_title_audio_profile(
-            &[1, 2, 3, 4, 5],
-            &["VoiceCollection"],
-            &["TitleMenu", "VoiceCollection", "LogVoice"],
-            &["cVoiceCollection", "cLogVoice"],
-            &["PARTS/VOICE_ICONRB", "PARTS/SYSTEM_VOICE"],
-        );
-        let script_profile = ScriptProfile::default();
-        let discovery = crate::discovery::discover_boot_script(&root, &script_profile);
-        let boot = discovery.script.expect("boot script");
-        let now = Arc::new(AtomicU64::new(0));
-        let session = Session::with_clock_and_audio(
-            9,
-            FakeClock(Arc::clone(&now)),
-            AudioDevice::Null,
-        )
-        .with_directories(crate::save::Directories {
-            save_directory: root.join("savedata"),
-            cache_directory: None,
-            data_directory: None,
-        });
-        session.attach_boot_script_with_engine(
-            resources,
-            boot,
-            script_profile,
-            Some(&profile),
-        );
-        let first = session
-            .frame(abi::FrameIdentity::default())
-            .expect("title frame");
-        drop(adopt(first, 9));
-        session
-            .input(&[key_event("ArrowRight", "ArrowRight", 1)])
-            .expect("select route");
-        now.store(20_000, Ordering::Release);
-        let moved = session
-            .frame(abi::FrameIdentity::default())
-            .expect("moved frame");
-        drop(adopt(moved, 9));
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("route confirm");
-        now.store(40_000, Ordering::Release);
-        let routed = session
-            .frame(abi::FrameIdentity::default())
-            .expect("routed frame");
-        drop(adopt(routed, 9));
-        let diagnostics = session.diagnostics();
-        assert_eq!(diagnostics.phase, RuntimePhase::Title);
-        assert_eq!(diagnostics.title_menu_action.as_deref(), Some("VoiceCollection"));
-        assert_eq!(
-            diagnostics.title_pending_task.as_deref(),
-            Some("VoiceCollection")
-        );
-        assert!(diagnostics.voice_open);
-        assert_eq!(diagnostics.voice_mode, Some("browse"));
-        assert_eq!(diagnostics.voice_voices, 5);
-        assert_eq!(diagnostics.voice_character, Some(0));
-        assert_eq!(diagnostics.voice_favorites, 0);
-
-        session
-            .input(&[key_event("ArrowDown", "ArrowDown", 1)])
-            .expect("move voice focus");
-        session
-            .input(&[key_event("KeyF", "KeyF", 1)])
-            .expect("favorite voice");
-        now.store(60_000, Ordering::Release);
-        let favorite = session
-            .frame(abi::FrameIdentity::default())
-            .expect("favorite frame");
-        drop(adopt(favorite, 9));
-        let diagnostics = session.diagnostics();
-        assert_eq!(diagnostics.voice_focus, 1);
-        assert_eq!(diagnostics.voice_favorites, 1);
-        assert_eq!(diagnostics.voice_favorites_added, 1);
-        assert_eq!(diagnostics.audio_ui_saves, 1);
-        {
-            let pump = session.lock_pump();
-            match pump.frontend.as_ref() {
-                Some(Frontend::Title { state }) => assert_eq!(state.selection, 1),
-                _ => panic!("title should stay behind the audio overlay"),
-            }
-        }
-        let sidecar = root.join("savedata").join("system.luca");
-        assert!(sidecar.is_file(), "favorite persists in the declared directory");
-        let loaded =
-            SystemDataStore::load_directory(&root.join("savedata")).expect("store reloads");
-        assert!(loaded.voice_favorite(3));
-
-        session
-            .input(&[key_event("Escape", "Escape", 1)])
-            .expect("close voice collection");
-        now.store(80_000, Ordering::Release);
-        let closed = session
-            .frame(abi::FrameIdentity::default())
-            .expect("closed frame");
-        drop(adopt(closed, 9));
-        let diagnostics = session.diagnostics();
-        assert!(!diagnostics.voice_open);
-        assert_eq!(diagnostics.audio_ui_closed, 1);
-        assert_eq!(diagnostics.phase, RuntimePhase::Title);
-        let _ = session.close();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn music_player_opens_from_title_route_and_loops_selected_track() {
-        let root = fixture_root("music-route");
-        fixture_audio_skin_package(&root);
-        fixture_music_package(&root);
-        fixture_package(
-            &root,
-            "story/flow.PAK",
-            &[("main", fixture_boot_script())],
-        );
-        std::fs::create_dir_all(root.join("savedata")).expect("savedata dir");
-        let resources = Arc::new(Mutex::new(
-            ResourceIndex::open(&root).expect("resource index"),
-        ));
-        let profile = EngineProfile::fixture_title_audio_profile(
-            &[1, 2, 3, 4, 5],
-            &["Music"],
-            &["TitleMenu", "Music", "BGMSelect", "BGMove"],
-            &["cMusic", "cBGMSelect", "cBGMove"],
-            &["PARTS/VOICE_PT"],
-        );
-        let script_profile = ScriptProfile::default();
-        let discovery = crate::discovery::discover_boot_script(&root, &script_profile);
-        let boot = discovery.script.expect("boot script");
-        let now = Arc::new(AtomicU64::new(0));
-        let session = Session::with_clock_and_audio(
-            11,
-            FakeClock(Arc::clone(&now)),
-            AudioDevice::Null,
-        )
-        .with_directories(crate::save::Directories {
-            save_directory: root.join("savedata"),
-            cache_directory: None,
-            data_directory: None,
-        });
-        session.attach_boot_script_with_engine(
-            resources,
-            boot,
-            script_profile,
-            Some(&profile),
-        );
-        let first = session
-            .frame(abi::FrameIdentity::default())
-            .expect("title frame");
-        drop(adopt(first, 11));
-        session
-            .input(&[key_event("ArrowRight", "ArrowRight", 1)])
-            .expect("select route");
-        now.store(20_000, Ordering::Release);
-        let moved = session
-            .frame(abi::FrameIdentity::default())
-            .expect("moved frame");
-        drop(adopt(moved, 11));
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("route confirm");
-        now.store(40_000, Ordering::Release);
-        let routed = session
-            .frame(abi::FrameIdentity::default())
-            .expect("routed frame");
-        drop(adopt(routed, 11));
-        let diagnostics = session.diagnostics();
-        assert_eq!(diagnostics.title_pending_task.as_deref(), Some("Music"));
-        assert!(diagnostics.music_open);
-        assert_eq!(diagnostics.music_kind, Some("music"));
-        assert_eq!(diagnostics.music_mode, Some("all"));
-        assert_eq!(diagnostics.music_tracks, 2);
-        assert!(diagnostics.music_looping);
-
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("play track");
-        now.store(60_000, Ordering::Release);
-        let played = session
-            .frame(abi::FrameIdentity::default())
-            .expect("played frame");
-        drop(adopt(played, 11));
-        let diagnostics = session.diagnostics();
-        assert_eq!(diagnostics.music_playing, Some(100001));
-        assert_eq!(diagnostics.music_plays, 1);
-
-        session
-            .input(&[key_event("ArrowDown", "ArrowDown", 1)])
-            .expect("move track focus");
-        session
-            .input(&[key_event("KeyF", "KeyF", 1)])
-            .expect("favorite track");
-        session
-            .input(&[key_event("KeyL", "KeyL", 1)])
-            .expect("toggle loop");
-        now.store(80_000, Ordering::Release);
-        let updated = session
-            .frame(abi::FrameIdentity::default())
-            .expect("updated frame");
-        drop(adopt(updated, 11));
-        let diagnostics = session.diagnostics();
-        assert_eq!(diagnostics.music_focus, 1);
-        assert_eq!(diagnostics.music_favorites, 1);
-        assert!(!diagnostics.music_looping);
-        assert_eq!(diagnostics.audio_ui_saves, 1);
-        let loaded =
-            SystemDataStore::load_directory(&root.join("savedata")).expect("store reloads");
-        assert!(loaded.music_favorite(100002));
-
-        session
-            .input(&[key_event("Escape", "Escape", 1)])
-            .expect("close music player");
-        now.store(100_000, Ordering::Release);
-        let closed = session
-            .frame(abi::FrameIdentity::default())
-            .expect("closed frame");
-        drop(adopt(closed, 11));
-        let diagnostics = session.diagnostics();
-        assert!(!diagnostics.music_open);
-        assert_eq!(diagnostics.audio_ui_closed, 1);
-        let _ = session.close();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    fn engine_profile_with_references(names: &[&str]) -> crate::exe::EngineProfile {
-        let mut rdata = Vec::new();
-        for name in names {
-            rdata.extend_from_slice(name.as_bytes());
-            rdata.push(0);
-        }
-        let bytes = crate::fixtures::build_pe(&crate::fixtures::PePlan {
-            pe32_plus: true,
-            machine: 0x8664,
-            image_base: 0x0000_0001_4000_0000,
-            rdata,
-            resources: Vec::new(),
-        });
-        let image = crate::exe::ExeImage::parse(bytes).expect("synthetic executable parses");
-        crate::exe::EngineProfile::from_exe(&image).expect("profile reads")
-    }
-
-    /// Attach a discovered boot script without any frontend assets and poll
-    /// the first frame, returning the pump's script completion state.
-    fn run_selected_boot(
-        root: &Path,
-        discovery: &crate::discovery::BootDiscovery,
-        profile: ScriptProfile,
-    ) -> bool {
-        let boot = discovery.script.clone().expect("boot script selected");
-        let resources = Arc::new(Mutex::new(
-            ResourceIndex::open(root).expect("resource index opens"),
-        ));
-        let (session, _now) = clocked_session(9);
-        session.attach_boot_script(resources, boot, profile);
-        let surface = session
-            .frame(abi::FrameIdentity::default())
-            .expect("frame poll succeeds");
-        assert_eq!(surface.state, abi::FRAME_READY);
-        drop(adopt(surface, 9));
-        let pump = session.lock_pump();
-        let done = pump.script_done;
-        drop(pump);
-        let _ = session.close();
-        done
-    }
-
-    /// Boot selection follows the executable profile, language tokens and
-    /// explicit configuration rather than any fixed entry name or index: two
-    /// unrelated configurations both resolve and run their script to its end.
-    #[test]
-    fn boot_entry_does_not_depend_on_fixed_name_or_index() {
-        use crate::discovery::{
-            BootConfig, BootFailure, EntryReason, PackageReason, discover_boot_script_with,
-        };
-        use crate::profile::VariantCatalog;
-
-        let profile = ScriptProfile::default();
-
-        // Configuration one: the executable references the earlier package by
-        // name even though the later package sorts last; the entry sits at
-        // index 1 under an arbitrary name.
-        let first = fixture_root("boot-one");
-        fixture_package(
-            &first,
-            "flow/first.PAK",
-            &[
-                ("unused", vec![0u8; 4]),
-                ("x_entry", fixture_boot_script()),
-            ],
-        );
-        fixture_package(
-            &first,
-            "flow/second.PAK",
-            &[("a_entry", fixture_boot_script())],
-        );
-        let engine = engine_profile_with_references(&["FIRST.PAK"]);
-        let discovery = discover_boot_script_with(
-            &first,
-            &profile,
-            Some(&engine),
-            &BootConfig::default(),
-        );
-        assert_eq!(discovery.package_reason, Some(PackageReason::ExeReference));
-        assert_eq!(discovery.entry_reason, Some(EntryReason::StartupResolved));
-        let boot = discovery.script.clone().expect("boot selected");
-        assert_eq!(boot.package, "flow/first");
-        assert_eq!(boot.entry, 1);
-        assert_eq!(boot.name, "x_entry");
-        assert!(
-            run_selected_boot(&first, &discovery, profile.clone()),
-            "selected boot script ran to its end record"
-        );
-        let _ = std::fs::remove_dir_all(&first);
-
-        // Configuration two: language tokens choose the package and `#index`
-        // chooses an entry whose name is not first in scan order.
-        let second = fixture_root("boot-two");
-        fixture_package(
-            &second,
-            "story/ja.PAK",
-            &[("a_entry", fixture_boot_script())],
-        );
-        fixture_package(
-            &second,
-            "story/en.PAK",
-            &[
-                ("a_first", fixture_boot_script()),
-                ("b_middle", fixture_boot_script()),
-                ("z_third", fixture_boot_script()),
-            ],
-        );
-        let catalog = VariantCatalog::new()
-            .with_language("en", "en")
-            .with_language("ja", "ja");
-        let config = BootConfig::default()
-            .with_language("en")
-            .with_entry("#2")
-            .with_catalog(catalog);
-        let discovery =
-            discover_boot_script_with(&second, &profile, None, &config);
-        assert_eq!(discovery.package_reason, Some(PackageReason::Language));
-        assert_eq!(discovery.entry_reason, Some(EntryReason::Config));
-        let boot = discovery.script.clone().expect("boot selected");
-        assert_eq!(boot.package, "story/en");
-        assert_eq!(boot.entry, 2);
-        assert_eq!(boot.name, "z_third");
-        assert!(
-            run_selected_boot(&second, &discovery, profile.clone()),
-            "configured index ran to its end record"
-        );
-
-        // A missing entry is a recoverable failure with diagnostics, never a
-        // panic, and the session records it when boot discovery fails.
-        let missing = discover_boot_script_with(
-            &second,
-            &profile,
-            None,
-            &BootConfig::default().with_entry("#9"),
-        );
-        assert_eq!(missing.failure, Some(BootFailure::EntryNotFound));
-        assert!(missing.script.is_none());
-        let session = Session::with_clock(11, FakeClock(Arc::new(AtomicU64::new(0))));
-        session.record_boot_failure(BootFailure::EntryNotFound);
-        assert_eq!(
-            session.diagnostics().boot_failure,
-            Some(BootFailure::EntryNotFound)
-        );
-        let _ = session.close();
-        let _ = std::fs::remove_dir_all(&second);
-    }
-
-    #[test]
-    fn session_dispatches_engine_compat_and_unknown_tasks_without_hanging() {
-        use crate::task::{TaskCompatEntry, TaskCompatConfig};
-
-        let root = fixture_root("task-dispatch");
-        let task_table = b"task::MessageWin\0task::GameEvent\0".to_vec();
-        let task_script = crate::fixtures::script(&[
-            crate::fixtures::Instr::new(124, 0, vec![1, 0, 0x00, 0x12]),
-            crate::fixtures::Instr::new(124, 0, vec![2, 0, 0x01, 0x12]),
-            crate::fixtures::Instr::new(124, 0, vec![99, 0, 0x02, 0x12]),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        fixture_package(
-            &root,
-            "story/SCRIPT.PAK",
-            &[("_task", task_table), ("00_flow", task_script)],
-        );
-        let script_profile = ScriptProfile::default();
-        let discovery = crate::discovery::discover_boot_script(&root, &script_profile);
-        let boot = discovery.script.expect("boot script discovered");
-        let resources = Arc::new(Mutex::new(
-            ResourceIndex::open(&root).expect("resource index opens"),
-        ));
-        let config = GlobalConfig {
-            task: TaskCompatConfig {
-                entries: BTreeMap::from([(
-                    2,
-                    TaskCompatEntry {
-                        result: 17,
-                        ticks: 0,
-                    },
-                )]),
-            },
-            ..GlobalConfig::with_frame(1920, 1080)
-        };
-        let now = Arc::new(AtomicU64::new(0));
-        let session = Session::with_clock(41, FakeClock(Arc::clone(&now)));
-        session.attach_boot_script_with_config(
-            resources,
-            boot,
-            script_profile,
-            None,
-            Some(config),
-        );
-        for _ in 0..16 {
-            now.fetch_add(20_000, Ordering::Release);
-            let surface = session
-                .frame(abi::FrameIdentity::default())
-                .expect("frame poll succeeds");
-            drop(adopt(surface, 41));
-            session.release_frame();
-            if session.diagnostics().script_done {
-                break;
-            }
-        }
-        let diagnostics = session.diagnostics();
-        assert!(diagnostics.script_done, "the task script reaches END bounded");
-        assert_eq!(diagnostics.outcomes.errors, 0);
-        assert_eq!(diagnostics.task_registered, 1);
-        assert_eq!(diagnostics.task_started, 3);
-        assert_eq!(diagnostics.task_completed, 3);
-        assert_eq!(
-            diagnostics.task_unimplemented,
-            BTreeMap::from([(99, 1)])
-        );
-        assert_eq!(diagnostics.task_unimplemented_total, 1);
-        assert_eq!(diagnostics.task_compat, BTreeMap::from([(2, 1)]));
-        assert_eq!(diagnostics.task_compat_total, 1);
-        assert!(diagnostics.task_active.is_empty());
-        let pump = session.lock_pump();
-        let vm = pump.vm.as_ref().expect("scenario VM");
-        assert_eq!(vm.state().int(0x1200), 0);
-        assert_eq!(vm.state().int(0x1201), 17);
-        assert_eq!(vm.state().int(0x1202), 0);
-        drop(pump);
-        let _ = session.close();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn options_changes_apply_live_and_confirm_cancel_defaults_are_tracked() {
-        let root = fixture_root("options-apply");
-        let script = crate::script::decode(&fixture_boot_script()).expect("fixture script");
-        fixture_package(
-            &root,
-            "flow/script.PAK",
-            &[("boot", fixture_boot_script())],
-        );
-        let resources = Arc::new(Mutex::new(
-            ResourceIndex::open(&root).expect("resource index opens"),
-        ));
-        let boot = BootScript {
-            package: "flow/script".to_string(),
-            entry: 0,
-            name: "boot".to_string(),
-            script,
-        };
-        let (session, _now) = clocked_session(23);
-        session.attach_boot_script(resources, boot, ScriptProfile::default());
-        let original = session.lock_pump().config.clone();
-        let native_path = root.join("savedata").join("config.dat");
-        std::fs::create_dir_all(root.join("savedata")).expect("savedata dir");
-        let mut document = crate::config::native::NativeConfigDocument::default();
-        document.blocks.push(crate::config::native::NativeConfigBlock {
-            tag: "config".to_string(),
-            payload: vec![9, 1, 0, 0, 0xaa, 0xbb, 0xcc],
-        });
-        document.blocks.push(crate::config::native::NativeConfigBlock {
-            tag: crate::config::native::CORE_SETTINGS_TAG.to_string(),
-            payload: original.write_text().into_bytes(),
-        });
-        document.trailing = vec![7, 0, 0, 0, 0, 0, 1, 0];
-        std::fs::write(
-            &native_path,
-            document.serialize().expect("fixture configuration"),
-        )
-        .expect("write fixture configuration");
-        session.set_config_targets(vec![native_path.clone()], None);
-        {
-            let mut pump = session.lock_pump();
-            pump.open_options();
-            assert!(pump.options.is_some());
-            // Display page, language cycle applies immediately.
-            pump.route_options_key("ArrowRight");
-            assert_eq!(pump.config.language, "en");
-            assert_eq!(pump.interface.config.language, "en");
-            // Audio page: BGM volume change reaches the live config.
-            pump.route_options_key("Tab");
-            pump.route_options_key("Tab");
-            pump.route_options_key("ArrowDown");
-            pump.route_options_key("ArrowLeft");
-            assert_eq!(pump.config.audio.bgm, original.audio.bgm - 5);
-            assert_eq!(pump.interface.config.audio.bgm, original.audio.bgm - 5);
-            // Window page: alpha reaches the current window layout.
-            pump.route_options_key("Tab");
-            pump.route_options_key("ArrowLeft");
-            let alpha = pump.interface.current_window_layout().alpha;
-            assert!((alpha - 0.95).abs() < 0.001, "window alpha applied: {alpha}");
-            // Text page: reveal speed reaches the live text configuration.
-            pump.route_options_key("PageUp");
-            pump.route_options_key("PageUp");
-            pump.route_options_key("ArrowRight");
-            assert_eq!(
-                pump.interface.config.text.reveal_micros,
-                original.text.reveal_micros + 2_000
-            );
-            // Cancel restores the original configuration and closes.
-            pump.route_options_key("Escape");
-            assert!(pump.options.is_none());
-            assert_eq!(pump.config, original);
-            assert_eq!(pump.options_cancelled, 1);
-
-            // Editing then confirming keeps the change and counts the apply.
-            pump.open_options();
-            pump.route_options_key("Tab");
-            pump.route_options_key("Tab");
-            pump.route_options_key("ArrowDown");
-            pump.route_options_key("ArrowLeft");
-            let items = pump.options.as_ref().map_or(0, |state| state.settings().len());
-            for _ in 0..items.saturating_sub(1) {
-                pump.route_options_key("ArrowDown");
-            }
-            pump.route_options_key("Enter");
-            assert!(pump.options.is_none());
-            assert_eq!(pump.config.audio.bgm, original.audio.bgm - 5);
-            assert_eq!(pump.options_applied, 1);
-            let written = std::fs::read(&native_path).expect("configuration written back");
-            let reread =
-                crate::config::native::parse(&written).expect("written configuration parses");
-            assert_eq!(reread.blocks[0].tag, "config");
-            assert_eq!(reread.blocks[0].payload, vec![9, 1, 0, 0, 0xaa, 0xbb, 0xcc]);
-            assert_eq!(reread.trailing, vec![7, 0, 0, 0, 0, 0, 1, 0]);
-            let mut applied = GlobalConfig::with_frame(1920, 1080);
-            assert!(reread
-                .read_core_settings(&mut applied)
-                .expect("core block reads")
-                .is_empty());
-            assert_eq!(applied.audio.bgm, original.audio.bgm - 5);
-
-            // Restoring defaults emits a live change and counts the reset.
-            pump.open_options();
-            pump.route_options_key("ArrowRight");
-            pump.route_options_key("Tab");
-            pump.route_options_key("ArrowRight");
-            let items = pump.options.as_ref().map_or(0, |state| state.settings().len());
-            for _ in 0..(items + 2) {
-                pump.route_options_key("ArrowDown");
-            }
-            pump.route_options_key("Enter");
-            assert_eq!(pump.config.text.reveal_micros, 32_000);
-            assert_eq!(pump.config.audio.bgm, 100);
-            assert_eq!(pump.options_restored_defaults, 1);
-            pump.route_options_key("Escape");
-            assert!(pump.options.is_none());
-        }
-        let diagnostics = session.diagnostics();
-        assert!(!diagnostics.options_open);
-        assert_eq!(diagnostics.options_pages, 4);
-        assert_eq!(diagnostics.options_applied, 1);
-        assert_eq!(diagnostics.options_cancelled, 2);
-        assert_eq!(diagnostics.options_restored_defaults, 1);
-        let _ = session.close();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// The runtime executable profile selects the native save container,
-    /// metadata record and thumbnail generation even when no external sample
-    /// root is declared. Manual, quick and autosave slots all use it.
-    #[test]
-    fn engine_profile_selects_native_save_variant_without_external_root() {
-        use crate::save::native::{self as native_save, NativeInfoKind, NativeVariant};
-
-        for (variant, info_len, expected_kind, expected_thumb) in [
-            (NativeVariant::Xxh64, 3632usize, NativeInfoKind::Extended, (320u32, 180u32)),
-            (NativeVariant::Md5, 1300usize, NativeInfoKind::Compact, (328u32, 184u32)),
-        ] {
-            let root = fixture_root("engine-native-variant");
-            let declared = root.join("savedata");
-            fs::create_dir_all(&declared).expect("declared dir");
-            let (session, _) = clocked_session(61);
-            let session = session.with_directories(Directories {
-                save_directory: declared.clone(),
-                cache_directory: None,
-                data_directory: None,
-            });
-            session.set_native_save_trailer(Some([2026, 12, 20, 0, 6, 0, 0, 0]));
-            {
-                let engine = EngineProfile::fixture_save_profile_with_variant(
-                    true,
-                    true,
-                    &[200, 201],
-                    Some(variant),
-                );
-                let mut pump = session.lock_pump();
-                pump.frontend = None;
-                pump.pending_boot = None;
-                pump.engine = Some(engine);
-                pump.config
-                    .extra
-                    .insert("gamename".to_string(), "Probe Fixture".to_string());
-                pump.save_load_plan = SaveLoadPlan::empty();
-                assert_eq!(pump.native_variant_hint(), Some(variant));
-                pump.open_save_load(SaveLoadMode::Save);
-                pump.perform_save_slot(1, false, false, 0);
-                pump.perform_save_slot(201, false, false, 1);
-                pump.perform_save_slot(200, false, true, 2);
-                assert_eq!(pump.save_ui_saved, 3);
-                assert_eq!(pump.save_ui_native_writes, 3);
-                assert_eq!(pump.save_ui_fallbacks, 0);
-                assert_eq!(pump.save_ui_errors, 0);
-            }
-            let report = native_save::import_directory(&declared).expect("written slots import");
-            assert!(report.rejected.is_empty(), "written slots decode");
-            assert_eq!(report.slots.len(), 3);
-            for slot in &report.slots {
-                assert_eq!(slot.container.variant, variant);
-                assert_eq!(
-                    fs::metadata(declared.join(format!("data{:03}.info", slot.slot)))
-                        .expect("info exists")
-                        .len(),
-                    info_len as u64
-                );
-                let info = slot.info.as_ref().expect("written info decodes");
-                assert_eq!(info.kind, expected_kind);
-                assert_eq!(info.texts.first().map(String::as_str), Some("Probe Fixture"));
-                assert_eq!(info.trailer, [2026, 12, 20, 0, 6, 0, 0, 0]);
-                let thumbnail = slot.thumbnail.as_ref().expect("thumbnail written");
-                assert_eq!(
-                    (thumbnail.canvas.width, thumbnail.canvas.height),
-                    expected_thumb
-                );
-                let body = slot.decode_body().expect("written body decodes");
-                assert_eq!(body.script_slot, 0);
-                assert_eq!(body.script_offset, 0);
-            }
-            let _ = session.close();
-            let _ = fs::remove_dir_all(&root);
-        }
-    }
-
-    /// Save/load UI operations touch only the declared save directory; every
-    /// write, overwrite, deletion, quick save, autosave and clear remains
-    /// inside it and a session without a declared directory writes nothing.
-    #[test]
-    fn save_ui_never_writes_outside_declared_directory() {
-        let root = fixture_root("save-ui-declared");
-        let declared = root.join("declared");
-        let outside = root.join("outside");
-        fs::create_dir_all(&declared).expect("declared dir");
-        fs::create_dir_all(&outside).expect("outside dir");
-        fs::write(outside.join("keep.txt"), b"outside").expect("outside marker");
-        fixture_package(
-            &root,
-            "image/save.PAK",
-            &[
-                ("save_bg_640", fixture_solid(640, 360, [1, 2, 3, 255])),
-                ("load_bg_640", fixture_solid(640, 360, [4, 5, 6, 255])),
-                ("SAVE_BLANK_640", fixture_solid(96, 54, [7, 8, 9, 255])),
-                ("LOAD_BLANK_640", fixture_solid(96, 54, [10, 11, 12, 255])),
-                ("SAVE_CURSOR_640", fixture_solid(100, 58, [13, 14, 15, 255])),
-                ("LOAD_CURSOR_640", fixture_solid(100, 58, [16, 17, 18, 255])),
-            ],
-        );
-        fixture_package(
-            &root,
-            "flow/script.PAK",
-            &[("boot", fixture_boot_script())],
-        );
-        let resources = Arc::new(Mutex::new(
-            ResourceIndex::open(&root).expect("resource index opens"),
-        ));
-        let script = script::decode(&fixture_boot_script()).expect("fixture script");
-        let boot = BootScript {
-            package: "flow/script".to_string(),
-            entry: 0,
-            name: "boot".to_string(),
-            script,
-        };
-        let engine = EngineProfile::fixture_save_profile(true, true, &[201]);
-        let snapshot = |dir: &Path| -> Vec<(String, Vec<u8>)> {
-            let mut entries: Vec<(String, Vec<u8>)> = fs::read_dir(dir)
-                .expect("dir readable")
-                .flatten()
-                .map(|entry| {
-                    (
-                        entry.file_name().to_string_lossy().into_owned(),
-                        fs::read(entry.path()).expect("file readable"),
-                    )
-                })
-                .collect();
-            entries.sort();
-            entries
-        };
-        let before_outside = snapshot(&outside);
-
-        let (session, _now) = clocked_session(41);
-        let session = session.with_directories(Directories {
-            save_directory: declared.clone(),
-            cache_directory: None,
-            data_directory: None,
-        });
-        session.attach_boot_script_with_engine(
-            resources.clone(),
-            boot.clone(),
-            ScriptProfile::default(),
-            Some(&engine),
-        );
-        let now = 1_000u64;
-        {
-            let mut pump = session.lock_pump();
-            pump.frontend = None;
-            pump.pending_boot = None;
-            pump.open_save_load(SaveLoadMode::Save);
-            assert!(pump.save_load.is_some());
-
-            // Empty slot saves as the original native container inside the
-            // declared directory and persists the system sidecar there.
-            pump.handle_save_load_input(&key_input("Enter", 0.0, 0.0), now);
-            assert_eq!(pump.save_ui_saved, 1);
-            assert_eq!(pump.save_ui_native_writes, 1);
-            assert_eq!(pump.save_ui_fallbacks, 0);
-            assert_eq!(pump.save_ui_errors, 0);
-            assert!(declared.join("data001.dat").is_file());
-            assert!(declared.join("data001.info").is_file());
-            assert!(declared.join("data001.thm").is_file());
-            assert!(!declared.join("data001.luca").exists());
-            assert!(declared.join("system.luca").is_file());
-            let original_bytes = fs::read(declared.join("data001.dat")).expect("saved slot");
-            assert_eq!(fs::read_dir(&outside).expect("outside readable").count(), 1);
-
-            // Overwrite asks for confirmation and changes nothing before the
-            // confirmation; cancelling keeps the file, confirming backs it up.
-            pump.handle_save_load_input(&key_input("Enter", 0.0, 0.0), now + 1);
-            assert_eq!(
-                pump.save_load.as_ref().and_then(|state| state.confirm()).and_then(|confirm| confirm.slot()),
-                Some(1)
-            );
-            assert_eq!(fs::read(declared.join("data001.dat")).expect("slot unchanged"), original_bytes);
-            pump.handle_save_load_input(&key_input("Escape", 0.0, 0.0), now + 2);
-            assert!(pump
-                .save_load
-                .as_ref()
-                .is_some_and(|state| state.confirm().is_none() && state.open));
-            pump.handle_save_load_input(&key_input("Enter", 0.0, 0.0), now + 3);
-            pump.handle_save_load_input(&key_input("Enter", 0.0, 0.0), now + 4);
-            assert_eq!(pump.save_ui_saved, 2);
-            assert!(declared.join("data001.dat.bak").is_file());
-
-            // Delete requires confirmation, then removes the declared files.
-            pump.handle_save_load_input(&key_input("Delete", 0.0, 0.0), now + 5);
-            assert!(declared.join("data001.dat").is_file());
-            pump.handle_save_load_input(&key_input("Enter", 0.0, 0.0), now + 6);
-            assert_eq!(pump.save_ui_deleted, 1);
-            assert!(!declared.join("data001.dat").exists());
-            assert!(!declared.join("data001.info").exists());
-            assert!(!declared.join("data001.thm").exists());
-            assert!(declared.join("data001.dat.bak").is_file());
-            assert!(pump
-                .save_load
-                .as_ref()
-                .is_some_and(|state| state.confirm().is_none()));
-
-            // Quick save writes the auxiliary native slot; quick load closes the UI.
-            pump.handle_save_load_input(&key_input("F5", 0.0, 0.0), now + 7);
-            assert_eq!(pump.save_ui_saved, 3);
-            assert!(declared.join("data201.dat").is_file());
-            assert!(declared.join("data201.info").is_file());
-            assert!(declared.join("data201.thm").is_file());
-            pump.handle_save_load_input(&key_input("F9", 0.0, 0.0), now + 8);
-            assert_eq!(pump.save_ui_loaded, 1);
-            assert_eq!(pump.save_ui_loaded_slot, Some(201));
-            assert_eq!(pump.save_ui_restored, 1);
-            assert!(pump.save_load.is_none());
-            assert!(pump.save_manager.is_none());
-
-            // Reopen for autosave: the indicator is clock driven and the slot
-            // stays inside the declared directory.
-            pump.open_save_load(SaveLoadMode::Save);
-            pump.handle_save_load_input(&key_input("F8", 0.0, 0.0), now + 9);
-            assert_eq!(pump.save_ui_saved, 4);
-            assert_eq!(pump.save_ui_autosaves, 1);
-            assert!(declared.join("data200.dat").is_file());
-            assert!(declared.join("data200.info").is_file());
-            assert!(declared.join("data200.thm").is_file());
-            assert!(pump.autosave_indicator.is_active(now + 9));
-            let duration = pump.config.reading.auto_wait_micros;
-            pump.autosave_indicator.advance(now + 9 + duration);
-            assert!(!pump.autosave_indicator.is_active(now + 9 + duration));
-
-            // Clearing confirms first and then removes only declared slot files.
-            pump.handle_save_load_input(&key_input("F6", 0.0, 0.0), now + 10);
-            assert!(declared.join("data200.dat").is_file());
-            pump.handle_save_load_input(&key_input("Enter", 0.0, 0.0), now + 11);
-            assert_eq!(pump.save_ui_cleared, 1);
-            assert!(!declared.join("data200.dat").exists());
-            assert!(!declared.join("data201.dat").exists());
-            assert_eq!(pump.save_ui_errors, 0);
-        }
-        assert_eq!(snapshot(&outside), before_outside, "outside directory is untouched");
-        let root_entries: Vec<String> = fs::read_dir(&root)
-            .expect("root readable")
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(root_entries.contains(&"declared".to_string()));
-        assert!(root_entries.contains(&"outside".to_string()));
-        assert!(root_entries.contains(&"image".to_string()));
-        assert!(root_entries.contains(&"flow".to_string()));
-        let diagnostics = session.diagnostics();
-        assert_eq!(diagnostics.save_ui_saved, 4);
-        assert_eq!(diagnostics.save_ui_native_writes, 4);
-        assert_eq!(diagnostics.save_ui_fallbacks, 0);
-        assert_eq!(diagnostics.save_ui_loaded, 1);
-        assert_eq!(diagnostics.save_ui_deleted, 1);
-        assert_eq!(diagnostics.save_ui_autosaves, 1);
-        assert_eq!(diagnostics.save_ui_cleared, 1);
-        assert_eq!(diagnostics.save_ui_restored, 1);
-        assert_eq!(diagnostics.save_ui_errors, 0);
-        let _ = session.close();
-
-        // Without a declared save directory the UI refuses writes and only
-        // counts the failure.
-        let (bare, _) = clocked_session(42);
-        bare.attach_boot_script_with_engine(
-            resources,
-            boot,
-            ScriptProfile::default(),
-            Some(&engine),
-        );
-        {
-            let mut pump = bare.lock_pump();
-            pump.frontend = None;
-            pump.pending_boot = None;
-            pump.open_save_load(SaveLoadMode::Save);
-            pump.handle_save_load_input(&key_input("Enter", 0.0, 0.0), now);
-            assert!(pump.save_ui_errors >= 1);
-            assert!(pump.save_manager.is_none());
-        }
-        let diagnostics = bare.diagnostics();
-        assert!(diagnostics.save_ui_errors >= 1);
-        let _ = bare.close();
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    fn fixture_system_menu_grid(cell: u16, shade: u8) -> Vec<u8> {
-        let columns = 5u16;
-        let counts = [5u16, 4u16];
-        let width = columns * cell;
-        let height = 4 * cell;
-        let mut pixels = vec![[0u8; 4]; usize::from(width) * usize::from(height)];
-        for (group, count) in counts.iter().enumerate() {
-            for state in 0..2u16 {
-                let row = group as u16 * 2 + state;
-                for column in 0..*count {
-                    let color = if state == 0 {
-                        [70 + shade, 80, 100, 255]
-                    } else {
-                        [210, 110 + shade, 60, 255]
-                    };
-                    let x0 = column * cell + 4;
-                    let y0 = row * cell + 4;
-                    for y in y0..y0 + cell - 8 {
-                        for x in x0..x0 + cell - 8 {
-                            pixels[usize::from(y) * usize::from(width) + usize::from(x)] = color;
-                        }
-                    }
-                }
-            }
-        }
-        crate::fixtures::cz0_pixels(width, height, move |x, y| {
-            pixels[usize::from(y) * usize::from(width) + usize::from(x)]
-        })
-    }
-
-    fn fixture_message_texts(texts: [&str; 3], voice_id: u16) -> crate::fixtures::Instr {
-        let mut body = voice_id.to_le_bytes().to_vec();
-        fixture_text16(&mut body, texts[0]);
-        if texts[1].is_empty() {
-            body.extend_from_slice(&0u16.to_le_bytes());
-        } else {
-            let bytes = texts[1].as_bytes();
-            let length = i16::try_from(bytes.len()).expect("short text");
-            body.extend_from_slice(&(-length).to_le_bytes());
-            body.extend_from_slice(bytes);
-            body.push(0);
-        }
-        fixture_text16(&mut body, texts[2]);
-        body.push(0x0b);
-        let mut params = vec![0u8; 4];
-        params.extend_from_slice(&body);
-        crate::fixtures::Instr::new(36, 3, params)
-    }
-
-    fn pointer_abi_event(pressed: u32, button: u32, x: f64, y: f64) -> abi::InputEvent {
-        abi::InputEvent {
-            kind: abi::INPUT_POINTER_BUTTON,
-            pressed,
-            repeat: 0,
-            button,
-            physical_key: abi::Bytes::from_static(b""),
-            logical_key: abi::Bytes::from_static(b""),
-            x,
-            y,
-            displayed: abi::FrameIdentity::default(),
-            window: abi::WindowState {
-                drawable_width: 640,
-                drawable_height: 360,
-                scale_factor: 1.0,
-                focused: 1,
-                suspended: 0,
-            },
-        }
-    }
-
-    fn poll_session_frame(
-        session: &Session,
-        now: &Arc<AtomicU64>,
-        time: &mut u64,
-        epoch: u64,
-    ) -> Option<u64> {
-        *time = time.saturating_add(16_667);
-        now.store(*time, Ordering::Release);
-        let surface = session
-            .frame(abi::FrameIdentity::default())
-            .expect("frame poll succeeds");
-        if surface.state != abi::FRAME_READY {
-            return None;
-        }
-        let width = surface.info.raster.width;
-        let height = surface.info.raster.height;
-        let lease = adopt(surface, epoch);
-        let canvas = Canvas {
-            width,
-            height,
-            pixels: lease.pixels().to_vec(),
-        };
-        drop(lease);
-        session.release_frame();
-        Some(crate::scene::capture::frame_hash(&canvas))
-    }
-
-    fn fixture_system_menu_session_root(tag: &str, script: Vec<u8>) -> (PathBuf, GlobalConfig, Arc<Mutex<ResourceIndex>>) {
-        let root = fixture_root(tag);
-        let (config, _) = fixture_hud_plan(&root);
-        fixture_package_from(
-            &root,
-            "image/skin.PAK",
-            100,
-            &[
-                ("title_bg", fixture_solid(320, 180, [20, 40, 80, 255])),
-                ("title_bg_zc", fixture_solid(320, 180, [21, 40, 80, 255])),
-                ("title_logo", fixture_solid(80, 32, [230, 230, 230, 255])),
-                ("title_menu", fixture_horizontal_menu()),
-                ("systemmenu", fixture_system_menu_grid(64, 0)),
-                ("systemmenuen", fixture_system_menu_grid(72, 30)),
-                ("manual01", fixture_solid(160, 90, [90, 100, 120, 255])),
-            ],
-        );
-        fixture_package(
-            &root,
-            "story/flow.PAK",
-            &[("main", script)],
-        );
-        let resources = Arc::new(Mutex::new(
-            ResourceIndex::open(&root).expect("resource index"),
-        ));
-        (root, config, resources)
-    }
-
-    #[test]
-    fn interface_language_reload_reselects_message_text_slot() {
-        let config = GlobalConfig::with_frame(640, 360);
-        let mut interface = Interface::new(
-            Some(fixture_font()),
-            &config,
-            MessageWindowPlan::empty(),
-            HudControlPlan::empty(),
-            SelectPlan::empty(),
-            BacklogPlan::empty(),
-        );
-        let script_bytes = crate::fixtures::script(&[
-            fixture_message_texts(["AAAAA", "BB", "ABC"], 0),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        let decoded = script::decode(&script_bytes).expect("script decodes");
-        let mut vm = Vm::with_seed(1);
-        vm.set_host_blocking(true);
-        vm.begin("main", decoded);
-        assert_eq!(vm.step(64).expect("message"), StepOutcome::Message);
-        interface.consume(&mut vm, 0);
-        let view = interface.message.as_ref().expect("message view");
-        assert_eq!(view.layout.characters, 5);
-        assert_eq!(view.texts[1], "BB");
-        interface.reload_language_text("en", Some(vm.state()), 1000);
-        let view = interface.message.as_ref().expect("message view");
-        assert_eq!(view.layout.characters, 2);
-        interface.reload_language_text("zc", Some(vm.state()), 2000);
-        let view = interface.message.as_ref().expect("message view");
-        assert_eq!(view.layout.characters, 3);
-        assert_eq!(interface.pending, PendingWait::Message);
-    }
-
-    #[test]
-    fn system_menu_opens_from_hud_routes_items_and_returns_to_title() {
-        let script_bytes = crate::fixtures::script(&[
-            fixture_message("A"),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        let (root, config, resources) = fixture_system_menu_session_root("menu-route", script_bytes);
-        let profile = EngineProfile::fixture_title_profile(&[100, 101, 102, 103, 104]);
-        let script_profile = ScriptProfile::default();
-        let boot = crate::discovery::discover_boot_script(&root, &script_profile)
-            .script
-            .expect("boot script");
-        let now = Arc::new(AtomicU64::new(0));
-        let session = Session::with_clock_and_audio(
-            11,
-            FakeClock(Arc::clone(&now)),
-            AudioDevice::Null,
-        );
-        session.attach_boot_script_with_config(
-            resources,
-            boot,
-            script_profile,
-            Some(&profile),
-            Some(config.clone()),
-        );
-        let mut time = 0u64;
-        poll_session_frame(&session, &now, &mut time, 11);
-        assert_eq!(session.diagnostics().phase, RuntimePhase::Title);
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("start game");
-        for _ in 0..200 {
-            poll_session_frame(&session, &now, &mut time, 11);
-            if session.diagnostics().phase == RuntimePhase::Scenario
-                && session.diagnostics().window_visible
-            {
-                break;
-            }
-        }
-        let diagnostics = session.diagnostics();
-        assert_eq!(diagnostics.phase, RuntimePhase::Scenario);
-        assert!(diagnostics.window_visible);
-        assert_eq!(diagnostics.waiting, RuntimeWait::Message);
-
-        let (hud_x, hud_y) = {
-            let pump = session.lock_pump();
-            let layout = pump.interface.current_hud_layout();
-            let button = layout
-                .button(HudAction::Menu)
-                .expect("hud menu button");
-            (
-                f64::from(button.rect.x) + f64::from(button.rect.width) / 2.0,
-                f64::from(button.rect.y) + f64::from(button.rect.height) / 2.0,
-            )
-        };
-        session
-            .input(&[pointer_abi_event(1, abi::BUTTON_PRIMARY, hud_x, hud_y)])
-            .expect("hud menu click");
-        poll_session_frame(&session, &now, &mut time, 11);
-        let opened = session.diagnostics();
-        assert!(opened.system_menu_open, "hud menu opens the system menu");
-        assert_eq!(opened.system_menu_items, 9);
-        assert_eq!(opened.system_menu_opened, 1);
-        assert_eq!(opened.hud_requests.get("SystemMenu").copied(), Some(1));
-
-        // Input is isolated while the menu is open; closing restores message input.
-        session
-            .input(&[key_event("ArrowDown", "ArrowDown", 1)])
-            .expect("move menu focus");
-        poll_session_frame(&session, &now, &mut time, 11);
-        assert_eq!(session.diagnostics().system_menu_focus, 1);
-        assert_eq!(session.diagnostics().waiting, RuntimeWait::Message);
-        session
-            .input(&[key_event("Escape", "Escape", 1)])
-            .expect("close menu");
-        poll_session_frame(&session, &now, &mut time, 11);
-        let closed = session.diagnostics();
-        assert!(!closed.system_menu_open);
-        assert_eq!(closed.system_menu_closed, 1);
-        for _ in 0..2 {
-            session
-                .input(&[key_event("Enter", "Enter", 1)])
-                .expect("advance message");
-            poll_session_frame(&session, &now, &mut time, 11);
-        }
-        assert_eq!(
-            session.diagnostics().waiting,
-            RuntimeWait::None,
-            "input after closing the menu reaches the message window"
-        );
-
-        // Every menu item routes; Save opens the save/load screen.
-        session
-            .input(&[pointer_abi_event(1, abi::BUTTON_PRIMARY, hud_x, hud_y)])
-            .expect("reopen menu");
-        poll_session_frame(&session, &now, &mut time, 11);
-        assert!(session.diagnostics().system_menu_open);
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("activate save");
-        poll_session_frame(&session, &now, &mut time, 11);
-        let saved = session.diagnostics();
-        assert_eq!(saved.system_menu_last_action, Some("save"));
-        assert_eq!(saved.system_menu_actions.get("save").copied(), Some(1));
-        assert!(saved.save_ui_open);
-        assert_eq!(saved.save_ui_mode, Some("save"));
-        assert!(!saved.system_menu_open);
-        session
-            .input(&[key_event("Escape", "Escape", 1)])
-            .expect("close save/load");
-        poll_session_frame(&session, &now, &mut time, 11);
-        assert!(!session.diagnostics().save_ui_open);
-
-        // Options item routes to the options overlay.
-        {
-            let mut pump = session.lock_pump();
-            pump.open_system_menu();
-        }
-        for _ in 0..3 {
-            session
-                .input(&[key_event("ArrowDown", "ArrowDown", 1)])
-                .expect("move to options");
-            poll_session_frame(&session, &now, &mut time, 11);
-        }
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("activate options");
-        poll_session_frame(&session, &now, &mut time, 11);
-        let options = session.diagnostics();
-        assert_eq!(options.system_menu_last_action, Some("options"));
-        assert!(options.options_open);
-        session
-            .input(&[key_event("Escape", "Escape", 1)])
-            .expect("close options");
-        poll_session_frame(&session, &now, &mut time, 11);
-        assert!(!session.diagnostics().options_open);
-
-        // Back-to-title opens a confirmation; No cancels, Yes returns to title.
-        {
-            let mut pump = session.lock_pump();
-            pump.open_system_menu();
-        }
-        for _ in 0..4 {
-            session
-                .input(&[key_event("ArrowDown", "ArrowDown", 1)])
-                .expect("move to title item");
-            poll_session_frame(&session, &now, &mut time, 11);
-        }
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("request back to title");
-        poll_session_frame(&session, &now, &mut time, 11);
-        assert_eq!(session.diagnostics().system_menu_confirm, Some("back_to_title"));
-        session
-            .input(&[key_event("ArrowRight", "ArrowRight", 1)])
-            .expect("focus no");
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("cancel back to title");
-        poll_session_frame(&session, &now, &mut time, 11);
-        assert_eq!(session.diagnostics().system_menu_confirm, None);
-        assert!(session.diagnostics().system_menu_open);
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("request back to title again");
-        poll_session_frame(&session, &now, &mut time, 11);
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("confirm back to title");
-        poll_session_frame(&session, &now, &mut time, 11);
-        let title = session.diagnostics();
-        assert_eq!(title.phase, RuntimePhase::Title);
-        assert_eq!(title.back_to_title, 1);
-        assert!(!title.system_menu_open);
-        assert_eq!(title.system_menu_last_action, Some("back_to_title"));
-        assert_eq!(title.system_menu_actions.get("back_to_title").copied(), Some(1));
-        assert_eq!(title.outcomes.errors, 0);
-
-        // The scenario can start again from the restored boot script.
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("start again");
-        for _ in 0..200 {
-            poll_session_frame(&session, &now, &mut time, 11);
-            if session.diagnostics().phase == RuntimePhase::Scenario {
-                break;
-            }
-        }
-        assert_eq!(session.diagnostics().phase, RuntimePhase::Scenario);
-        let _ = session.close();
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn system_menu_clear_save_language_switch_and_title_routes_are_not_swallowed() {
-        let script_bytes = crate::fixtures::script(&[
-            fixture_message_texts(["AAAAA", "BB", "ABC"], 0),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        let (root, config, resources) = fixture_system_menu_session_root("menu-lang", script_bytes);
-        let declared = root.join("savedata");
-        fs::create_dir_all(&declared).expect("savedata dir");
-        fs::write(declared.join("data001.dat"), b"opaque-slot").expect("slot file");
-        let profile = EngineProfile::fixture_title_profile(&[100, 101, 102, 103, 104]);
-        let script_profile = ScriptProfile::default();
-        let boot = crate::discovery::discover_boot_script(&root, &script_profile)
-            .script
-            .expect("boot script");
-        let now = Arc::new(AtomicU64::new(0));
-        let session = Session::with_clock_and_audio(
-            13,
-            FakeClock(Arc::clone(&now)),
-            AudioDevice::Null,
-        )
-        .with_directories(Directories {
-            save_directory: declared.clone(),
-            cache_directory: None,
-            data_directory: None,
-        });
-        session.attach_boot_script_with_config(
-            resources.clone(),
-            boot.clone(),
-            script_profile.clone(),
-            Some(&profile),
-            Some(config.clone()),
-        );
-        let mut time = 0u64;
-        poll_session_frame(&session, &now, &mut time, 13);
-        assert_eq!(session.diagnostics().phase, RuntimePhase::Title);
-
-        // Language list opened from the title with the shortcut; selection needs confirmation.
-        session
-            .input(&[key_event("KeyL", "KeyL", 1)])
-            .expect("open language list");
-        poll_session_frame(&session, &now, &mut time, 13);
-        let opened = session.diagnostics();
-        assert!(opened.language_list_open);
-        assert!(opened.language_indicator_visible);
-        assert_eq!(opened.language_list_languages, 3);
-        assert_eq!(opened.language_current, "ja");
-        session
-            .input(&[key_event("ArrowDown", "ArrowDown", 1)])
-            .expect("select en");
-        poll_session_frame(&session, &now, &mut time, 13);
-        assert_eq!(session.diagnostics().language_list_focus, 1);
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("request language confirm");
-        poll_session_frame(&session, &now, &mut time, 13);
-        assert!(session.diagnostics().language_list_confirm);
-        assert_eq!(session.diagnostics().language_current, "ja");
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("confirm language");
-        poll_session_frame(&session, &now, &mut time, 13);
-        let switched = session.diagnostics();
-        assert!(!switched.language_list_open);
-        assert_eq!(switched.language_current, "en");
-        assert_eq!(switched.language_switches, 1);
-        assert_eq!(switched.outcomes.errors, 0);
-        {
-            let pump = session.lock_pump();
-            assert_eq!(pump.system_menu_plan.sheet_name(), Some("systemmenuen"));
-            assert_eq!(
-                pump.system_menu_plan.sheet.as_ref().map(|image| image.width),
-                Some(360)
-            );
-        }
-        // Input after the language list reaches the title menu again.
-        session
-            .input(&[key_event("ArrowRight", "ArrowRight", 1)])
-            .expect("title input after language list");
-        poll_session_frame(&session, &now, &mut time, 13);
-        {
-            let mut pump = session.lock_pump();
-
-            if let Some(Frontend::Title { state }) = pump.frontend.as_ref() {
-                assert_eq!(state.selection, 1);
-            } else {
-                panic!("title remains active after language switch");
-            }
-            pump.open_system_menu();
-        }
-        // Clear-save shortcut requires confirmation; cancelling keeps files.
-        session
-            .input(&[key_event("KeyC", "KeyC", 1)])
-            .expect("clear-save request");
-        poll_session_frame(&session, &now, &mut time, 13);
-        assert_eq!(session.diagnostics().system_menu_confirm, Some("clear_save"));
-        session
-            .input(&[key_event("ArrowRight", "ArrowRight", 1)])
-            .expect("focus no");
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("cancel clear");
-        poll_session_frame(&session, &now, &mut time, 13);
-        assert_eq!(session.diagnostics().system_menu_confirm, None);
-        assert!(declared.join("data001.dat").exists());
-        session
-            .input(&[key_event("KeyC", "KeyC", 1)])
-            .expect("clear-save request again");
-        poll_session_frame(&session, &now, &mut time, 13);
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("confirm clear");
-        poll_session_frame(&session, &now, &mut time, 13);
-        let cleared = session.diagnostics();
-        assert_eq!(cleared.system_menu_confirm, None);
-        assert!(!cleared.system_menu_open);
-        assert_eq!(cleared.system_menu_clears, 1);
-        assert_eq!(cleared.system_menu_last_action, Some("clear_save"));
-        assert_eq!(cleared.save_ui_cleared, 1);
-        assert!(!declared.join("data001.dat").exists());
-
-        // Manual and TitleMovie title items route instead of being swallowed.
-        for (task, expected_manual, expected_movie) in [("Manual", true, false), ("TitleMovie", false, true)] {
-            let route_root = fixture_root(&format!("title-route-{task}"));
-            fixture_package(
-                &route_root,
-                "image/skin.PAK",
-                &[
-                    ("title_bg", fixture_solid(320, 180, [20, 40, 80, 255])),
-                    ("title_logo", fixture_solid(80, 32, [230, 230, 230, 255])),
-                    ("title_menu", fixture_horizontal_menu()),
-                    ("manual01", fixture_solid(160, 90, [90, 100, 120, 255])),
-                ],
-            );
-            fixture_package(
-                &route_root,
-                "story/flow.PAK",
-                &[("main", fixture_boot_script())],
-            );
-            let route_resources = Arc::new(Mutex::new(
-                ResourceIndex::open(&route_root).expect("route index"),
-            ));
-            let profile = EngineProfile::fixture_title_profile_extended(&[1, 2, 3, 4, 5], &[], &[task], None);
-            let script_profile = ScriptProfile::default();
-            let boot = crate::discovery::discover_boot_script(&route_root, &script_profile)
-                .script
-                .expect("boot script");
-            let now = Arc::new(AtomicU64::new(0));
-            let route_session = Session::with_clock_and_audio(
-                15,
-                FakeClock(Arc::clone(&now)),
-                AudioDevice::Null,
-            );
-            route_session.attach_boot_script_with_engine(
-                route_resources,
-                boot,
-                script_profile,
-                Some(&profile),
-            );
-            let mut time = 0u64;
-            poll_session_frame(&route_session, &now, &mut time, 15);
-            route_session
-                .input(&[key_event("ArrowRight", "ArrowRight", 1)])
-                .expect("select item");
-            poll_session_frame(&route_session, &now, &mut time, 15);
-            route_session
-                .input(&[key_event("Enter", "Enter", 1)])
-                .expect("route item");
-            poll_session_frame(&route_session, &now, &mut time, 15);
-            let routed = route_session.diagnostics();
-            assert_eq!(routed.phase, RuntimePhase::Title);
-            assert_eq!(routed.title_menu_action.as_deref(), Some(task));
-            assert_eq!(routed.manual_open, expected_manual);
-            assert_eq!(routed.manual_opened, usize::from(expected_manual));
-            assert_eq!(routed.title_movie_requests, usize::from(expected_movie));
-            assert_eq!(routed.title_menu_actions.get(task).copied(), Some(1));
-            if expected_manual {
-                route_session
-                    .input(&[key_event("Escape", "Escape", 1)])
-                    .expect("close manual");
-                poll_session_frame(&route_session, &now, &mut time, 15);
-                assert!(!route_session.diagnostics().manual_open);
-            }
-            route_session
-                .input(&[key_event("ArrowLeft", "ArrowLeft", 1)])
-                .expect("title input after route");
-            poll_session_frame(&route_session, &now, &mut time, 15);
-            let selection = {
-                let pump = route_session.lock_pump();
-                match pump.frontend.as_ref() {
-                    Some(Frontend::Title { state }) => state.selection,
-                    _ => panic!("title stays active"),
-                }
-            };
-            assert_eq!(selection, 0, "input after the routed item is not swallowed");
-            let _ = route_session.close();
-            let _ = fs::remove_dir_all(&route_root);
-        }
-        let _ = session.close();
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn save_ui_discovers_roots_and_routes_buttons_without_overlap() {
-        use crate::save::manager::{SaveDataManager, SlotLoadState};
-        use crate::save::native::{
-            self, CompressionKind, NativeScriptPosition, NativeSlotWrite, NativeVariant,
-            NativeWriteOptions,
-        };
-        use crate::save::{
-            Directories, SaveRootAccess, SaveRootSource, resolve_save_roots,
-        };
-        use crate::ui::save_load::{
-            SaveLoadMode, SaveLoadPlan, SaveSlotView, views_from_manager,
-        };
-
-        // Layered root discovery: env > config > declared > game savedata.
-        let root = fixture_root("save-ui-roots");
-        let game_root = root.join("game");
-        let declared = root.join("declared");
-        let configured = root.join("configured");
-        let external = root.join("external");
-        let game_savedata = game_root.join("savedata");
-        for directory in [&declared, &configured, &external, &game_savedata] {
-            fs::create_dir_all(directory).expect("root directory");
-        }
-        let write_native = |directory: &Path, slot: u32, variant: NativeVariant, body: Vec<u8>| {
-            native::write_slot(
-                directory,
-                &NativeSlotWrite {
-                    slot,
-                    body,
-                    compression: CompressionKind::Raw,
-                    variant,
-                    info: Some(
-                        native::default_info_for_variant(
-                            variant,
-                            "Fixture Title",
-                            [2026, 12, 20, 0, 6, 0, 0, 0],
-                        )
-                        .expect("fixture slot info"),
-                    ),
-                    thumbnail: Some(Canvas::new(4, 4).expect("thumbnail")),
-                },
-                NativeWriteOptions::default(),
-            )
-            .expect("native slot writes");
-        };
-        let valid_body = |variant| {
-            native::encode_native_body(
-                variant,
-                NativeScriptPosition {
-                    script_slot: 1,
-                    script_offset: 24,
-                },
-            )
-            .expect("body encodes")
-        };
-        write_native(&external, 5, NativeVariant::Xxh64, valid_body(NativeVariant::Xxh64));
-        write_native(
-            &game_savedata,
-            6,
-            NativeVariant::Xxh64,
-            valid_body(NativeVariant::Xxh64),
-        );
-        write_native(
-            &configured,
-            7,
-            NativeVariant::Md5,
-            valid_body(NativeVariant::Md5),
-        );
-        write_native(
-            &configured,
-            9,
-            NativeVariant::Md5,
-            b"malformed-body".to_vec(),
-        );
-        fs::write(configured.join("data008.dat"), b"SAVEDATA\0broken")
-            .expect("corrupt container");
-        let directories = Directories {
-            save_directory: declared.clone(),
-            cache_directory: None,
-            data_directory: None,
-        };
-        let env = std::env::join_paths([external.clone()]).expect("env paths");
-        let plan = resolve_save_roots(
-            &directories,
-            configured.to_str().expect("utf-8"),
-            Some(env.as_os_str()),
-            Some(&game_root),
-            &crate::save::NativeSaveRootRules::default(),
-        );
-        assert_eq!(plan.roots.len(), 4);
-        assert_eq!(plan.roots[0].source, SaveRootSource::Environment);
-        assert_eq!(plan.roots[0].access, SaveRootAccess::ReadOnly);
-        assert_eq!(plan.roots[1].source, SaveRootSource::Configured);
-        assert_eq!(plan.roots[1].access, SaveRootAccess::Writable);
-        assert_eq!(plan.roots[2].source, SaveRootSource::Declared);
-        assert_eq!(plan.roots[3].source, SaveRootSource::GameSavedata);
-        assert_eq!(plan.writable_root, configured);
-
-        let manager = SaveDataManager::load_with_plan(&plan, None).expect("plan loads");
-        let occupied = manager.occupancy();
-        assert!(occupied.contains(&5), "read-only external slot is listed");
-        assert!(occupied.contains(&6), "game savedata layer is listed");
-        assert!(occupied.contains(&7), "configured writable slot is listed");
-        assert!(occupied.contains(&9), "parsed container with bad body is listed");
-        assert!(!occupied.contains(&8), "corrupt container is rejected, not listed");
-        assert_eq!(manager.rejected, 1);
-        assert_eq!(manager.slot_load_state(5), Some(SlotLoadState::Ready));
-        assert_eq!(manager.slot_load_state(7), Some(SlotLoadState::Ready));
-        assert_eq!(
-            manager.slot_load_state(9),
-            Some(SlotLoadState::BodyRejected),
-            "body decoder rejection is distinguished from container rejection"
-        );
-        assert!(manager.read_only_slots().contains(&5));
-        assert!(manager.read_only_slots().contains(&6));
-        assert!(!manager.read_only_slots().contains(&7));
-
-        // SaveLoad text is fitted and clipped inside each card with no overlap.
-        let config = GlobalConfig::with_frame(640, 360);
-        let font = fixture_font();
-        let plan_empty = SaveLoadPlan::empty();
-        let mut views = views_from_manager(&manager);
-        let long_text = "長い説明文と日付のテスト".repeat(8);
-        views.insert(
-            5,
-            SaveSlotView {
-                slot: 5,
-                occupied: true,
-                thumbnail: views.get(&5).and_then(|view| view.thumbnail.clone()),
-                texts: vec!["title".to_string(), long_text.clone(), "2026/12/19".to_string()],
-                fallback: false,
-            },
-        );
-        let summary = plan_empty.layout_summary(
-            &config,
-            SaveLoadMode::Load,
-            &occupied,
-            &views,
-            Some(&font),
-        );
-        assert!(summary.contains("overlaps=0"), "{summary}");
-        assert!(summary.contains("clipped=1") || summary.contains("clipped=2"), "{summary}");
-        let layout = plan_empty.layout(&config, SaveLoadMode::Load, 0, &occupied);
-        for cell in &layout.cells {
-            let text_layout = plan_empty.slot_text_layout(cell, views.get(&cell.slot), &font);
-            let cell_right = cell.rect.x + cell.rect.width as i32;
-            let cell_bottom = cell.rect.y + cell.rect.height as i32;
-            let check_rect = |rect: &crate::ui::save_load::SaveLoadRect| {
-                assert!(rect.x >= cell.rect.x);
-                assert!(rect.y >= cell.rect.y);
-                assert!(rect.x + rect.width as i32 <= cell_right);
-                assert!(rect.y + rect.height as i32 <= cell_bottom);
-            };
-            check_rect(&text_layout.label_rect);
-            for line in &text_layout.lines {
-                check_rect(&line.rect);
-            }
-            if let Some(strip) = text_layout.strip {
-                for line in &text_layout.lines {
-                    assert!(line.rect.y >= strip.y);
-                    assert!(line.rect.y + line.rect.height as i32 <= strip.y + strip.height as i32);
-                    assert!(font.text_width(&line.text) <= line.rect.width as i32);
-                }
-            }
-        }
-
-        // Session load route distinguishes body rejection from success.
-        let script_root = fixture_root("save-ui-load-script");
-        let instructions: Vec<_> = (0..7)
-            .map(|_| crate::fixtures::Instr::new(25, 0, Vec::new()))
-            .collect();
-        fixture_package(
-            &script_root,
-            "flow/script.PAK",
-            &[("main", crate::fixtures::script(&instructions))],
-        );
-        let load_resources = Arc::new(Mutex::new(
-            ResourceIndex::open(&script_root).expect("load script index"),
-        ));
-        let (session, _) = clocked_session(51);
-        let session = session.with_directories(Directories {
-            save_directory: configured.clone(),
-            cache_directory: None,
-            data_directory: None,
-        });
-        {
-            let mut pump = session.lock_pump();
-            pump.frontend = None;
-            pump.pending_boot = None;
-            pump.resources = Some(Arc::clone(&load_resources));
-            pump.open_save_load(SaveLoadMode::Load);
-            pump.save_manager =
-                Some(SaveDataManager::load_with_plan(&plan, None).expect("plan loads"));
-            pump.save_ui_errors = 0;
-            pump.perform_load_slot(9, 0);
-            assert_eq!(pump.save_ui_load_rejected, 1);
-            assert_eq!(pump.save_ui_errors, 1);
-            assert_eq!(pump.save_ui_loaded, 0);
-            assert!(pump.save_load.is_some(), "rejected body keeps the UI open");
-            pump.perform_load_slot(7, 0);
-            assert_eq!(pump.save_ui_loaded, 1);
-            assert_eq!(pump.save_ui_load_rejected, 1);
-            assert!(pump.save_load.is_none());
-        }
-        let _ = session.close();
-        let _ = fs::remove_dir_all(&script_root);
-
-        // Indicator sheets are display-only; named HUD buttons route Save and
-        // the system-menu shortcut/action route reaches the SaveLoad screen.
-        let script_bytes = crate::fixtures::script(&[
-            fixture_message("A"),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        let (route_root, route_config, resources) =
-            fixture_system_menu_session_root("save-ui-route", script_bytes);
-        let profile = EngineProfile::fixture_title_profile(&[100, 101, 102, 103, 104]);
-        let script_profile = ScriptProfile::default();
-        let boot = crate::discovery::discover_boot_script(&route_root, &script_profile)
-            .script
-            .expect("boot script");
-        let now = Arc::new(AtomicU64::new(0));
-        let route_session = Session::with_clock_and_audio(
-            52,
-            FakeClock(Arc::clone(&now)),
-            AudioDevice::Null,
-        );
-        route_session.attach_boot_script_with_config(
-            resources,
-            boot,
-            script_profile,
-            Some(&profile),
-            Some(route_config.clone()),
-        );
-        let mut time = 0u64;
-        poll_session_frame(&route_session, &now, &mut time, 52);
-        route_session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("start game");
-        for _ in 0..200 {
-            poll_session_frame(&route_session, &now, &mut time, 52);
-            if route_session.diagnostics().phase == RuntimePhase::Scenario
-                && route_session.diagnostics().window_visible
-            {
-                break;
-            }
-        }
-        let hud_click = {
-            let pump = route_session.lock_pump();
-            let click = hud_button_click(&pump.interface, HudAction::Save);
-            (click.x, click.y)
-        };
-        route_session
-            .input(&[pointer_abi_event(1, abi::BUTTON_PRIMARY, hud_click.0, hud_click.1)])
-            .expect("hud save click");
-        poll_session_frame(&route_session, &now, &mut time, 52);
-        let opened = route_session.diagnostics();
-        assert!(opened.save_ui_open);
-        assert_eq!(opened.save_ui_mode, Some("save"));
-        route_session
-            .input(&[key_event("Escape", "Escape", 1)])
-            .expect("close save load");
-        poll_session_frame(&route_session, &now, &mut time, 52);
-        assert!(!route_session.diagnostics().save_ui_open);
-
-        // A generic secondary click opens the system menu when the HUD exposes
-        // no menu button; its Save item routes to the SaveLoad screen.
-        route_session
-            .input(&[pointer_abi_event(1, abi::BUTTON_SECONDARY, 1.0, 1.0)])
-            .expect("system menu shortcut");
-        poll_session_frame(&route_session, &now, &mut time, 52);
-        assert!(route_session.diagnostics().system_menu_open);
-        let save_item = {
-            let pump = route_session.lock_pump();
-            let layout = pump.system_menu_plan.layout(&pump.config);
-            layout
-                .items
-                .iter()
-                .find(|item| item.action == SystemMenuAction::Save)
-                .map(|item| {
-                    (
-                        f64::from(item.rect.x) + f64::from(item.rect.width) / 2.0,
-                        f64::from(item.rect.y) + f64::from(item.rect.height) / 2.0,
-                    )
-                })
-        };
-        let Some((save_x, save_y)) = save_item else {
-            panic!("system menu exposes Save");
-        };
-        route_session
-            .input(&[pointer_abi_event(1, abi::BUTTON_PRIMARY, save_x, save_y)])
-            .expect("system menu save click");
-        poll_session_frame(&route_session, &now, &mut time, 52);
-        let routed = route_session.diagnostics();
-        assert_eq!(routed.system_menu_last_action, Some("save"));
-        assert!(routed.save_ui_open);
-        assert_eq!(routed.save_ui_mode, Some("save"));
-        let _ = route_session.close();
-
-        let _ = fs::remove_dir_all(&route_root);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// Native save loading accepts decodable body layouts, restores the
-    /// verified script position into the VM, continues scenario flow (including
-    /// LOG_BEGIN display), and rejects corrupt containers, malformed bodies and
-    /// unresolved script positions without touching the source directory.
-    #[test]
-    fn native_save_load_accepts_valid_and_rejects_corrupt() {
-        use crate::save::manager::{SaveDataManager, SlotLoadState};
-        use crate::save::native::{
-            self as native, CompressionKind, NativeScriptPosition, NativeSlotWrite,
-            NativeVariant, NativeWriteOptions,
-        };
-
-        let script_bytes = crate::fixtures::script(&[
-            fixture_log_begin("A"),
-            fixture_log_end(0),
-            crate::fixtures::Instr::new(72, 0, vec![2, 0]),
-            fixture_message("B"),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        let decoded = script::decode(&script_bytes).expect("fixture script decodes");
-        let message_offset = decoded
-            .instructions()
-            .iter()
-            .find(|instruction| instruction.opcode == 36)
-            .map(|instruction| u32::try_from(instruction.pos).expect("offset fits"))
-            .expect("fixture message offset");
-        let (root, route_config, resources) =
-            fixture_system_menu_session_root("native-save-load", script_bytes);
-        let profile = EngineProfile::fixture_title_profile_extended(
-            &[100, 101, 102, 103, 104],
-            &[],
-            &["SaveLoad"],
-            None,
-        );
-        let script_profile = ScriptProfile::default();
-        let boot = crate::discovery::discover_boot_script(&root, &script_profile)
-            .script
-            .expect("boot script");
-        let savedata = root.join("savedata");
-        fs::create_dir_all(&savedata).expect("savedata dir");
-
-        let write_native = |slot: u32, variant: NativeVariant, body: Vec<u8>| {
-            native::write_slot(
-                &savedata,
-                &NativeSlotWrite {
-                    slot,
-                    body,
-                    compression: CompressionKind::Raw,
-                    variant,
-                    info: Some(
-                        native::default_info_for_variant(
-                            variant,
-                            "Fixture Title",
-                            [2026, 12, 20, 0, 6, 0, 0, 0],
-                        )
-                        .expect("fixture slot info"),
-                    ),
-                    thumbnail: Some(Canvas::new(4, 4).expect("thumbnail")),
-                },
-                NativeWriteOptions::default(),
-            )
-            .expect("native fixture writes");
-        };
-        write_native(
-            1,
-            NativeVariant::Xxh64,
-            native::encode_native_body(
-                NativeVariant::Xxh64,
-                NativeScriptPosition {
-                    script_slot: 1,
-                    script_offset: 0,
-                },
-            )
-            .expect("valid xxh64 body"),
-        );
-        write_native(
-            2,
-            NativeVariant::Md5,
-            native::encode_native_body(
-                NativeVariant::Md5,
-                NativeScriptPosition {
-                    script_slot: 1,
-                    script_offset: message_offset,
-                },
-            )
-            .expect("valid md5 body"),
-        );
-        write_native(0, NativeVariant::Md5, b"system-body".to_vec());
-        write_native(9, NativeVariant::Md5, b"malformed-body".to_vec());
-        write_native(
-            10,
-            NativeVariant::Md5,
-            native::encode_native_body(
-                NativeVariant::Md5,
-                NativeScriptPosition {
-                    script_slot: 1,
-                    script_offset: 99_999,
-                },
-            )
-            .expect("boundary body encodes"),
-        );
-        write_native(
-            11,
-            NativeVariant::Xxh64,
-            native::encode_native_body(
-                NativeVariant::Xxh64,
-                NativeScriptPosition {
-                    script_slot: 999,
-                    script_offset: 0,
-                },
-            )
-            .expect("missing-slot body encodes"),
-        );
-        let corrupt_dir = root.join("corrupt");
-        fs::create_dir_all(&corrupt_dir).expect("corrupt dir");
-        fs::write(corrupt_dir.join("data008.dat"), b"SAVEDATA\0broken")
-            .expect("corrupt container");
-
-        let manager = SaveDataManager::load(&savedata).expect("manager loads fixture");
-        assert_eq!(manager.rejected, 0);
-        assert_eq!(manager.slot_load_state(0), Some(SlotLoadState::System));
-        assert_eq!(manager.slot_load_state(1), Some(SlotLoadState::Ready));
-        assert_eq!(manager.slot_load_state(2), Some(SlotLoadState::Ready));
-        assert_eq!(manager.slot_load_state(8), None);
-        assert_eq!(manager.slot_load_state(9), Some(SlotLoadState::BodyRejected));
-        assert_eq!(manager.slot_load_state(10), Some(SlotLoadState::Ready));
-        assert_eq!(manager.slot_load_state(11), Some(SlotLoadState::Ready));
-        let corrupt = SaveDataManager::load(&corrupt_dir).expect("corrupt directory loads");
-        assert_eq!(corrupt.rejected, 1, "corrupt container is rejected");
-        assert!(!corrupt.occupancy().contains(&8));
-        assert_eq!(corrupt.slot_load_state(8), None);
-
-        let now = Arc::new(AtomicU64::new(0));
-        let session = Session::with_clock_and_audio(
-            71,
-            FakeClock(Arc::clone(&now)),
-            AudioDevice::Null,
-        )
-        .with_directories(Directories {
-            save_directory: savedata.clone(),
-            cache_directory: None,
-            data_directory: None,
-        });
-        session.attach_boot_script_with_config(
-            resources.clone(),
-            boot.clone(),
-            script_profile.clone(),
-            Some(&profile),
-            Some(route_config.clone()),
-        );
-        let mut time = 0u64;
-        let mut title = false;
-        for _ in 0..200 {
-            poll_session_frame(&session, &now, &mut time, 71);
-            if session.diagnostics().phase == RuntimePhase::Title {
-                title = true;
-                break;
-            }
-        }
-        assert!(title, "fixture reaches title");
-        session
-            .input(&[key_event("ArrowRight", "ArrowRight", 1)])
-            .expect("select save/load route");
-        poll_session_frame(&session, &now, &mut time, 71);
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("open save/load");
-        poll_session_frame(&session, &now, &mut time, 71);
-        let opened = session.diagnostics();
-        assert!(opened.save_ui_open, "save/load screen opens");
-        assert_eq!(opened.save_ui_mode, Some("load"));
-        assert_eq!(opened.save_ui_errors, 0);
-        session
-            .input(&[key_event("Enter", "Enter", 1)])
-            .expect("load native slot");
-        poll_session_frame(&session, &now, &mut time, 71);
-        let loaded = session.diagnostics();
-        assert_eq!(loaded.save_ui_loaded, 1);
-        assert_eq!(loaded.save_ui_loaded_slot, Some(1));
-        assert_eq!(loaded.save_ui_restored, 1);
-        assert_eq!(loaded.save_ui_load_rejected, 0);
-        assert_eq!(loaded.save_ui_errors, 0);
-        assert!(!loaded.save_ui_open);
-        let restored = session.last_loaded_state().expect("restored state");
-        assert_eq!(
-            restored.script_position,
-            Some(NativeScriptPosition {
-                script_slot: 1,
-                script_offset: 0,
+            bgm_audio_intent(&control),
+            Some(AudioIntent::BgmStop {
+                fade_frames: 48_000
             })
         );
-        let mut scenario = false;
-        for _ in 0..600 {
-            poll_session_frame(&session, &now, &mut time, 71);
-            if session.diagnostics().phase == RuntimePhase::Scenario {
-                scenario = true;
-                break;
-            }
-        }
-        assert!(scenario, "title load enters the scenario");
-        let mut log_visible = false;
-        for _ in 0..8 {
-            poll_session_frame(&session, &now, &mut time, 71);
-            let diagnostics = session.diagnostics();
-            if diagnostics.window_visible && diagnostics.events.log_begin == 1 {
-                assert_eq!(diagnostics.waiting, RuntimeWait::None);
-                assert_eq!(diagnostics.events.messages, 0);
-                log_visible = true;
-                break;
-            }
-        }
-        assert!(log_visible, "LOG_BEGIN renders in the message window");
-        let mut message_wait = false;
-        for _ in 0..64 {
-            poll_session_frame(&session, &now, &mut time, 71);
-            if session.diagnostics().waiting == RuntimeWait::Message {
-                message_wait = true;
-                break;
-            }
-        }
-        assert!(message_wait, "flow advances from LOG_BEGIN to MESSAGE");
-        for _ in 0..4 {
-            session
-                .input(&[key_event("Enter", "Enter", 1)])
-                .expect("acknowledge message");
-            poll_session_frame(&session, &now, &mut time, 71);
-            if session.diagnostics().script_done {
-                break;
-            }
-        }
-        let finished = session.diagnostics();
-        assert!(finished.script_done, "scenario flow reaches END after load");
-        assert_eq!(finished.outcomes.errors, 0);
-        let _ = session.close();
-
-        let (reject_session, _) = clocked_session(72);
-        reject_session.attach_boot_script_with_config(
-            resources,
-            boot,
-            script_profile,
-            Some(&profile),
-            Some(route_config),
+        let play = Bgm {
+            op0: Some(100_001),
+            id: Some(100_001),
+            duration: Some(7),
+            flag: None,
+            tail: Vec::new(),
+        };
+        assert_eq!(
+            bgm_audio_intent(&play),
+            Some(AudioIntent::Bgm {
+                word: 100_001,
+                fade_frames: 5_568,
+                looping: false,
+            })
         );
-        {
-            let mut pump = reject_session.lock_pump();
-            pump.frontend = None;
-            pump.pending_boot = None;
-            pump.open_save_load(SaveLoadMode::Load);
-            pump.save_manager = Some(SaveDataManager::load(&savedata).expect("manager loads"));
-            pump.save_ui_errors = 0;
-            pump.perform_load_slot(9, 0);
-            assert_eq!(pump.save_ui_load_rejected, 1);
-            assert_eq!(pump.save_ui_errors, 1);
-            assert_eq!(pump.save_ui_loaded, 0);
-            assert!(pump.save_load.is_some(), "malformed body keeps UI open");
-            pump.perform_load_slot(10, 0);
-            assert_eq!(pump.save_ui_load_rejected, 2);
-            assert_eq!(pump.save_ui_errors, 2);
-            assert_eq!(pump.save_ui_loaded, 0);
-            assert!(pump.save_load.is_some(), "invalid offset keeps UI open");
-            pump.perform_load_slot(11, 0);
-            assert_eq!(pump.save_ui_load_rejected, 3);
-            assert_eq!(pump.save_ui_errors, 3);
-            assert_eq!(pump.save_ui_loaded, 0);
-            assert!(pump.save_load.is_some(), "missing script slot keeps UI open");
-            pump.perform_load_slot(2, 0);
-            assert_eq!(pump.save_ui_loaded, 1);
-            assert_eq!(pump.save_ui_restored, 1);
-            assert_eq!(
-                pump.last_loaded_state
-                    .as_ref()
-                    .and_then(|state| state.script_position),
-                Some(NativeScriptPosition {
-                    script_slot: 1,
-                    script_offset: message_offset,
-                })
-            );
-            assert!(pump.save_load.is_none());
-        }
-        let _ = reject_session.close();
-        let _ = fs::remove_dir_all(&root);
+        let negative = Bgm {
+            op0: Some(-123),
+            id: None,
+            duration: None,
+            flag: None,
+            tail: Vec::new(),
+        };
+        assert_eq!(bgm_audio_intent(&negative), None);
+        assert_eq!(bgm_fade_frames(Some(0)), 0);
+        assert_eq!(bgm_fade_frames(None), 0);
     }
 
     #[test]
-    fn native_save_load_restores_background_and_scene_layers() {
-        use std::collections::BTreeMap as Map;
-
-        use crate::save::manager::{SaveDataManager, SlotLoadState};
-        use crate::save::native::{
-            self as native, CompressionKind, NativeBodyLayer, NativeScriptPosition, NativeSlotWrite,
-            NativeVariant, NativeWriteOptions,
-        };
-        use crate::scene::{LayerId, Scene};
-        use crate::ui::save_load::SaveLoadMode;
-
-        let script_bytes = crate::fixtures::script(&[
-            fixture_message("A"),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        let (root, route_config, resources) =
-            fixture_system_menu_session_root("native-restore-scene", script_bytes);
-        let profile = EngineProfile::fixture_title_profile_extended(
-            &[100, 101, 102, 103, 104],
-            &[],
-            &["SaveLoad"],
-            None,
-        );
-        let script_profile = ScriptProfile::default();
-        let boot = crate::discovery::discover_boot_script(&root, &script_profile)
-            .script
-            .expect("boot script");
-        let savedata = root.join("savedata");
-        fs::create_dir_all(&savedata).expect("savedata dir");
-
-        let mut string_vars: Map<u16, [String; 3]> = Map::new();
-        string_vars.insert(
-            0x65,
-            ["one".to_string(), "two".to_string(), "three".to_string()],
-        );
-        string_vars.insert(0x67, ["last".to_string(), String::new(), "end".to_string()]);
-        let layers = vec![
-            NativeBodyLayer {
-                low: 0,
-                high: 0,
-                image: 0x1234,
-                position: [12.0, 34.0],
-                scale: [1.0, 1.0],
-                opacity: 1.0,
-            },
-            NativeBodyLayer {
-                low: 1,
-                high: 0,
-                image: 0x5678,
-                position: [7.0, 11.0],
-                scale: [0.5, 2.0],
-                opacity: 0.5,
-            },
-        ];
-        let position = NativeScriptPosition {
-            script_slot: 1,
-            script_offset: 0,
-        };
-        let body = native::encode_xxh64_body_with_restore(position, &string_vars, &layers)
-            .expect("structured body encodes");
-        let decoded =
-            native::decode_native_body(NativeVariant::Xxh64, &body).expect("structured body decodes");
-        assert_eq!(decoded.script_position(), position);
-        assert_eq!(decoded.scene_layers, layers);
-        assert_eq!(
-            decoded.string_vars.get(&0x65).cloned(),
-            string_vars.get(&0x65).cloned()
-        );
-        assert_eq!(
-            decoded.string_vars.get(&0x67).cloned(),
-            string_vars.get(&0x67).cloned()
-        );
-        let mut corrupt = body.clone();
-        corrupt.truncate(corrupt.len() - 2);
-        assert!(
-            native::decode_native_body(NativeVariant::Xxh64, &corrupt).is_err(),
-            "truncated structured body is rejected"
-        );
-
-        let write_native = |slot: u32, bytes: Vec<u8>| {
-            native::write_slot(
-                &savedata,
-                &NativeSlotWrite {
-                    slot,
-                    body: bytes,
-                    compression: CompressionKind::Raw,
-                    variant: NativeVariant::Xxh64,
-                    info: Some(
-                        native::default_info_for_variant(
-                            NativeVariant::Xxh64,
-                            "Fixture Title",
-                            [2026, 12, 20, 0, 6, 0, 0, 0],
-                        )
-                        .expect("fixture slot info"),
-                    ),
-                    thumbnail: Some(Canvas::new(4, 4).expect("thumbnail")),
-                },
-                NativeWriteOptions::default(),
-            )
-            .expect("native fixture writes");
-        };
-        write_native(1, body);
-        write_native(2, corrupt);
-
-        let manager = SaveDataManager::load(&savedata).expect("manager loads fixture");
-        assert_eq!(manager.slot_load_state(1), Some(SlotLoadState::Ready));
-        assert_eq!(manager.slot_load_state(2), Some(SlotLoadState::BodyRejected));
-        drop(manager);
-
-        let run = || {
-            let (session, _) = clocked_session(73);
-            session.attach_boot_script_with_config(
-                resources.clone(),
-                boot.clone(),
-                script_profile.clone(),
-                Some(&profile),
-                Some(route_config.clone()),
-            );
-            let result = {
-                let mut pump = session.lock_pump();
-                pump.frontend = None;
-                pump.pending_boot = None;
-                pump.open_save_load(SaveLoadMode::Load);
-                pump.save_manager =
-                    Some(SaveDataManager::load(&savedata).expect("manager loads fixture"));
-                pump.save_ui_errors = 0;
-                pump.perform_load_slot(1, 0);
-                assert_eq!(pump.save_ui_loaded, 1);
-                assert_eq!(pump.save_ui_restored, 1);
-                assert_eq!(pump.save_ui_load_rejected, 0);
-                assert_eq!(pump.save_ui_errors, 0);
-                let restored = pump.last_loaded_state.clone().expect("restored state");
-                let scene = Scene::from_snapshot(restored.scene.clone());
-                assert!(!scene.is_empty(), "background scene is restored");
-                assert_eq!(scene.len(), layers.len());
-                let background = scene
-                    .layer(LayerId::from_bytes(0, 0))
-                    .expect("background layer restored");
-                assert_eq!(background.image, Some(0x1234));
-                assert_eq!(background.position, [12.0, 34.0]);
-                assert!(background.visible);
-                let overlay = scene
-                    .layer(LayerId::from_bytes(1, 0))
-                    .expect("second layer restored");
-                assert_eq!(overlay.image, Some(0x5678));
-                assert_eq!(overlay.position, [7.0, 11.0]);
-                assert_eq!(overlay.scale, [0.5, 2.0]);
-                assert_eq!(overlay.opacity, 0.5);
-                let textures = scene.texture_requests();
-                assert!(
-                    textures.iter().any(|request| {
-                        request.layer == LayerId::from_bytes(0, 0) && request.image == 0x1234
-                    }),
-                    "background layer requests its saved image"
-                );
-                assert!(
-                    textures.iter().any(|request| {
-                        request.layer == LayerId::from_bytes(1, 0) && request.image == 0x5678
-                    }),
-                    "scene layer requests its saved image"
-                );
-                assert_eq!(
-                    restored.state.texts.get(&0x65).map(|var| var.texts.clone()),
-                    string_vars.get(&0x65).cloned()
-                );
-                assert_eq!(
-                    restored.state.texts.get(&0x67).map(|var| var.texts.clone()),
-                    string_vars.get(&0x67).cloned()
-                );
-                assert_eq!(restored.script_position, Some(position));
-                assert!(restored.script_name.is_some());
-                (
-                    restored.state,
-                    restored.scene,
-                    restored.script_name,
-                    restored.script_position,
-                )
-            };
-            let _ = session.close();
-            result
-        };
-        let first = run();
-        let second = run();
-        assert_eq!(first, second, "restored state is deterministic across loads");
-        let _ = fs::remove_dir_all(&root);
+    fn se_channel_fixed_16_to_23_and_auto_allocation() {
+        let mut slots = [None; AUDIO_SE_OBJECT_SLOTS];
+        assert_eq!(resolve_se_channel(Some(16), &slots), Some(16));
+        assert_eq!(resolve_se_channel(Some(23), &slots), Some(23));
+        assert_eq!(resolve_se_channel(Some(24), &slots), None);
+        assert_eq!(resolve_se_channel(Some(0xff), &slots), Some(0));
+        assert_eq!(resolve_se_channel(None, &slots), Some(0));
+        for (channel, slot) in slots.iter_mut().take(16).enumerate() {
+            *slot = Some(200_000 + channel as u32);
+        }
+        slots[16] = Some(200_016);
+        assert_eq!(resolve_se_channel(None, &slots), Some(17));
+        for (channel, slot) in slots.iter_mut().enumerate() {
+            *slot = Some(200_000 + channel as u32);
+        }
+        assert_eq!(resolve_se_channel(None, &slots), None);
     }
 
     #[test]
-    fn in_game_ui_buttons_route_all_actions_without_swallowing_input() {
-        use crate::save::Directories;
-        use crate::ui::hud::{HudAction, HudSkin};
-        use crate::ui::save_load::SaveLoadMode;
-        use crate::ui::system_menu::SystemMenuAction;
+    fn se_stop_selects_channel_or_sound_id_across_24_slots() {
+        let mut slots = [None; AUDIO_SE_OBJECT_SLOTS];
+        slots[7] = Some(1005);
+        slots[16] = Some(1006);
+        slots[20] = Some(1005);
+        let by_channel = SeStop {
+            channel_or_id: Some(16),
+            id: None,
+        };
+        assert_eq!(se_stop_channels(&by_channel, &slots), Some(vec![16]));
+        let by_id = SeStop {
+            channel_or_id: Some(1005),
+            id: Some(0),
+        };
+        assert_eq!(se_stop_channels(&by_id, &slots), Some(vec![7, 20]));
+        let out_of_range = SeStop {
+            channel_or_id: Some(24),
+            id: None,
+        };
+        assert_eq!(se_stop_channels(&out_of_range, &slots), Some(Vec::new()));
+        let wildcard = SeStop {
+            channel_or_id: None,
+            id: None,
+        };
+        assert_eq!(se_stop_channels(&wildcard, &slots), None);
+    }
 
-        // Aspect-fit letterbox transform and rejection of letterbox bars.
-        let mut letterboxed = GlobalConfig::with_frame(640, 360);
-        letterboxed.screen.frame_width = Some(800);
-        letterboxed.screen.frame_height = Some(600);
-        assert_eq!(letterboxed.screen.content_rect(), (0.0, 75.0, 800.0, 450.0));
-        assert_eq!(letterboxed.screen.pointer_to_base(400.0, 300.0), Some((320.0, 180.0)));
-        assert_eq!(letterboxed.screen.pointer_to_base(400.0, 10.0), None);
-        assert_eq!(letterboxed.screen.pointer_to_base(f64::NAN, 300.0), None);
+    #[test]
+    fn volume_scope_target_one_covers_single_and_all_batch_channels() {
+        use crate::vm::audio::{VolumeScope, decode_volume_scope};
+        assert_eq!(decode_volume_scope(1, 15), VolumeScope::SeSingle(15));
+        assert_eq!(decode_volume_scope(1, 16), VolumeScope::Invalid);
+        assert_eq!(decode_volume_scope(1, 0xff), VolumeScope::SeAll);
+        assert_eq!(decode_volume_scope(1, 0x80), VolumeScope::SeAll);
+        let all = Volume {
+            target: 1,
+            channel: 0xff,
+            level: 0x3c00,
+            duration: Some(12),
+        };
+        assert_eq!(
+            AudioIntent::Volume(all.clone()),
+            AudioIntent::Volume(all)
+        );
+    }
 
-        // Display-only indicator sheet: not split into fake buttons; its area
-        // passes clicks through to the message window.
-        let root = fixture_root("in-game-ui");
-        let config = GlobalConfig::with_frame(640, 360);
-        fixture_package(
-            &root,
-            "parts/hud.PAK",
-            &[("INDICATOR_ICON_640", fixture_indicator_sheet())],
-        );
-        fixture_package_from(
-            &root,
-            "image/skin.PAK",
-            100,
-            &[
-                ("title_bg", fixture_solid(320, 180, [20, 40, 80, 255])),
-                ("title_bg_zc", fixture_solid(320, 180, [21, 40, 80, 255])),
-                ("title_logo", fixture_solid(80, 32, [230, 230, 230, 255])),
-                ("title_menu", fixture_horizontal_menu()),
-                ("systemmenu", fixture_system_menu_grid(64, 0)),
-                ("systemmenuen", fixture_system_menu_grid(72, 30)),
-                ("manual01", fixture_solid(160, 90, [90, 100, 120, 255])),
-            ],
-        );
-        let script_bytes = crate::fixtures::script(&[
-            fixture_message("A"),
-            fixture_message("B"),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        fixture_package(&root, "story/flow.PAK", &[("main", script_bytes)]);
-        let resources = Arc::new(Mutex::new(
-            ResourceIndex::open(&root).expect("resource index"),
+    #[test]
+    fn selector_pointer_dispatch_throttles_same_item_within_60ms() {
+        let mut gate = SelectorDispatchGate::default();
+        assert!(selector_pointer_dispatch(
+            &mut gate,
+            SELECTOR_SURFACE_SYSTEM_MENU,
+            1,
+            1_000_000,
         ));
-        let profile = EngineProfile::fixture_title_profile(&[100, 101, 102, 103, 104]);
-        let boot = crate::discovery::discover_boot_script(&root, &ScriptProfile::default())
-            .script
-            .expect("boot script");
-        let declared = root.join("saves");
-        fs::create_dir_all(&declared).expect("declared save directory");
-        let now = Arc::new(AtomicU64::new(0));
-        let session = Session::with_clock_and_audio(
-            81,
-            FakeClock(Arc::clone(&now)),
-            AudioDevice::Null,
-        )
-        .with_directories(Directories {
-            save_directory: declared.clone(),
-            cache_directory: None,
-            data_directory: None,
-        });
-        session.set_native_save_trailer(Some([2026, 12, 20, 0, 6, 0, 0, 0]));
-        session.attach_boot_script_with_config(
-            resources,
-            boot,
-            ScriptProfile::default(),
-            Some(&profile),
-            Some(config.clone()),
-        );
-        let make_event = |kind: u32,
-                          pressed: u32,
-                          button: u32,
-                          key: &'static str,
-                          x: f64,
-                          y: f64,
-                          focused: u32,
-                          suspended: u32| {
-            abi::InputEvent {
-                kind,
-                pressed,
-                repeat: 0,
-                button,
-                physical_key: abi::Bytes::from_static(key.as_bytes()),
-                logical_key: abi::Bytes::from_static(key.as_bytes()),
-                x,
-                y,
-                displayed: abi::FrameIdentity::default(),
-                window: abi::WindowState {
-                    drawable_width: 640,
-                    drawable_height: 360,
-                    scale_factor: 1.0,
-                    focused,
-                    suspended,
-                },
-            }
-        };
-        let click = |x: f64, y: f64| {
-            make_event(abi::INPUT_POINTER_BUTTON, 1, abi::BUTTON_PRIMARY, "", x, y, 1, 0)
-        };
-        let mut time = 0u64;
-        poll_session_frame(&session, &now, &mut time, 81);
-        session
-            .input(&[make_event(abi::INPUT_KEY, 1, 0, "Enter", 0.0, 0.0, 1, 0)])
-            .expect("start game");
-        let mut reached = false;
-        for _ in 0..240 {
-            poll_session_frame(&session, &now, &mut time, 81);
-            let diagnostics = session.diagnostics();
-            if diagnostics.phase == RuntimePhase::Scenario
-                && diagnostics.window_visible
-                && diagnostics.waiting == RuntimeWait::Message
-            {
-                reached = true;
-                break;
-            }
-        }
-        assert!(reached, "scenario reaches the message window");
-        let (skin, indicator_layout) = {
-            let pump = session.lock_pump();
-            assert!(pump.interface.hud.display_only());
-            assert!(pump.interface.hud.buttons().is_empty());
-            assert!(pump.interface.hud.actions().is_empty());
-            (
-                pump.interface.hud.skin(),
-                pump.interface.current_hud_layout(),
-            )
-        };
-        assert_eq!(skin, HudSkin::IndicatorIcons);
-        assert!(indicator_layout.visible);
-        assert!(!indicator_layout.interactive());
-        let indicator_center = (
-            f64::from(indicator_layout.bar.x)
-                + f64::from(indicator_layout.bar.width) / 2.0,
-            f64::from(indicator_layout.bar.y)
-                + f64::from(indicator_layout.bar.height) / 2.0,
-        );
-
-        // Inactive window input is ignored without consuming the message.
-        session
-            .input(&[make_event(abi::INPUT_KEY, 1, 0, "Enter", 0.0, 0.0, 0, 0)])
-            .expect("unfocused key");
-        poll_session_frame(&session, &now, &mut time, 81);
-        session
-            .input(&[make_event(abi::INPUT_KEY, 1, 0, "Enter", 0.0, 0.0, 1, 1)])
-            .expect("suspended key");
-        poll_session_frame(&session, &now, &mut time, 81);
-        let gated = session.diagnostics();
-        assert_eq!(gated.waiting, RuntimeWait::Message);
-        assert_eq!(gated.events.messages, 1);
-        assert!(gated.input_ignored >= 2);
-
-        // A click over the display-only indicator advances the message; the
-        // indicator does not swallow it.
-        session
-            .input(&[click(indicator_center.0, indicator_center.1)])
-            .expect("indicator click");
-        poll_session_frame(&session, &now, &mut time, 81);
-        let after_click = session.diagnostics();
-        assert!(
-            after_click.events.messages >= 2,
-            "the click reached the message window instead of being swallowed"
-        );
-        assert_eq!(after_click.waiting, RuntimeWait::Message);
-
-        // Pointer release and repeat edges do not activate a second item.
-        let edge_messages = after_click.events.messages;
-        let edge_debounced = after_click.input_debounced;
-        session
-            .input(&[make_event(
-                abi::INPUT_POINTER_BUTTON,
-                0,
-                abi::BUTTON_PRIMARY,
-                "",
-                indicator_center.0,
-                indicator_center.1,
-                1,
-                0,
-            )])
-            .expect("pointer release");
-        poll_session_frame(&session, &now, &mut time, 81);
-        assert_eq!(session.diagnostics().events.messages, edge_messages);
-        let mut repeated = click(indicator_center.0, indicator_center.1);
-        repeated.repeat = 1;
-        session.input(&[repeated]).expect("repeated pointer press");
-        poll_session_frame(&session, &now, &mut time, 81);
-        let after_edge = session.diagnostics();
-        assert_eq!(after_edge.events.messages, edge_messages);
-        assert!(after_edge.input_debounced > edge_debounced);
-
-        // Secondary click opens the system menu; while it is open, other
-        // pointer input cannot reach the message window or HUD.
-        session
-            .input(&[make_event(
-                abi::INPUT_POINTER_BUTTON,
-                1,
-                abi::BUTTON_SECONDARY,
-                "",
-                1.0,
-                1.0,
-                1,
-                0,
-            )])
-            .expect("system menu shortcut");
-        poll_session_frame(&session, &now, &mut time, 81);
-        assert!(session.diagnostics().system_menu_open);
-        let messages_before = session.diagnostics().events.messages;
-        session
-            .input(&[click(10.0, 350.0)])
-            .expect("isolated menu click");
-        poll_session_frame(&session, &now, &mut time, 81);
-        let isolated = session.diagnostics();
-        assert!(isolated.system_menu_open);
-        assert_eq!(isolated.events.messages, messages_before);
-        assert_eq!(isolated.waiting, RuntimeWait::Message);
-
-        // Duplicate presses in the same frame are debounced into one Save
-        // activation, which routes to the SaveLoad screen.
-        let save_item = {
-            let pump = session.lock_pump();
-            pump.system_menu_plan
-                .layout(&pump.config)
-                .items
-                .iter()
-                .find(|item| item.action == SystemMenuAction::Save)
-                .map(|item| item.rect.center())
-                .expect("system menu Save item")
-        };
-        let save_x = f64::from(save_item.0.max(0));
-        let save_y = f64::from(save_item.1.max(0));
-        session
-            .input(&[
-                click(save_x, save_y),
-                click(save_x, save_y),
-            ])
-            .expect("debounced save click");
-        poll_session_frame(&session, &now, &mut time, 81);
-        let routed = session.diagnostics();
-        assert_eq!(routed.system_menu_last_action, Some("save"));
-        assert_eq!(routed.system_menu_actions.get("save").copied(), Some(1));
-        assert!(routed.save_ui_open);
-        assert_eq!(routed.save_ui_mode, Some("save"));
-        assert!(routed.input_debounced >= 1);
-
-        // A single pointer click on a save cell activates it immediately and
-        // writes the native slot into the declared directory.
-        let (cell_x, cell_y, slot) = {
-            let pump = session.lock_pump();
-            let occupied = pump.save_occupied();
-            let layout =
-                pump.save_load_plan
-                    .layout(&pump.config, SaveLoadMode::Save, 0, &occupied);
-            let cell = layout.cells.first().expect("save cell");
-            let center = cell.rect.center();
-            (center.0, center.1, cell.slot)
-        };
-        session
-            .input(&[click(f64::from(cell_x), f64::from(cell_y))])
-            .expect("save cell click");
-        poll_session_frame(&session, &now, &mut time, 81);
-        let saved = session.diagnostics();
-        assert_eq!(saved.save_ui_saved, 1);
-        assert_eq!(saved.save_ui_native_writes, 1);
-        assert_eq!(saved.save_ui_errors, 0);
-        assert_eq!(saved.save_ui_last_slot, Some(slot));
-        assert_eq!(saved.waiting, RuntimeWait::Message);
-        assert!(declared.join(format!("data{slot:03}.dat")).is_file());
-        assert!(declared.join(format!("data{slot:03}.info")).is_file());
-        assert!(declared.join(format!("data{slot:03}.thm")).is_file());
-
-        // Closing the overlay restores input to the message window instead of
-        // swallowing the next click.
-        session
-            .input(&[make_event(abi::INPUT_KEY, 1, 0, "Escape", 0.0, 0.0, 1, 0)])
-            .expect("close save load");
-        poll_session_frame(&session, &now, &mut time, 81);
-        assert!(!session.diagnostics().save_ui_open);
-        let before_close_click = session.diagnostics().events.messages;
-        session
-            .input(&[click(indicator_center.0, indicator_center.1)])
-            .expect("advance after closing overlay");
-        poll_session_frame(&session, &now, &mut time, 81);
-        let after_close_click = session.diagnostics();
-        assert_eq!(after_close_click.waiting, RuntimeWait::None);
-        assert_eq!(after_close_click.events.messages, before_close_click);
-        let _ = session.close();
-
-        // Named HUD buttons route every action with letterbox-aware pointer
-        // coordinates and ignore letterbox bars/inactive windows.
-        let button_root = fixture_root("ui-letterbox-buttons");
-        let (mut button_config, hud) = fixture_hud_plan(&button_root);
-        button_config.screen.frame_width = Some(800);
-        button_config.screen.frame_height = Some(600);
-        let script_bytes = crate::fixtures::script(&[
-            fixture_message_voice("A", 5),
-            crate::fixtures::Instr::new(25, 0, Vec::new()),
-        ]);
-        let decoded = script::decode(&script_bytes).expect("fixture script");
-        let mut vm = Vm::with_seed(1);
-        vm.set_host_blocking(true);
-        vm.begin("main", decoded);
-        let mut interface = Interface::new(
-            Some(fixture_font()),
-            &button_config,
-            MessageWindowPlan::empty(),
-            hud,
-            SelectPlan::empty(),
-            BacklogPlan::empty(),
-        );
-        assert_eq!(vm.step(64).expect("message"), StepOutcome::Message);
-        interface.consume(&mut vm, 0);
-        assert_eq!(interface.pending, PendingWait::Message);
-        let layout = interface.current_hud_layout();
-        assert!(layout.interactive());
-        for button in &layout.buttons {
-            let center = (
-                f64::from(button.rect.x) + f64::from(button.rect.width) / 2.0,
-                f64::from(button.rect.y) + f64::from(button.rect.height) / 2.0,
-            );
-            assert_eq!(layout.hit(center.0, center.1), Some(button.action));
-        }
-        let (offset_x, offset_y, content_w, content_h) = button_config.screen.content_rect();
-        let to_frame = |x: f64, y: f64| {
-            (
-                offset_x + x * content_w / f64::from(button_config.screen.base_width),
-                offset_y + y * content_h / f64::from(button_config.screen.base_height),
-            )
-        };
-        let click_at = |base: (f64, f64)| {
-            let (fx, fy) = to_frame(base.0, base.1);
-            let mut input = pointer_click(fx, fy);
-            input.window.drawable_width = 800;
-            input.window.drawable_height = 600;
-            input
-        };
-        let hud_center = |action: HudAction| {
-            let button = layout.button(action).expect("HUD button present");
-            (
-                f64::from(button.rect.x) + f64::from(button.rect.width) / 2.0,
-                f64::from(button.rect.y) + f64::from(button.rect.height) / 2.0,
-            )
-        };
-        let skip_center = hud_center(HudAction::Skip);
-        interface.handle_input(Some(&mut vm), &click_at(skip_center), 10);
-        assert!(interface.reading.skip);
-        let mut bar_click = click_at((skip_center.0, skip_center.1));
-        bar_click.x = to_frame(skip_center.0, 0.0).0;
-        bar_click.y = 10.0;
-        interface.handle_input(Some(&mut vm), &bar_click, 20);
-        assert!(interface.reading.skip, "letterbox bar clicks are ignored");
-        let mut unfocused = click_at(skip_center);
-        unfocused.window.focused = false;
-        interface.handle_input(Some(&mut vm), &unfocused, 30);
-        assert!(interface.reading.skip, "unfocused clicks are ignored");
-
-        interface.handle_input(Some(&mut vm), &click_at(hud_center(HudAction::Auto)), 40);
-        assert!(interface.reading.auto && !interface.reading.skip);
-        interface.handle_input(Some(&mut vm), &click_at(hud_center(HudAction::Menu)), 50);
-        assert_eq!(interface.panel, Some(HudAction::Menu));
-        interface.handle_input(Some(&mut vm), &click_at(hud_center(HudAction::Menu)), 60);
-        assert_eq!(interface.panel, None);
-        interface.handle_input(Some(&mut vm), &click_at(hud_center(HudAction::Backlog)), 70);
-        assert_eq!(interface.panel, Some(HudAction::Backlog));
-        let close_center = hud_center(HudAction::Close);
-        interface.handle_input(Some(&mut vm), &click_at(close_center), 80);
-        assert_eq!(interface.panel, None);
-        interface.handle_input(Some(&mut vm), &click_at(hud_center(HudAction::Save)), 90);
-        assert_eq!(interface.panel, Some(HudAction::Save));
-        interface.handle_input(Some(&mut vm), &click_at(hud_center(HudAction::Load)), 100);
-        assert_eq!(interface.panel, Some(HudAction::Save));
-        assert_eq!(interface.hud_blocked, 1);
-        interface.handle_input(Some(&mut vm), &click_at(close_center), 110);
-        assert_eq!(interface.panel, None);
-        interface.audio_queue.clear();
-        interface.handle_input(Some(&mut vm), &click_at(hud_center(HudAction::Voice)), 120);
-        assert!(
-            interface
-                .audio_queue
-                .iter()
-                .any(|intent| matches!(intent, AudioIntent::Voice { voice_id: 5 }))
-        );
-        assert_eq!(interface.pending, PendingWait::Message);
-        let _ = fs::remove_dir_all(&button_root);
-        let _ = fs::remove_dir_all(&root);
+        assert!(!selector_pointer_dispatch(
+            &mut gate,
+            SELECTOR_SURFACE_SYSTEM_MENU,
+            1,
+            1_059_999,
+        ));
+        assert!(selector_pointer_dispatch(
+            &mut gate,
+            SELECTOR_SURFACE_SYSTEM_MENU,
+            1,
+            1_060_000,
+        ));
+        assert!(selector_pointer_dispatch(
+            &mut gate,
+            SELECTOR_SURFACE_SYSTEM_MENU,
+            2,
+            1_060_000,
+        ));
+        assert!(selector_pointer_dispatch(
+            &mut gate,
+            SELECTOR_SURFACE_OPTIONS,
+            2,
+            1_060_000,
+        ));
     }
 }
+
+

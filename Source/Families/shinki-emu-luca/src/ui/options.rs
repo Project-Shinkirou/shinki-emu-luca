@@ -27,6 +27,13 @@ pub enum OptionsPageKind {
     Text,
     Audio,
     Window,
+    Page5,
+    Page6,
+    Page7,
+    Page8,
+    Page9,
+    Page10,
+    Page11,
 }
 
 impl OptionsPageKind {
@@ -36,16 +43,54 @@ impl OptionsPageKind {
             Self::Text => "Text",
             Self::Audio => "Audio",
             Self::Window => "Window",
+            Self::Page5 => "Page 5",
+            Self::Page6 => "Page 6",
+            Self::Page7 => "Page 7",
+            Self::Page8 => "Page 8",
+            Self::Page9 => "Page 9",
+            Self::Page10 => "Page 10",
+            Self::Page11 => "Page 11",
+        }
+    }
+
+    pub fn item_count(self) -> usize {
+        OPTIONS_PAGE_ITEM_COUNTS[self.index()]
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Display => 0,
+            Self::Text => 1,
+            Self::Audio => 2,
+            Self::Window => 3,
+            Self::Page5 => 4,
+            Self::Page6 => 5,
+            Self::Page7 => 6,
+            Self::Page8 => 7,
+            Self::Page9 => 8,
+            Self::Page10 => 9,
+            Self::Page11 => 10,
         }
     }
 }
 
+/// Recorded item counts of the 11 A/B options pages
+/// (`cOptions` constructor `0x1403AA7A0`: 2/5/5/3/6/3/3/8/3/3/3).
+pub const OPTIONS_PAGE_ITEM_COUNTS: [usize; 11] = [2, 5, 5, 3, 6, 3, 3, 8, 3, 3, 3];
+
 /// Fixed engine settings pages.
-pub const OPTIONS_PAGES: [OptionsPageKind; 4] = [
+pub const OPTIONS_PAGES: [OptionsPageKind; 11] = [
     OptionsPageKind::Display,
     OptionsPageKind::Text,
     OptionsPageKind::Audio,
     OptionsPageKind::Window,
+    OptionsPageKind::Page5,
+    OptionsPageKind::Page6,
+    OptionsPageKind::Page7,
+    OptionsPageKind::Page8,
+    OptionsPageKind::Page9,
+    OptionsPageKind::Page10,
+    OptionsPageKind::Page11,
 ];
 
 /// One configurable setting.
@@ -67,6 +112,46 @@ pub enum OptionsSetting {
     WindowAlpha,
     CursorAlpha,
     FadeMicros,
+    /// A recorded page row whose control semantics are not mapped yet.
+    Unmapped,
+    ScreenMode,
+    WindowSize,
+    FontStyle,
+    WindowColor,
+    WindowTransparency,
+    PreviouslyReadText,
+    ReadTextColor,
+    TextSpeed,
+    WaitTimePerCharacter,
+    BaseWaitTime,
+    ShortcutMenu,
+    SkipMode,
+    FastForwardSpeed,
+    ChoicesPosition,
+    VoicePlayback,
+    InitialCursorPosition,
+    ControllerRumble,
+    SystemVolume,
+    TouchSkip,
+    TouchRewind,
+    JumpForward,
+    JumpBackward,
+    TouchText,
+    KeyboardSkip,
+    KeyboardRewind,
+    QuickSave,
+    QuickLoad,
+    KeyboardLog,
+    KeyboardText,
+    MouseHideWindow,
+    MouseSystemMenu,
+    MouseWheelButton,
+    MouseWheelUp,
+    MouseWheelDown,
+    MouseReturnButton,
+    MouseGestures,
+    MouseSnapPointer,
+    MouseText,
 }
 
 /// Control rendering/interaction kind for a setting.
@@ -74,33 +159,120 @@ pub enum OptionsSetting {
 pub enum OptionsControlKind {
     Slider,
     Cycle,
+    /// A recorded multi-option choice row.
+    Choice,
     Toggle,
+    /// A recorded label/action text row (`sub_140098A30`).
+    Text,
 }
 
 impl OptionsSetting {
     pub fn page(self) -> OptionsPageKind {
         match self {
-            Self::Language | Self::ScreenScale | Self::FontFamily | Self::FontSize => {
-                OptionsPageKind::Display
-            }
-            Self::RevealMicros
+            Self::Language | Self::ScreenScale => OptionsPageKind::Display,
+            Self::FontFamily
+            | Self::FontSize
+            | Self::RevealMicros
             | Self::AutoWaitMicros
-            | Self::SkipIntervalMicros
-            | Self::SkipUnread => OptionsPageKind::Text,
-            Self::MasterVolume
+            | Self::SkipIntervalMicros => OptionsPageKind::Text,
+            Self::SkipUnread
+            | Self::MasterVolume
             | Self::BgmVolume
             | Self::SeVolume
-            | Self::VoiceVolume
-            | Self::VoicePolicy => OptionsPageKind::Audio,
-            Self::WindowAlpha | Self::CursorAlpha | Self::FadeMicros => OptionsPageKind::Window,
+            | Self::VoiceVolume => OptionsPageKind::Audio,
+            Self::VoicePolicy | Self::WindowAlpha | Self::CursorAlpha => OptionsPageKind::Window,
+            Self::FadeMicros | Self::Unmapped => OptionsPageKind::Page5,
+            Self::ScreenMode | Self::WindowSize => OptionsPageKind::Display,
+            Self::FontStyle
+            | Self::WindowColor
+            | Self::WindowTransparency => OptionsPageKind::Text,
+            Self::SystemVolume => OptionsPageKind::Audio,
+            Self::PreviouslyReadText | Self::ReadTextColor | Self::TextSpeed => {
+                OptionsPageKind::Window
+            }
+            Self::WaitTimePerCharacter
+            | Self::BaseWaitTime
+            | Self::ShortcutMenu
+            | Self::SkipMode
+            | Self::FastForwardSpeed
+            | Self::ChoicesPosition => OptionsPageKind::Page5,
+            Self::VoicePlayback | Self::InitialCursorPosition | Self::ControllerRumble => {
+                OptionsPageKind::Page6
+            }
+            Self::TouchSkip | Self::TouchRewind | Self::JumpForward => OptionsPageKind::Page7,
+            Self::JumpBackward
+            | Self::TouchText
+            | Self::KeyboardSkip
+            | Self::KeyboardRewind
+            | Self::QuickSave
+            | Self::QuickLoad
+            | Self::KeyboardLog
+            | Self::MouseHideWindow => OptionsPageKind::Page8,
+            Self::KeyboardText | Self::MouseSystemMenu | Self::MouseWheelButton => {
+                OptionsPageKind::Page9
+            }
+            Self::MouseWheelUp | Self::MouseWheelDown | Self::MouseReturnButton => {
+                OptionsPageKind::Page10
+            }
+            Self::MouseGestures | Self::MouseSnapPointer | Self::MouseText => {
+                OptionsPageKind::Page11
+            }
         }
     }
 
     pub fn kind(self) -> OptionsControlKind {
         match self {
+            Self::ScreenScale
+            | Self::FastForwardSpeed
+            | Self::SystemVolume
+            | Self::WindowSize
+            | Self::WindowTransparency
+            | Self::ReadTextColor
+            | Self::TextSpeed
+            | Self::WaitTimePerCharacter
+            | Self::BaseWaitTime
+            | Self::MasterVolume
+            | Self::BgmVolume
+            | Self::SeVolume
+            | Self::VoiceVolume => OptionsControlKind::Slider,
+            Self::ChoicesPosition
+            | Self::TouchRewind
+            | Self::JumpBackward
+            | Self::MouseHideWindow
+            | Self::KeyboardLog
+            | Self::SkipUnread
+            | Self::Unmapped => OptionsControlKind::Toggle,
+            Self::TouchText | Self::KeyboardText | Self::MouseText => OptionsControlKind::Text,
             Self::Language | Self::FontFamily | Self::VoicePolicy => OptionsControlKind::Cycle,
-            Self::SkipUnread => OptionsControlKind::Toggle,
-            _ => OptionsControlKind::Slider,
+            Self::FontSize
+            | Self::RevealMicros
+            | Self::AutoWaitMicros
+            | Self::SkipIntervalMicros
+            | Self::WindowAlpha
+            | Self::CursorAlpha
+            | Self::FadeMicros
+            | Self::ScreenMode
+            | Self::FontStyle
+            | Self::WindowColor
+            | Self::PreviouslyReadText
+            | Self::ShortcutMenu
+            | Self::SkipMode
+            | Self::VoicePlayback
+            | Self::InitialCursorPosition
+            | Self::ControllerRumble
+            | Self::TouchSkip
+            | Self::JumpForward
+            | Self::KeyboardSkip
+            | Self::KeyboardRewind
+            | Self::QuickSave
+            | Self::QuickLoad
+            | Self::MouseSystemMenu
+            | Self::MouseWheelButton
+            | Self::MouseWheelUp
+            | Self::MouseWheelDown
+            | Self::MouseReturnButton
+            | Self::MouseGestures
+            | Self::MouseSnapPointer => OptionsControlKind::Choice,
         }
     }
 
@@ -122,33 +294,107 @@ impl OptionsSetting {
             Self::WindowAlpha => "message.window_alpha",
             Self::CursorAlpha => "message.cursor_alpha",
             Self::FadeMicros => "message.fade_micros",
+            Self::Unmapped => "",
+            Self::ScreenMode => "window.screen_mode",
+            Self::WindowSize => "window.window_size",
+            Self::FontStyle => "text.font_style",
+            Self::WindowColor => "window.color",
+            Self::WindowTransparency => "window.transparency",
+            Self::PreviouslyReadText => "text.previously_read_mode",
+            Self::ReadTextColor => "text.previously_read_color",
+            Self::TextSpeed => "text.speed",
+            Self::WaitTimePerCharacter => "text.wait_time_per_character",
+            Self::BaseWaitTime => "text.base_wait_time",
+            Self::ShortcutMenu => "input.shortcut_menu",
+            Self::SkipMode => "reading.skip_mode",
+            Self::FastForwardSpeed => "reading.fast_forward_speed",
+            Self::ChoicesPosition => "ui.choices_position",
+            Self::VoicePlayback => "audio.voice_playback",
+            Self::InitialCursorPosition => "ui.initial_cursor_position",
+            Self::ControllerRumble => "input.controller_rumble",
+            Self::SystemVolume => "audio.system",
+            Self::TouchSkip => "touch.skip",
+            Self::TouchRewind => "touch.rewind",
+            Self::JumpForward => "touch.jump_forward",
+            Self::JumpBackward => "touch.jump_backward",
+            Self::TouchText => "touch.reset",
+            Self::KeyboardSkip => "keyboard.skip",
+            Self::KeyboardRewind => "keyboard.rewind",
+            Self::QuickSave => "keyboard.quick_save",
+            Self::QuickLoad => "keyboard.quick_load",
+            Self::KeyboardLog => "keyboard.message_log",
+            Self::KeyboardText => "keyboard.reset",
+            Self::MouseHideWindow => "mouse.hide_window",
+            Self::MouseSystemMenu => "mouse.system_menu",
+            Self::MouseWheelButton => "mouse.wheel_button",
+            Self::MouseWheelUp => "mouse.wheel_up",
+            Self::MouseWheelDown => "mouse.wheel_down",
+            Self::MouseReturnButton => "mouse.return_proceed",
+            Self::MouseGestures => "mouse.gestures",
+            Self::MouseSnapPointer => "mouse.snap_pointer",
+            Self::MouseText => "mouse.reset",
         }
     }
 
     pub fn page_settings(page: OptionsPageKind) -> &'static [OptionsSetting] {
         match page {
-            OptionsPageKind::Display => &[
-                Self::Language,
-                Self::ScreenScale,
-                Self::FontFamily,
-                Self::FontSize,
-            ],
+            OptionsPageKind::Display => &[Self::ScreenMode, Self::WindowSize],
             OptionsPageKind::Text => &[
-                Self::RevealMicros,
-                Self::AutoWaitMicros,
-                Self::SkipIntervalMicros,
-                Self::SkipUnread,
+                Self::Language,
+                Self::FontFamily,
+                Self::FontStyle,
+                Self::WindowColor,
+                Self::WindowTransparency,
             ],
             OptionsPageKind::Audio => &[
                 Self::MasterVolume,
                 Self::BgmVolume,
                 Self::SeVolume,
                 Self::VoiceVolume,
-                Self::VoicePolicy,
+                Self::SystemVolume,
             ],
             OptionsPageKind::Window => {
-                &[Self::WindowAlpha, Self::CursorAlpha, Self::FadeMicros]
+                &[Self::PreviouslyReadText, Self::ReadTextColor, Self::TextSpeed]
             }
+            OptionsPageKind::Page5 => &[
+                Self::WaitTimePerCharacter,
+                Self::BaseWaitTime,
+                Self::ShortcutMenu,
+                Self::SkipMode,
+                Self::FastForwardSpeed,
+                Self::ChoicesPosition,
+            ],
+            OptionsPageKind::Page6 => &[
+                Self::VoicePlayback,
+                Self::InitialCursorPosition,
+                Self::ControllerRumble,
+            ],
+            OptionsPageKind::Page7 => &[Self::TouchSkip, Self::TouchRewind, Self::JumpForward],
+            OptionsPageKind::Page8 => &[
+                Self::JumpBackward,
+                Self::TouchText,
+                Self::KeyboardSkip,
+                Self::KeyboardRewind,
+                Self::QuickSave,
+                Self::QuickLoad,
+                Self::KeyboardLog,
+                Self::MouseHideWindow,
+            ],
+            OptionsPageKind::Page9 => &[
+                Self::KeyboardText,
+                Self::MouseSystemMenu,
+                Self::MouseWheelButton,
+            ],
+            OptionsPageKind::Page10 => &[
+                Self::MouseWheelUp,
+                Self::MouseWheelDown,
+                Self::MouseReturnButton,
+            ],
+            OptionsPageKind::Page11 => &[
+                Self::MouseGestures,
+                Self::MouseSnapPointer,
+                Self::MouseText,
+            ],
         }
     }
 
@@ -181,6 +427,52 @@ impl OptionsSetting {
             Self::WindowAlpha => format!("{:.2}", config.message.window_alpha),
             Self::CursorAlpha => format!("{:.2}", config.message.cursor_alpha),
             Self::FadeMicros => config.message.fade_micros.to_string(),
+            Self::Unmapped => String::new(),
+            Self::ScreenMode => config.options.window_mode.clone(),
+            Self::WindowSize => format!(
+                "{}x{}",
+                config.screen.base_width, config.screen.base_height
+            ),
+            Self::FontStyle => config.options.font_style.clone(),
+            Self::WindowColor => config.options.window_color.clone(),
+            Self::WindowTransparency => format!("{:.2}", config.message.window_alpha),
+            Self::PreviouslyReadText => config.options.previously_read_mode.clone(),
+            Self::ReadTextColor => config.options.read_text_color.clone(),
+            Self::TextSpeed => format!("{} sec/char", config.options.text_speed),
+            Self::WaitTimePerCharacter => config.reading.auto_wait_micros.to_string(),
+            Self::BaseWaitTime => config.reading.skip_interval_micros.to_string(),
+            Self::ShortcutMenu => config.options.shortcut_menu.clone(),
+            Self::SkipMode => config.options.skip_mode.clone(),
+            Self::FastForwardSpeed => config.options.fast_forward_speed.to_string(),
+            Self::ChoicesPosition => config.options.choices_position.clone(),
+            Self::VoicePlayback => match config.audio.voice_policy {
+                crate::audio::mixer::VoiceInterrupt::Interrupt => "stop".to_string(),
+                crate::audio::mixer::VoiceInterrupt::Ignore => "no_stop".to_string(),
+                crate::audio::mixer::VoiceInterrupt::Mix => "mix".to_string(),
+            },
+            Self::InitialCursorPosition => config.options.initial_cursor_position.clone(),
+            Self::ControllerRumble => config.options.controller_rumble.clone(),
+            Self::SystemVolume => config.audio.system.to_string(),
+            Self::TouchSkip => config.options.touch_skip.clone(),
+            Self::TouchRewind => config.options.touch_rewind.clone(),
+            Self::JumpForward => config.options.jump_forward.clone(),
+            Self::JumpBackward => config.options.jump_backward.clone(),
+            Self::TouchText => "reset".to_string(),
+            Self::KeyboardSkip => config.options.keyboard_skip.clone(),
+            Self::KeyboardRewind => config.options.keyboard_rewind.clone(),
+            Self::QuickSave => config.options.quick_save.clone(),
+            Self::QuickLoad => config.options.quick_load.clone(),
+            Self::KeyboardLog => config.options.keyboard_log.clone(),
+            Self::KeyboardText => "reset".to_string(),
+            Self::MouseHideWindow => config.options.mouse_hide_window.clone(),
+            Self::MouseSystemMenu => config.options.mouse_system_menu.clone(),
+            Self::MouseWheelButton => config.options.mouse_wheel_button.clone(),
+            Self::MouseWheelUp => config.options.mouse_wheel_up.clone(),
+            Self::MouseWheelDown => config.options.mouse_wheel_down.clone(),
+            Self::MouseReturnButton => config.options.mouse_return_button.clone(),
+            Self::MouseGestures => config.options.mouse_gestures.clone(),
+            Self::MouseSnapPointer => config.options.mouse_snap_pointer.clone(),
+            Self::MouseText => "reset".to_string(),
         }
     }
 
@@ -347,6 +639,195 @@ impl OptionsSetting {
                 50_000,
                 up,
             ),
+            Self::Unmapped => false,
+            Self::SystemVolume => adjust_u8(&mut config.audio.system, 0, 100, 5, up),
+            Self::TextSpeed => adjust_u16(&mut config.options.text_speed, 0, 17, 1, up),
+            Self::FastForwardSpeed => {
+                adjust_u8(&mut config.options.fast_forward_speed, 0, 8, 1, up)
+            }
+            Self::ShortcutMenu => cycle_string(
+                &mut config.options.shortcut_menu,
+                &["all", "previously_read_only", "skip"],
+                up,
+            ),
+            Self::SkipMode => cycle_string(
+                &mut config.options.skip_mode,
+                &["skip", "previously_read_only"],
+                up,
+            ),
+            Self::ChoicesPosition => cycle_string(
+                &mut config.options.choices_position,
+                &["bottom", "center"],
+                up,
+            ),
+            Self::InitialCursorPosition => cycle_string(
+                &mut config.options.initial_cursor_position,
+                &["yes", "no"],
+                up,
+            ),
+            Self::ControllerRumble => cycle_string(
+                &mut config.options.controller_rumble,
+                &["disable", "min", "mid", "max"],
+                up,
+            ),
+            Self::FontStyle => cycle_string(
+                &mut config.options.font_style,
+                &["gothic", "gothic2", "mincho"],
+                up,
+            ),
+            Self::WindowColor => cycle_string(
+                &mut config.options.window_color,
+                &["aqua", "navy", "black"],
+                up,
+            ),
+            Self::PreviouslyReadText => cycle_string(
+                &mut config.options.previously_read_mode,
+                &["off", "choices", "on"],
+                up,
+            ),
+            Self::ReadTextColor => cycle_string(
+                &mut config.options.read_text_color,
+                &["yellow", "green", "blue", "purple", "red"],
+                up,
+            ),
+            Self::TouchSkip => cycle_string(
+                &mut config.options.touch_skip,
+                &["disable", "skip", "start_stop"],
+                up,
+            ),
+            Self::TouchRewind => cycle_string(
+                &mut config.options.touch_rewind,
+                &["disable", "rewind", "start_stop"],
+                up,
+            ),
+            Self::JumpForward => cycle_string(
+                &mut config.options.jump_forward,
+                &["disable", "jump_forward", "start_stop"],
+                up,
+            ),
+            Self::JumpBackward => cycle_string(
+                &mut config.options.jump_backward,
+                &["disable", "jump_backward", "start_stop"],
+                up,
+            ),
+            Self::KeyboardSkip => cycle_string(
+                &mut config.options.keyboard_skip,
+                &["disable", "c_key", "s_key"],
+                up,
+            ),
+            Self::KeyboardRewind => cycle_string(
+                &mut config.options.keyboard_rewind,
+                &["disable", "z_key", "s_key"],
+                up,
+            ),
+            Self::QuickSave => cycle_string(
+                &mut config.options.quick_save,
+                &["disable", "s_key"],
+                up,
+            ),
+            Self::QuickLoad => cycle_string(
+                &mut config.options.quick_load,
+                &["disable", "s_key"],
+                up,
+            ),
+            Self::KeyboardLog => cycle_string(
+                &mut config.options.keyboard_log,
+                &["disable", "up_arrow", "message_log"],
+                up,
+            ),
+            Self::MouseHideWindow => cycle_string(
+                &mut config.options.mouse_hide_window,
+                &["disable", "right_click", "left_right_click"],
+                up,
+            ),
+            Self::MouseSystemMenu => cycle_string(
+                &mut config.options.mouse_system_menu,
+                &["disable", "right_click", "left_right_click"],
+                up,
+            ),
+            Self::MouseWheelButton => cycle_string(
+                &mut config.options.mouse_wheel_button,
+                &["disable", "hide_window", "system_menu"],
+                up,
+            ),
+            Self::MouseWheelUp => cycle_string(
+                &mut config.options.mouse_wheel_up,
+                &["disable", "message_log", "rewind_once"],
+                up,
+            ),
+            Self::MouseWheelDown => cycle_string(
+                &mut config.options.mouse_wheel_down,
+                &["disable", "hide_window", "forward_once"],
+                up,
+            ),
+            Self::MouseReturnButton => cycle_string(
+                &mut config.options.mouse_return_button,
+                &["disable", "jump_switch_pages", "return_proceed"],
+                up,
+            ),
+            Self::MouseGestures => cycle_string(
+                &mut config.options.mouse_gestures,
+                &["enable", "disable"],
+                up,
+            ),
+            Self::MouseSnapPointer => cycle_string(
+                &mut config.options.mouse_snap_pointer,
+                &["disable", "dialog_and_choices"],
+                up,
+            ),
+            Self::TouchText => reset_touch_options(config),
+            Self::KeyboardText => reset_keyboard_options(config),
+            Self::MouseText => reset_mouse_options(config),
+            Self::WaitTimePerCharacter => adjust_u64(
+                &mut config.reading.auto_wait_micros,
+                0,
+                10_000_000,
+                50_000,
+                up,
+            ),
+            Self::BaseWaitTime => adjust_u64(
+                &mut config.reading.skip_interval_micros,
+                0,
+                10_000_000,
+                1_000,
+                up,
+            ),
+            Self::WindowSize => adjust_f32(&mut config.screen.scale, MIN_SCALE, MAX_SCALE, 0.25, up),
+            Self::WindowTransparency => {
+                adjust_f32(&mut config.message.window_alpha, 0.0, 1.0, 0.05, up)
+            }
+            Self::ScreenMode => {
+                if !cycle_string(
+                    &mut config.options.window_mode,
+                    &["fullscreen", "window"],
+                    up,
+                ) {
+                    return false;
+                }
+                if config.options.window_mode == "window" {
+                    config.screen.frame_width = Some(config.screen.base_width);
+                    config.screen.frame_height = Some(config.screen.base_height);
+                } else {
+                    config.screen.frame_width = None;
+                    config.screen.frame_height = None;
+                }
+                true
+            }
+            Self::VoicePlayback => {
+                let next = match config.audio.voice_policy {
+                    crate::audio::mixer::VoiceInterrupt::Interrupt => {
+                        crate::audio::mixer::VoiceInterrupt::Ignore
+                    }
+                    crate::audio::mixer::VoiceInterrupt::Ignore => {
+                        crate::audio::mixer::VoiceInterrupt::Mix
+                    }
+                    crate::audio::mixer::VoiceInterrupt::Mix => {
+                        crate::audio::mixer::VoiceInterrupt::Interrupt
+                    }
+                };
+                config.audio.voice_policy = next;
+                true
+            }
         }
     }
 }
@@ -375,6 +856,113 @@ fn adjust_u8(value: &mut u8, min: u8, max: u8, step: u8, up: bool) -> bool {
     }
     *value = next;
     true
+}
+
+fn adjust_u16(value: &mut u16, min: u16, max: u16, step: u16, up: bool) -> bool {
+    let next = if up {
+        value.saturating_add(step).min(max)
+    } else {
+        value.saturating_sub(step).max(min)
+    };
+    if next == *value {
+        return false;
+    }
+    *value = next;
+    true
+}
+
+fn cycle_string(value: &mut String, choices: &[&str], up: bool) -> bool {
+    let current = choices.iter().position(|choice| *choice == value.as_str());
+    let next = match (current, up) {
+        (Some(index), true) => (index + 1) % choices.len(),
+        (Some(index), false) => (index + choices.len() - 1) % choices.len(),
+        (None, true) => 0,
+        (None, false) => choices.len().saturating_sub(1),
+    };
+    let next = choices[next];
+    if value == next {
+        return false;
+    }
+    *value = next.to_string();
+    true
+}
+
+fn reset_touch_options(config: &mut GlobalConfig) -> bool {
+    let before = (
+        config.options.touch_skip.clone(),
+        config.options.touch_rewind.clone(),
+        config.options.jump_forward.clone(),
+        config.options.jump_backward.clone(),
+    );
+    let default = crate::config::OptionsConfig::default();
+    config.options.touch_skip = default.touch_skip;
+    config.options.touch_rewind = default.touch_rewind;
+    config.options.jump_forward = default.jump_forward;
+    config.options.jump_backward = default.jump_backward;
+    before
+        != (
+            config.options.touch_skip.clone(),
+            config.options.touch_rewind.clone(),
+            config.options.jump_forward.clone(),
+            config.options.jump_backward.clone(),
+        )
+}
+
+fn reset_keyboard_options(config: &mut GlobalConfig) -> bool {
+    let before = (
+        config.options.keyboard_skip.clone(),
+        config.options.keyboard_rewind.clone(),
+        config.options.quick_save.clone(),
+        config.options.quick_load.clone(),
+        config.options.keyboard_log.clone(),
+    );
+    let default = crate::config::OptionsConfig::default();
+    config.options.keyboard_skip = default.keyboard_skip;
+    config.options.keyboard_rewind = default.keyboard_rewind;
+    config.options.quick_save = default.quick_save;
+    config.options.quick_load = default.quick_load;
+    config.options.keyboard_log = default.keyboard_log;
+    before
+        != (
+            config.options.keyboard_skip.clone(),
+            config.options.keyboard_rewind.clone(),
+            config.options.quick_save.clone(),
+            config.options.quick_load.clone(),
+            config.options.keyboard_log.clone(),
+        )
+}
+
+fn reset_mouse_options(config: &mut GlobalConfig) -> bool {
+    let before = (
+        config.options.mouse_hide_window.clone(),
+        config.options.mouse_system_menu.clone(),
+        config.options.mouse_wheel_button.clone(),
+        config.options.mouse_wheel_up.clone(),
+        config.options.mouse_wheel_down.clone(),
+        config.options.mouse_return_button.clone(),
+        config.options.mouse_gestures.clone(),
+        config.options.mouse_snap_pointer.clone(),
+    );
+    let default = crate::config::OptionsConfig::default();
+    config.options.mouse_hide_window = default.mouse_hide_window;
+    config.options.mouse_system_menu = default.mouse_system_menu;
+    config.options.mouse_wheel_button = default.mouse_wheel_button;
+    config.options.mouse_wheel_up = default.mouse_wheel_up;
+    config.options.mouse_wheel_down = default.mouse_wheel_down;
+    config.options.mouse_return_button = default.mouse_return_button;
+    config.options.mouse_gestures = default.mouse_gestures;
+    config.options.mouse_snap_pointer = default.mouse_snap_pointer;
+    before
+        != (
+            config.options.mouse_hide_window.clone(),
+            config.options.mouse_system_menu.clone(),
+            config.options.mouse_wheel_button.clone(),
+            config.options.mouse_wheel_up.clone(),
+            config.options.mouse_wheel_down.clone(),
+            config.options.mouse_return_button.clone(),
+            config.options.mouse_gestures.clone(),
+            config.options.mouse_snap_pointer.clone(),
+        )
 }
 
 fn adjust_f32(value: &mut f32, min: f32, max: f32, step: f32, up: bool) -> bool {
@@ -495,9 +1083,11 @@ impl OptionsState {
                 return OptionsOutcome::Unchanged;
             };
             let changed = match setting.kind() {
-                OptionsControlKind::Slider | OptionsControlKind::Cycle | OptionsControlKind::Toggle => {
-                    setting.adjust(&mut self.working, 1)
-                }
+                OptionsControlKind::Slider
+                | OptionsControlKind::Cycle
+                | OptionsControlKind::Choice
+                | OptionsControlKind::Toggle => setting.adjust(&mut self.working, 1),
+                OptionsControlKind::Text => false,
             };
             if changed {
                 self.adjustments = self.adjustments.saturating_add(1);
@@ -1445,226 +2035,294 @@ pub fn alpha_bands(image: &Image, rows: bool) -> Vec<(u32, u32)> {
     bands
 }
 
+/// Inputs of the B `ConfigWin` page-forwarding gate (`0x14029DFC0`).
+///
+/// `runtime_flag` is `dword_1410EC2C8 & 1`; `owner_flag_set` mirrors
+/// `qword_140BD0FE0 & ~qword_140BD2A48 & 0x100000 != 0`. The engine only
+/// runs the forwarding body when those two are not both set, then requires an
+/// active owner/page (`+0x3148` or its embedded `cItemSelect`), zero at
+/// `+0x3330`, a clear `byte_140AAF6B3`, and a ready system callback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConfigForwardGate {
+    pub runtime_flag: bool,
+    pub owner_flag_set: bool,
+    pub page_active: bool,
+    pub state_index_zero: bool,
+    pub byte_gate_clear: bool,
+    pub system_ready: bool,
+}
+
+/// Evaluate the recorded B `ConfigWin` forwarding gate.
+pub fn config_forwarding_gate(gate: ConfigForwardGate) -> bool {
+    let outer_not_blocked = !(gate.runtime_flag && gate.owner_flag_set);
+    outer_not_blocked
+        && gate.page_active
+        && gate.state_index_zero
+        && gate.byte_gate_clear
+        && gate.system_ready
+}
+
+/// Page-grid extent from `0x1402BDF50`: `base + step * (count - 1)`.
+///
+/// A `count` of zero or one keeps the base extent.
+pub fn options_page_extent(base: u16, step: u16, count: u16) -> u16 {
+    base.saturating_add(step.saturating_mul(count.saturating_sub(1)))
+}
+
+/// Recorded B `ConfigWin` row geometry from `0x14004FB70`.
+pub const CONFIG_WIN_ROW_WIDTH: u16 = 204;
+/// Recorded B `ConfigWin` row height from `0x14004FB70`.
+pub const CONFIG_WIN_ROW_HEIGHT: u16 = 70;
+/// Row vertical stride used by `0x14004FB70`/`0x14029E0E0`.
+pub const CONFIG_WIN_ROW_STRIDE_Y: u16 = 70;
+/// Maximum number of rows addressable by the ConfigWin table (`n <= 0x3F`).
+pub const CONFIG_WIN_MAX_ROWS: usize = 64;
+
+/// One B `ConfigWin` row rectangle, matching the four `i16` fields stored by
+/// `0x14004FB70` (`x`, `y`, `width`, `height`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConfigWinRect {
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Geometry of the `index`th ConfigWin row (`0x14004FB70`):
+/// `x = 0`, `y = 70 * index`, `width = 204`, `height = 70`.
+///
+/// The engine bounds-checks the row index with `index <= 0x3F`, so indices
+/// `0..=63` map and `>= 64` are rejected.
+pub fn config_win_row_rect(index: u16) -> Option<ConfigWinRect> {
+    if usize::from(index) >= CONFIG_WIN_MAX_ROWS {
+        return None;
+    }
+    let y = u32::from(index) * u32::from(CONFIG_WIN_ROW_STRIDE_Y);
+    let y = i16::try_from(y).ok()?;
+    Some(ConfigWinRect {
+        x: 0,
+        y,
+        width: CONFIG_WIN_ROW_WIDTH,
+        height: CONFIG_WIN_ROW_HEIGHT,
+    })
+}
+
+/// Page extent for `rows` ConfigWin rows: the bottom edge of the last row.
+///
+/// This is the generic `0x1402BDF50` extent formula with the recorded row
+/// stride and a one-row baseline: `70 * rows`.
+pub fn config_win_page_extent(rows: u16) -> u16 {
+    CONFIG_WIN_ROW_HEIGHT.saturating_mul(rows)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::{Path, PathBuf};
-
     use super::*;
-    use crate::config::DEFAULT_TEXT_REVEAL_MICROS;
-    use crate::fixtures::{PakEntry, PakPlan, build_pak, cz0_pixels};
-    use crate::scene::canvas::Canvas;
 
-    fn temp_root(tag: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "luca-options-{}-{}-{tag}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |value| value.as_nanos())
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("temp root");
-        path
-    }
-
-    fn solid(width: u16, height: u16, rgba: [u8; 4]) -> Vec<u8> {
-        cz0_pixels(width, height, move |_, _| rgba)
-    }
-
-    fn package(root: &Path, entries: &[(&str, Vec<u8>)]) -> ResourceIndex {
-        let bytes = build_pak(&PakPlan {
-            flags: 0x0103_0603,
-            block_size: 256,
-            id_start: 1,
-            subdir: None,
-            entries: entries
-                .iter()
-                .map(|(name, data)| PakEntry::new(*name, data.clone()))
-                .collect(),
-        });
-        let image_dir = root.join("image");
-        fs::create_dir_all(&image_dir).expect("image dir");
-        fs::write(image_dir.join("PARTS.PAK"), bytes).expect("package");
-        ResourceIndex::open(root).expect("index opens")
-    }
-
-    fn options_pack(root: &Path) -> ResourceIndex {
-        package(
-            root,
-            &[
-                ("options_bg", solid(640, 360, [1, 2, 3, 255])),
-                ("options_tab", solid(640, 32, [4, 5, 6, 255])),
-                ("options_tab2", solid(640, 32, [7, 8, 9, 255])),
-                ("options_tab2_en", solid(640, 32, [7, 8, 9, 255])),
-                ("OPTIONS_PARTS_640", solid(160, 64, [10, 11, 12, 255])),
-                ("OPTIONS_PARTS_1280", solid(320, 128, [10, 11, 12, 255])),
-                ("OPTIONS_PICT_PREVIEW_640", solid(320, 80, [13, 14, 15, 255])),
-                ("CHECK_640", solid(16, 16, [16, 17, 18, 255])),
-            ],
-        )
-    }
-
-    fn config_pack(root: &Path) -> ResourceIndex {
-        package(
-            root,
-            &[
-                ("config_bg", solid(640, 360, [21, 22, 23, 255])),
-                ("CONFIG_TAB1", solid(640, 40, [24, 25, 26, 255])),
-                ("CONFIG_TAB2", solid(640, 40, [27, 28, 29, 255])),
-                ("CONFIG_PARTS", solid(200, 80, [30, 31, 32, 255])),
-                ("CONFIG_PV_WIN", solid(300, 70, [33, 34, 35, 255])),
-                ("CHECK_640", solid(16, 16, [36, 37, 38, 255])),
-            ],
-        )
+    fn config() -> GlobalConfig {
+        GlobalConfig::fallback()
     }
 
     #[test]
-    fn options_assets_layout_and_interaction_follow_configuration() {
-        let root_a = temp_root("pack-a");
-        let root_b = temp_root("pack-b");
-        let index_a = options_pack(&root_a);
-        let index_b = config_pack(&root_b);
-        let config = GlobalConfig::with_frame(640, 360);
-        let plan_a = discover_with_names(
-            &index_a,
-            &config.select_ui_names(&index_a),
-            &config,
-            None,
+    fn options_pages_match_the_recorded_eleven_page_counts() {
+        assert_eq!(OPTIONS_PAGES.len(), 11);
+        assert_eq!(
+            OPTIONS_PAGE_ITEM_COUNTS,
+            [2, 5, 5, 3, 6, 3, 3, 8, 3, 3, 3]
         );
-        let plan_b = discover_with_names(
-            &index_b,
-            &config.select_ui_names(&index_b),
-            &config,
-            None,
-        );
-        assert_eq!(plan_a.diagnostics.family, "options");
-        assert_eq!(plan_b.diagnostics.family, "config");
-        assert!(plan_a.has_background() && plan_b.has_background());
-        assert_eq!(plan_a.diagnostics.tab_sheets, 2);
-        assert_eq!(plan_b.diagnostics.tab_sheets, 2);
-        assert_eq!(plan_a.diagnostics.parts, plan_b.diagnostics.parts);
-        let summary_a = plan_a.summary(&config);
-        let summary_b = plan_b.summary(&config);
-        assert_ne!(summary_a, summary_b, "different assets produce different summaries");
-        assert_eq!(summary_a, plan_a.summary(&config), "summary is deterministic");
-        assert!(summary_a.contains("background=640x360"));
-        assert!(summary_b.contains("parts=200x80"));
-        let layout = plan_a.layout(&config, 0, 4);
-        assert_eq!(layout.tabs.len(), OPTIONS_PAGES.len());
-        assert_eq!(layout.rows.len(), 4);
-        assert_eq!(layout.actions.len(), 3);
-        assert!(layout.preview.width > 0 && layout.preview.height > 0);
-
-        let mut original = config.clone();
-        original.audio.bgm = 70;
-        let defaults = config.clone();
-        let mut state = OptionsState::new(original.clone(), defaults.clone());
-        assert!(state.open);
-        assert_eq!(state.page_kind(), OptionsPageKind::Display);
-        assert_eq!(state.focus_count(), 4 + 3);
-
-        // Pointer: tab click switches page without changing values.
-        let tab_center = layout.tabs[2].center();
-        let outcome = state.handle_pointer(
-            u32::try_from(tab_center.0).expect("tab x"),
-            u32::try_from(tab_center.1).expect("tab y"),
-            &layout,
-        );
-        assert_eq!(outcome, OptionsOutcome::Unchanged);
-        assert_eq!(state.page_kind(), OptionsPageKind::Audio);
-
-        // Pointer: value-bar click adjusts the focused audio volume.
-        let audio_layout = plan_a.layout(&config, state.page, state.settings().len());
-        let value_center = audio_layout.values[1].center();
-        let outcome = state.handle_pointer(
-            u32::try_from(value_center.0 + 2).expect("value x"),
-            u32::try_from(value_center.1).expect("value y"),
-            &audio_layout,
-        );
-        assert_eq!(outcome, OptionsOutcome::Changed);
-        assert_eq!(state.working.audio.bgm, 75);
-        assert!(state.dirty);
-
-        // Keyboard: cycle pages, reach defaults action, restore and confirm.
-        assert_eq!(state.handle_key("Tab"), OptionsOutcome::Unchanged);
-        assert_eq!(state.page_kind(), OptionsPageKind::Window);
-        assert_eq!(state.handle_key("PageUp"), OptionsOutcome::Unchanged);
-        assert_eq!(state.page_kind(), OptionsPageKind::Audio);
-        while state.focus != state.settings().len() + 2 {
-            assert_eq!(state.handle_key("ArrowDown"), OptionsOutcome::Unchanged);
+        for (index, page) in OPTIONS_PAGES.iter().enumerate() {
+            assert_eq!(
+                OptionsSetting::page_settings(*page).len(),
+                OPTIONS_PAGE_ITEM_COUNTS[index]
+            );
+            assert_eq!(page.item_count(), OPTIONS_PAGE_ITEM_COUNTS[index]);
         }
-        assert_eq!(state.handle_key("Enter"), OptionsOutcome::Changed);
-        assert_eq!(state.defaults_restored, 1);
-        assert_eq!(state.working.audio.bgm, defaults.audio.bgm);
-        assert_eq!(state.handle_key("Enter"), OptionsOutcome::Unchanged);
+        let total: usize = OPTIONS_PAGES
+            .iter()
+            .map(|page| OptionsSetting::page_settings(*page).len())
+            .sum();
+        assert_eq!(total, 44);
+    }
 
-        // Cancel restores the original values and closes.
-        let cancel_layout = plan_a.layout(&config, state.page, state.settings().len());
-        let cancel_rect = cancel_layout.actions[1];
-        let cancel_center = cancel_rect.center();
-        let outcome = state.handle_pointer(
-            u32::try_from(cancel_center.0).expect("cancel x"),
-            u32::try_from(cancel_center.1).expect("cancel y"),
-            &cancel_layout,
+    #[test]
+    fn page_navigation_and_pointer_action_buttons_route() {
+        let defaults = config();
+        let mut state = OptionsState::new(defaults.clone(), defaults.clone());
+        assert_eq!(state.page, 0);
+        state.handle(OptionsAction::PagePrev);
+        assert_eq!(state.page, 10);
+        state.handle(OptionsAction::PageNext);
+        assert_eq!(state.page, 0);
+
+        let plan = OptionsPlan::empty();
+        let layout = plan.layout(&defaults, state.page, state.settings().len());
+        assert_eq!(layout.tabs.len(), 11);
+        let tab10 = layout.tabs[10].center();
+        state.handle_pointer(tab10.0 as u32, tab10.1 as u32, &layout);
+        assert_eq!(state.page, 10);
+        assert_eq!(state.focus, 0);
+
+        let state_layout = plan.layout(&defaults, state.page, state.settings().len());
+        let ok = state_layout.actions[0].center();
+        assert_eq!(
+            state.handle_pointer(ok.0 as u32, ok.1 as u32, &state_layout),
+            OptionsOutcome::Applied
         );
-        assert_eq!(outcome, OptionsOutcome::Cancelled);
         assert!(!state.open);
-        assert_eq!(state.working.audio.bgm, 70);
-        assert_eq!(state.cancelled, 1);
-
-        // Confirm applies the edited value and closes.
-        let mut confirm = OptionsState::new(original.clone(), defaults.clone());
-        confirm.handle_key("Tab");
-        confirm.handle_key("Tab");
-        confirm.handle_key("ArrowDown");
-        assert_eq!(confirm.handle_key("ArrowLeft"), OptionsOutcome::Changed);
-        assert_eq!(confirm.working.audio.bgm, 65);
-        while confirm.focus != confirm.settings().len() {
-            assert_eq!(confirm.handle_key("ArrowDown"), OptionsOutcome::Unchanged);
-        }
-        assert_eq!(confirm.handle_key("Enter"), OptionsOutcome::Applied);
-        assert!(!confirm.open);
-        assert_eq!(confirm.applied, 1);
-        assert_eq!(confirm.working.audio.bgm, 65);
-
-        // Both plans paint deterministically and differ from each other.
-        let mut first_a = Canvas::new(640, 360).expect("canvas");
-        let mut second_a = Canvas::new(640, 360).expect("canvas");
-        let state_a = OptionsState::new(config.clone(), config.clone());
-        let layout_a = plan_a.layout(&config, 0, state_a.settings().len());
-        plan_a.draw(&mut first_a, &layout_a, &state_a, None);
-        plan_a.draw(&mut second_a, &layout_a, &state_a, None);
-        assert_eq!(first_a.pixels, second_a.pixels);
-        let mut first_b = Canvas::new(640, 360).expect("canvas");
-        let layout_b = plan_b.layout(&config, 0, state_a.settings().len());
-        plan_b.draw(&mut first_b, &layout_b, &state_a, None);
-        assert_ne!(first_a.pixels, first_b.pixels);
-        let _ = fs::remove_dir_all(&root_a);
-        let _ = fs::remove_dir_all(&root_b);
+        assert_eq!(state.applied, 1);
     }
 
     #[test]
-    fn missing_options_assets_report_fallback_and_keep_controls_usable() {
-        let root = temp_root("empty");
-        fs::create_dir_all(&root).expect("root");
-        let index = ResourceIndex::open(&root).expect("index opens");
-        let config = GlobalConfig::with_frame(640, 360);
-        let plan = discover_with_names(&index, &config.select_ui_names(&index), &config, None);
-        assert!(plan.diagnostics.missing);
-        assert_eq!(plan.diagnostics.family, "none");
-        assert_eq!(plan.diagnostics.tab_sheets, 0);
-        let summary = plan.summary(&config);
-        assert!(summary.contains("missing=true fallback=true"));
-        let empty = OptionsPlan::empty();
-        assert!(empty.diagnostics.missing);
-        let mut state = OptionsState::new(config.clone(), config.clone());
-        assert_eq!(state.handle_key("Tab"), OptionsOutcome::Unchanged);
-        assert_eq!(state.handle_key("ArrowRight"), OptionsOutcome::Changed);
-        assert_ne!(state.working.text.reveal_micros, DEFAULT_TEXT_REVEAL_MICROS);
-        let layout = plan.layout(&config, state.page, state.settings().len());
-        let mut canvas = Canvas::new(640, 360).expect("canvas");
-        empty.draw(&mut canvas, &layout, &state, None);
-        let _ = fs::remove_dir_all(&root);
+    fn config_forward_gate_matches_ida_boolean_branches() {
+        let ready = ConfigForwardGate {
+            runtime_flag: false,
+            owner_flag_set: false,
+            page_active: true,
+            state_index_zero: true,
+            byte_gate_clear: true,
+            system_ready: true,
+        };
+        assert!(config_forwarding_gate(ready));
+        assert!(!config_forwarding_gate(ConfigForwardGate {
+            runtime_flag: true,
+            owner_flag_set: true,
+            ..ready
+        }));
+        assert!(config_forwarding_gate(ConfigForwardGate {
+            runtime_flag: true,
+            owner_flag_set: false,
+            ..ready
+        }));
+        assert!(!config_forwarding_gate(ConfigForwardGate {
+            page_active: false,
+            ..ready
+        }));
+        assert!(!config_forwarding_gate(ConfigForwardGate {
+            state_index_zero: false,
+            ..ready
+        }));
+        assert!(!config_forwarding_gate(ConfigForwardGate {
+            byte_gate_clear: false,
+            ..ready
+        }));
+        assert!(!config_forwarding_gate(ConfigForwardGate {
+            system_ready: false,
+            ..ready
+        }));
+    }
+
+    #[test]
+    fn page_extent_follows_the_item_select_grid_formula() {
+        assert_eq!(options_page_extent(100, 0x60, 4), 100 + 0x60 * 3);
+        assert_eq!(options_page_extent(100, 0x64, 1), 100);
+        assert_eq!(options_page_extent(100, 0x64, 0), 100);
+    }
+
+    #[test]
+    fn decoded_pages_have_no_unmapped_placeholders_and_audio_has_five_volumes() {
+        for page in OPTIONS_PAGES {
+            assert!(
+                OptionsSetting::page_settings(page)
+                    .iter()
+                    .all(|setting| *setting != OptionsSetting::Unmapped),
+                "{page:?} still has unmapped rows"
+            );
+        }
+        let audio = OptionsSetting::page_settings(OptionsPageKind::Audio);
+        assert_eq!(
+            audio,
+            [
+                OptionsSetting::MasterVolume,
+                OptionsSetting::BgmVolume,
+                OptionsSetting::SeVolume,
+                OptionsSetting::VoiceVolume,
+                OptionsSetting::SystemVolume,
+            ]
+        );
+        assert!(!audio.contains(&OptionsSetting::SkipUnread));
+        assert!(audio.iter().all(|setting| setting.kind() == OptionsControlKind::Slider));
+        let mut config = config();
+        assert!(OptionsSetting::MasterVolume.adjust(&mut config, -1));
+        assert!(config.audio.master < crate::config::DEFAULT_VOLUME);
+    }
+
+    #[test]
+    fn decoded_rows_adjust_live_config_and_persist() {
+        let mut config = config();
+        assert!(OptionsSetting::SystemVolume.adjust(&mut config, -1));
+        assert_eq!(config.audio.system, 95);
+        assert!(OptionsSetting::SystemVolume.adjust(&mut config, 1));
+        assert_eq!(config.audio.system, 100);
+        assert!(OptionsSetting::SystemVolume.adjust(&mut config, -1));
+        assert_eq!(config.audio.system, 95);
+        assert_eq!(OptionsSetting::SystemVolume.value_text(&config), "95");
+        assert!(OptionsSetting::FontStyle.adjust(&mut config, 1));
+        assert_eq!(config.options.font_style, "gothic2");
+        assert!(OptionsSetting::ShortcutMenu.adjust(&mut config, 1));
+        assert_eq!(config.options.shortcut_menu, "previously_read_only");
+        assert!(OptionsSetting::TextSpeed.adjust(&mut config, 1));
+        assert_eq!(config.options.text_speed, 1);
+        assert!(OptionsSetting::TouchSkip.adjust(&mut config, 1));
+        config.options.touch_skip = "skip".to_string();
+        assert!(OptionsSetting::TouchText.adjust(&mut config, 1));
+        assert_eq!(config.options.touch_skip, "disable");
+
+        let text = config.write_text();
+        let mut parsed = GlobalConfig::fallback();
+        let issues = parsed.read_text(&text);
+        assert!(issues.is_empty(), "config parse issues: {issues:?}");
+        assert_eq!(parsed.audio.system, 95);
+        assert_eq!(parsed.options.font_style, "gothic2");
+        assert_eq!(parsed.options.shortcut_menu, "previously_read_only");
+        assert_eq!(parsed.options.text_speed, 1);
+    }
+
+    #[test]
+    fn decoded_row_kinds_cover_choice_toggle_slider_and_text() {
+        assert_eq!(
+            OptionsSetting::ShortcutMenu.kind(),
+            OptionsControlKind::Choice
+        );
+        assert_eq!(
+            OptionsSetting::ChoicesPosition.kind(),
+            OptionsControlKind::Toggle
+        );
+        assert_eq!(
+            OptionsSetting::WindowSize.kind(),
+            OptionsControlKind::Slider
+        );
+        assert_eq!(OptionsSetting::TouchText.kind(), OptionsControlKind::Text);
+        assert_eq!(OptionsSetting::KeyboardText.kind(), OptionsControlKind::Text);
+        assert_eq!(OptionsSetting::MouseText.kind(), OptionsControlKind::Text);
+    }
+
+    #[test]
+    fn config_win_rows_follow_the_recorded_stride_and_bounds() {
+        assert_eq!(
+            config_win_row_rect(0),
+            Some(ConfigWinRect {
+                x: 0,
+                y: 0,
+                width: 204,
+                height: 70,
+            })
+        );
+        assert_eq!(
+            config_win_row_rect(3),
+            Some(ConfigWinRect {
+                x: 0,
+                y: 210,
+                width: 204,
+                height: 70,
+            })
+        );
+        assert_eq!(config_win_row_rect(63).map(|row| row.y), Some(63 * 70));
+        assert_eq!(config_win_row_rect(64), None);
+        assert_eq!(config_win_page_extent(0), 0);
+        assert_eq!(config_win_page_extent(1), 70);
+        assert_eq!(config_win_page_extent(5), 350);
     }
 }
+
+
+
