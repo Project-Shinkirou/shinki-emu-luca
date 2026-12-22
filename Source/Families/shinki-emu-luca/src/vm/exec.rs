@@ -44,6 +44,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::error::LucaError;
+use crate::oracle::behavior_trace::TraceSink;
 use crate::profile::MovieSource;
 use crate::scene;
 use crate::script::opcode::Sem;
@@ -245,6 +246,7 @@ pub struct Vm {
     task_blocking: bool,
     /// Latest `TASK` operand framed for the host scheduler.
     pending_task: Option<crate::task::TaskRequest>,
+    behavior_trace: Option<TraceSink>,
 }
 
 impl Vm {
@@ -278,7 +280,13 @@ impl Vm {
             host_blocking: false,
             task_blocking: false,
             pending_task: None,
+            behavior_trace: None,
         }
+    }
+
+    /// Attach an optional behavior trace sink for scene operation events.
+    pub fn set_trace_sink(&mut self, trace: Option<TraceSink>) {
+        self.behavior_trace = trace;
     }
 
     /// Use the given engine profile for opcode and operand interpretation.
@@ -948,6 +956,7 @@ impl Vm {
             wait_scan,
             host_blocking,
             pending_task,
+            behavior_trace,
             ..
         } = self;
         let active = active
@@ -967,6 +976,22 @@ impl Vm {
         });
 
         let script_slot = u16::try_from(active.slot).unwrap_or(0);
+        if let Some(trace_sink) = behavior_trace.as_ref() {
+            trace_sink.emit(
+                "vm_step",
+                None,
+                None,
+                serde_json::json!({
+                    "phase": "exec",
+                    "script": active.id,
+                    "script_slot": script_slot,
+                    "script_offset": instruction.pos,
+                    "opcode": instruction.opcode,
+                    "wait_state": wait_scan.wait_state,
+                    "wait_flag": wait_scan.wait_flag,
+                }),
+            );
+        }
         match state.apply_with_script_slot(instruction, profile, script_slot)? {
             Applied::Handled => return Ok(Outcome::Advance),
             Applied::Unrecorded(reason) => {
@@ -1012,6 +1037,19 @@ impl Vm {
                 return Ok(Outcome::Advance);
             }
             scene::Decoded::Applied => {
+                if let Some(trace) = behavior_trace.as_ref() {
+                    trace.emit(
+                        "scene_op",
+                        None,
+                        None,
+                        serde_json::json!({
+                            "script": active.id,
+                            "pos": instruction.pos,
+                            "opcode": instruction.opcode,
+                            "script_slot": script_slot,
+                        }),
+                    );
+                }
                 // `INIT` also emits its control event through the flag layer.
                 // The second recorded variant's empty-body INIT is a recorded
                 // no-op, so it must not reach the flag layer's two-byte check.

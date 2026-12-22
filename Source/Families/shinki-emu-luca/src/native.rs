@@ -245,14 +245,20 @@ fn build_descriptor() -> abi::Descriptor {
         family_id: leak_bytes(&descriptor.family_id),
         plugin_id: leak_bytes(&descriptor.plugin_id),
         version: leak_bytes(&descriptor.version),
-        capabilities: abi::CAP_CPU_SURFACE,
+        capabilities: abi::CAP_CPU_SURFACE | abi::CAP_RENDER_EXTENT,
         formats: formats.as_ptr(),
         format_count: formats.len(),
         configuration: configuration.as_ptr(),
         configuration_count: configuration.len(),
         display_name: abi::Bytes::from_static(b"LUCA System"),
         family_name: abi::Bytes::from_static(b"LUCA System"),
-        render: abi::RenderExtentSupport::default(),
+        render: abi::RenderExtentSupport {
+            min: abi::Extent { width: 320, height: 180 },
+            max: abi::Extent { width: 3840, height: 2160 },
+            default: abi::Extent { width: 1920, height: 1080 },
+            flags: 0,
+            reserved: 0,
+        },
     }
 }
 
@@ -434,7 +440,6 @@ unsafe extern "C" fn open(
             || !request.host.header.accepts::<abi::HostServices>()
             || request.host.cancellation.is_cancelled.is_none()
             || request.session_epoch == 0
-            || request.render_extent != abi::Extent::default()
         {
             return Err(invalid("LUCA_REQUEST", "open request is malformed"));
         }
@@ -442,6 +447,11 @@ unsafe extern "C" fn open(
         let host = host_directories(request)?;
 
         let descriptor = descriptor_storage().descriptor;
+        descriptor
+            .render
+            .validate_request(descriptor.capabilities, request.render_extent)
+            .map_err(|_| invalid("LUCA_REQUEST", "render extent is not supported"))?;
+        let requested_extent = request.render_extent;
         let entries = unsafe { shinki_emu_sdk::native::config_entries(descriptor, request) }
             .map_err(|_| invalid("LUCA_CONFIG", "configuration is invalid"))?;
         let fields = family::config_fields();
@@ -514,6 +524,16 @@ unsafe extern "C" fn open(
             let mut config = GlobalConfig::engine_defaults(engine.as_ref(), &index);
             if let Some(scan) = system_scan.as_ref() {
                 let _ = config.apply_system_scan(scan);
+                if let Some(variant) = engine
+                    .as_ref()
+                    .and_then(|engine| engine.native_save_variant())
+                {
+                    let _ = config.apply_native_engine_fields(scan, variant);
+                }
+            }
+            if requested_extent != abi::Extent::default() {
+                config.screen.frame_width = Some(requested_extent.width);
+                config.screen.frame_height = Some(requested_extent.height);
             }
             config
         });
@@ -669,6 +689,27 @@ unsafe extern "C" fn close(session: abi::Session, error: *mut abi::Error) -> abi
     })
 }
 
+unsafe extern "C" fn dynamic_render_extent(
+    session: abi::Session,
+    extent: abi::Extent,
+) -> abi::Status {
+    if session.is_null() || extent.width == 0 || extent.height == 0 {
+        return abi::INVALID_ARGUMENT;
+    }
+    let Some((_, session)) = session_handle(session) else {
+        return abi::INVALID_ARGUMENT;
+    };
+    match session.request_render_extent(extent.width, extent.height) {
+        Ok(()) => abi::OK,
+        Err(failure) => failure.status,
+    }
+}
+
+static DYNAMIC_RENDER_EXTENT: abi::DynamicRenderExtentV1 = abi::DynamicRenderExtentV1 {
+    header: abi::DynamicRenderExtentV1::HEADER,
+    request: Some(dynamic_render_extent),
+};
+
 unsafe extern "C" fn extension(
     name: abi::Bytes,
     version: u32,
@@ -685,6 +726,15 @@ unsafe extern "C" fn extension(
         Some(frame)
     );
     let selector = unsafe { name.as_slice(128) }.unwrap_or_default();
+    if selector == abi::DYNAMIC_RENDER_EXTENT_EXTENSION
+        && version == abi::DynamicRenderExtentV1::HEADER.version
+    {
+        let table: *const c_void = (&DYNAMIC_RENDER_EXTENT
+            as *const abi::DynamicRenderExtentV1)
+            .cast();
+        unsafe { output.write(table) };
+        return abi::OK;
+    }
     if let Some(table) = STANDARD.resolve(selector, version) {
         unsafe { output.write(table) };
         return abi::OK;
@@ -859,6 +909,50 @@ mod tests {
             .expect("diagnostics table validates")
             .is_some()
         );
+
+        let descriptor = &descriptor_storage().descriptor;
+        assert_ne!(descriptor.capabilities & abi::CAP_RENDER_EXTENT, 0);
+        descriptor
+            .render
+            .validate(descriptor.capabilities)
+            .expect("render extent support validates");
+        descriptor
+            .render
+            .validate_request(descriptor.capabilities, abi::Extent { width: 3840, height: 2160 })
+            .expect("4k extent accepted");
+        assert!(
+            descriptor
+                .render
+                .validate_request(descriptor.capabilities, abi::Extent { width: 3841, height: 2160 })
+                .is_err()
+        );
+        let mut extent_raw: *const c_void = ptr::dangling();
+        assert_eq!(
+            unsafe {
+                lookup(
+                    abi::Bytes::new(abi::DYNAMIC_RENDER_EXTENT_EXTENSION),
+                    abi::DynamicRenderExtentV1::HEADER.version,
+                    &mut extent_raw,
+                )
+            },
+            abi::OK
+        );
+        assert!(!extent_raw.is_null());
+        let extent_table = unsafe { &*extent_raw.cast::<abi::DynamicRenderExtentV1>() };
+        assert_eq!(extent_table.header.size, abi::DynamicRenderExtentV1::HEADER.size);
+        assert!(extent_table.request.is_some());
+        let mut rejected_extent: *const c_void = ptr::dangling();
+        assert_eq!(
+            unsafe {
+                lookup(
+                    abi::Bytes::new(abi::DYNAMIC_RENDER_EXTENT_EXTENSION),
+                    abi::DynamicRenderExtentV1::HEADER.version + 1,
+                    &mut rejected_extent,
+                )
+            },
+            abi::UNSUPPORTED
+        );
+        assert!(rejected_extent.is_null());
 
         let mut raw: *const c_void = ptr::dangling();
         assert_eq!(

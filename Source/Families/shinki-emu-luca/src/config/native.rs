@@ -7,6 +7,7 @@
 //! payload is the same `key=value` text as [`super::GlobalConfig::write_text`].
 
 use crate::config::{ConfigIssue, GlobalConfig};
+use crate::save::native::NativeVariant;
 
 /// Upper bound on a native configuration file read into memory.
 pub const MAX_NATIVE_CONFIG_BYTES: usize = 16 * 1024 * 1024;
@@ -214,6 +215,90 @@ impl NativeConfigDocument {
         }
     }
 
+    /// Read the engine's native screen-mode field without touching any other
+    /// payload byte.
+    ///
+    /// Variant A stores a six-byte record in the `config2` block
+    /// (`[u8, screen_mode, u8, i16, u8]`); offset 1 is the persisted screen
+    /// mode (0 = windowed, 1 = fullscreen). Variant B keeps a legacy
+    /// empty-tag block in the trailing bytes of `config.dat`; its payload is
+    /// seven bytes and offset 0 is the same screen-mode flag. Unknown or
+    /// differently shaped layouts remain untouched.
+    pub fn read_native_screen_mode(
+        &self,
+        variant: NativeVariant,
+    ) -> Result<Option<bool>, NativeConfigIssue> {
+        match variant {
+            NativeVariant::Xxh64 => {
+                let Some(block) = self.block("config2") else {
+                    return Ok(None);
+                };
+                if block.payload.len() != 6 {
+                    return Err(NativeConfigIssue::new(
+                        "config2 screen-mode record must be 6 bytes",
+                    ));
+                }
+                decode_screen_mode(block.payload[1])
+            }
+            NativeVariant::Md5 => {
+                if !self.blocks.iter().any(|block| block.tag == "config") {
+                    return Ok(None);
+                }
+                let Some((payload, _)) = parse_empty_tag_record(&self.trailing) else {
+                    return Ok(None);
+                };
+                if payload.len() != 7 {
+                    return Err(NativeConfigIssue::new(
+                        "config screen-mode record must be 7 bytes",
+                    ));
+                }
+                decode_screen_mode(payload[0])
+            }
+        }
+    }
+
+    /// Persist the verified screen-mode byte in the native layout, preserving
+    /// every other byte. Returns `false` when the expected record is absent
+    /// or has an unexpected shape; unknown layouts are never rewritten.
+    pub fn write_native_screen_mode(
+        &mut self,
+        variant: NativeVariant,
+        fullscreen: bool,
+    ) -> Result<bool, NativeConfigIssue> {
+        let byte = u8::from(fullscreen);
+        match variant {
+            NativeVariant::Xxh64 => {
+                let Some(block) = self.block_mut("config2") else {
+                    return Ok(false);
+                };
+                if block.payload.len() != 6 {
+                    return Err(NativeConfigIssue::new(
+                        "config2 screen-mode record must be 6 bytes",
+                    ));
+                }
+                block.payload[1] = byte;
+                Ok(true)
+            }
+            NativeVariant::Md5 => {
+                if !self.blocks.iter().any(|block| block.tag == "config") {
+                    return Ok(false);
+                }
+                let Some((_, end)) = parse_empty_tag_record(&self.trailing) else {
+                    return Ok(false);
+                };
+                let len = self.trailing.get(0..4).ok_or_else(|| {
+                    NativeConfigIssue::new("config trailing block is truncated")
+                })?;
+                let declared = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
+                if declared != 7 || end != 5 + declared {
+                    return Ok(false);
+                }
+                self.trailing[5] = byte;
+                Ok(true)
+            }
+        }
+    }
+
     /// Read the core's `key=value` settings when its block is present.
     pub fn read_core_settings(
         &self,
@@ -240,6 +325,31 @@ impl NativeConfigDocument {
         block.payload = config.write_text().into_bytes();
         Ok(true)
     }
+}
+
+fn decode_screen_mode(byte: u8) -> Result<Option<bool>, NativeConfigIssue> {
+    match byte {
+        0 => Ok(Some(false)),
+        1 => Ok(Some(true)),
+        _ => Err(NativeConfigIssue::new(
+            "screen-mode byte is not 0 or 1",
+        )),
+    }
+}
+
+/// Parse one legacy block whose tag is empty (`[len][0][payload]`). Such a
+/// block is intentionally not part of the main block list and stays in
+/// `trailing` verbatim.
+fn parse_empty_tag_record(bytes: &[u8]) -> Option<(&[u8], usize)> {
+    let header = bytes.get(0..4)?;
+    let declared = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    if declared > MAX_NATIVE_CONFIG_BYTES || bytes.get(4) != Some(&0) {
+        return None;
+    }
+    let payload_start = 5usize;
+    let payload_end = payload_start.checked_add(declared)?;
+    let payload = bytes.get(payload_start..payload_end)?;
+    Some((payload, payload_end))
 }
 
 /// Standalone helper used by probes and tests.
@@ -288,6 +398,109 @@ mod tests {
         assert_eq!(document.blocks.len(), 1);
         assert_eq!(document.trailing, vec![0x00, 0x00]);
         assert_eq!(document.serialize().expect("serialize"), bytes);
+    }
+
+    #[test]
+    fn native_screen_mode_reads_variant_a_config2_without_mutating_bytes() {
+        let payload = [0x11, 0x01, 0x22, 0x33, 0x44, 0x55];
+        let bytes = block("config2", &payload);
+        let document = parse(&bytes).expect("document parses");
+        assert_eq!(
+            document
+                .read_native_screen_mode(NativeVariant::Xxh64)
+                .expect("variant A screen mode reads"),
+            Some(true)
+        );
+        assert_eq!(
+            document
+                .read_native_screen_mode(NativeVariant::Md5)
+                .expect("variant B layout stays opaque"),
+            None
+        );
+        assert_eq!(document.blocks[0].payload, payload);
+        assert_eq!(document.serialize().expect("serialize"), bytes);
+    }
+
+    #[test]
+    fn native_screen_mode_reads_variant_b_legacy_trailing_record() {
+        let mut bytes = block("config", &[0x09, 0x01, 0x00]);
+        bytes.extend_from_slice(&[7, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1]);
+        bytes.extend_from_slice(&[0x00, 0x00, 0x00, b't', b'a', b's', b'k']);
+        let document = parse(&bytes).expect("document parses");
+        assert_eq!(document.blocks.len(), 1);
+        assert_eq!(document.trailing.len(), 19);
+        assert_eq!(
+            document
+                .read_native_screen_mode(NativeVariant::Md5)
+                .expect("variant B screen mode reads"),
+            Some(true)
+        );
+        assert_eq!(
+            document
+                .read_native_screen_mode(NativeVariant::Xxh64)
+                .expect("variant A requires config2"),
+            None
+        );
+        assert_eq!(document.serialize().expect("serialize"), bytes);
+    }
+
+    #[test]
+    fn native_screen_mode_rejects_variant_b_unknown_mode() {
+        let mut bytes = block("config", &[0x09, 0x01, 0x00]);
+        bytes.extend_from_slice(&[7, 0, 0, 0, 0, 2, 1, 0, 0, 0, 1, 1]);
+        let document = parse(&bytes).expect("document parses");
+        assert!(document
+            .read_native_screen_mode(NativeVariant::Md5)
+            .is_err());
+    }
+
+    #[test]
+    fn native_screen_mode_write_preserves_other_bytes_for_both_variants() {
+        let mut a = parse(&block("config2", &[0x11, 0x01, 0x22, 0x33, 0x44, 0x55]))
+            .expect("A config2 parses");
+        assert!(a
+            .write_native_screen_mode(NativeVariant::Xxh64, false)
+            .expect("A screen mode writes"));
+        assert_eq!(
+            a.blocks[0].payload,
+            vec![0x11, 0x00, 0x22, 0x33, 0x44, 0x55]
+        );
+        assert_eq!(
+            a.read_native_screen_mode(NativeVariant::Xxh64)
+                .expect("A screen mode reads"),
+            Some(false)
+        );
+
+        let mut bytes = block("config", &[0x09, 0x01, 0x00]);
+        bytes.extend_from_slice(&[7, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1]);
+        bytes.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
+        let mut b = parse(&bytes).expect("B config parses");
+        assert!(b
+            .write_native_screen_mode(NativeVariant::Md5, true)
+            .expect("B screen mode writes"));
+        assert_eq!(
+            b.read_native_screen_mode(NativeVariant::Md5)
+                .expect("B screen mode reads"),
+            Some(true)
+        );
+        let written = b.serialize().expect("B serializes");
+        assert_eq!(&written[written.len() - 3..], &[0xaa, 0xbb, 0xcc]);
+        assert_eq!(written[14 + 5], 1);
+        assert_eq!(&written[20..26], &[1, 0, 0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn native_screen_mode_rejects_unknown_mode_and_bad_length() {
+        let bad_mode = block("config2", &[0x11, 0x02, 0x22, 0x33, 0x44, 0x55]);
+        let document = parse(&bad_mode).expect("document parses");
+        assert!(document
+            .read_native_screen_mode(NativeVariant::Xxh64)
+            .is_err());
+        let bad_len = block("config2", &[0x11, 0x01, 0x22]);
+        let document = parse(&bad_len).expect("document parses");
+        assert!(document
+            .read_native_screen_mode(NativeVariant::Xxh64)
+            .is_err());
     }
 
     #[test]

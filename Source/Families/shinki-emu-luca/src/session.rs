@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use serde_json::{Value, json};
 use shinki_emu_abi as abi;
 use shinki_emu_sdk::native::{NativeFailure, lease_cpu};
 
@@ -30,6 +31,7 @@ use crate::discovery::{BootFailure, BootScript, discover_boot_script};
 use crate::error::LucaError;
 use crate::exe::EngineProfile;
 use crate::mvt::{MvtDecoder, MvtFrame, MvtLoop};
+use crate::oracle::behavior_trace::TraceSink;
 use crate::profile::ResourceIndex;
 use crate::save::Directories;
 use crate::save::format::SlotCoreState;
@@ -905,6 +907,7 @@ struct Interface {
     hud_blocked: usize,
     audio_queue: Vec<AudioIntent>,
     selector_gate: SelectorDispatchGate,
+    trace: Option<TraceSink>,
 }
 
 impl Interface {
@@ -915,6 +918,7 @@ impl Interface {
         hud: HudControlPlan,
         select_plan: SelectPlan,
         backlog_plan: BacklogPlan,
+        trace: Option<TraceSink>,
     ) -> Self {
         Self {
             font,
@@ -944,6 +948,7 @@ impl Interface {
             hud_blocked: 0,
             audio_queue: Vec::new(),
             selector_gate: SelectorDispatchGate::default(),
+            trace,
         }
     }
 
@@ -1444,6 +1449,17 @@ impl Interface {
     }
 
     fn activate_hud(&mut self, action: HudAction, now_micros: u64) {
+        if let Some(trace) = self.trace.as_ref() {
+            trace.emit(
+                "ui_action",
+                None,
+                None,
+                json!({
+                    "surface": "hud",
+                    "action": action.as_str(),
+                }),
+            );
+        }
         self.hud_action = Some(action);
         if self.panel.is_some() && action != HudAction::Close {
             if self.panel == Some(action) {
@@ -1507,7 +1523,8 @@ impl Interface {
         let events: Vec<Event> = vm.events()[self.processed_events..].to_vec();
         self.processed_events = vm.events().len();
         for event in events {
-            let key = (event.script, event.pos);
+            let (script, pos) = (event.script, event.pos);
+            let key = (script, pos);
             match event.kind {
                 EventKind::Message(message) => {
                     let raw = select_message_text(&message, &self.config.language).to_string();
@@ -1783,7 +1800,16 @@ impl Interface {
                         self.reading.skip_ready_at = None;
                     }
                 }
-                EventKind::Audio(command) => match command {
+                EventKind::Audio(command) => {
+                    if let Some(trace) = self.trace.as_ref() {
+                        trace.emit(
+                            "audio_command",
+                            None,
+                            None,
+                            vm_audio_trace_fields(&command, script, pos),
+                        );
+                    }
+                    match command {
                     VmAudioCommand::Bgm(bgm) => {
                         if let Some(intent) = bgm_audio_intent(&bgm) {
                             self.audio_queue.push(intent);
@@ -1812,7 +1838,8 @@ impl Interface {
                     VmAudioCommand::BgmPush
                     | VmAudioCommand::BgmPop
                     | VmAudioCommand::BgmAsyncFadeStop => {}
-                },
+                    }
+                }
                 EventKind::Control(control) => match control {
                     ControlEvent::SkipScopeBegin => {
                         self.reading.skip_scope_depth =
@@ -2013,6 +2040,19 @@ impl Interface {
             if layout.visible
                 && let Some(action) = layout.hit(x, y)
             {
+                if let Some(trace) = self.trace.as_ref() {
+                    trace.emit(
+                        "ui_hit",
+                        None,
+                        None,
+                        json!({
+                            "surface": "hud",
+                            "action": action.as_str(),
+                            "x": x,
+                            "y": y,
+                        }),
+                    );
+                }
                 self.activate_hud(action, now_micros);
                 return;
             }
@@ -2133,6 +2173,19 @@ impl Interface {
             if layout.visible
                 && let Some(action) = layout.hit(x, y)
             {
+                if let Some(trace) = self.trace.as_ref() {
+                    trace.emit(
+                        "ui_hit",
+                        None,
+                        None,
+                        json!({
+                            "surface": "hud",
+                            "action": action.as_str(),
+                            "x": x,
+                            "y": y,
+                        }),
+                    );
+                }
                 self.activate_hud(action, now_micros);
                 return;
             }
@@ -2256,11 +2309,54 @@ impl Interface {
                     {
                         return;
                     }
+                    if let Some(index) = hit
+                        && let Some(trace) = self.trace.as_ref()
+                    {
+                        trace.emit(
+                            "ui_hit",
+                            None,
+                            None,
+                            json!({
+                                "surface": "select",
+                                "index": index,
+                                "x": x,
+                                "y": y,
+                            }),
+                        );
+                    }
                 }
                 let Some(view) = self.select.as_mut() else {
                     return;
                 };
                 let outcome = view.menu.apply(action);
+                if let Some(trace) = self.trace.as_ref() {
+                    let (action_label, pointer) = match action {
+                        SelectAction::MoveUp => ("move_up", None),
+                        SelectAction::MoveDown => ("move_down", None),
+                        SelectAction::Confirm => ("confirm", None),
+                        SelectAction::Cancel => ("cancel", None),
+                        SelectAction::Pointer { x, y } => ("pointer", Some((x, y))),
+                    };
+                    let (outcome_label, index) = match outcome {
+                        SelectOutcome::Focus(index) => ("focus", Some(index)),
+                        SelectOutcome::Chosen(index) => ("chosen", Some(index)),
+                        SelectOutcome::Cancelled => ("cancelled", None),
+                        SelectOutcome::Ignored => ("ignored", None),
+                    };
+                    let mut fields = json!({
+                        "surface": "select",
+                        "action": action_label,
+                        "outcome": outcome_label,
+                    });
+                    if let Some(index) = index {
+                        fields["index"] = json!(index);
+                    }
+                    if let Some((x, y)) = pointer {
+                        fields["x"] = json!(x);
+                        fields["y"] = json!(y);
+                    }
+                    trace.emit("ui_action", None, None, fields);
+                }
                 match outcome {
                     SelectOutcome::Chosen(index) => {
                         let chosen = view.menu.items.get(index).map(|item| item.text.clone());
@@ -2598,6 +2694,257 @@ impl TitleState {
     }
 }
 
+fn normalized_key_name(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "Escape" => "escape",
+        "Enter" | "NumpadEnter" => "enter",
+        "Tab" => "tab",
+        "Backspace" => "backspace",
+        "Space" => "space",
+        "Insert" => "insert",
+        "Delete" => "delete",
+        "Home" => "home",
+        "End" => "end",
+        "PageUp" => "page_up",
+        "PageDown" => "page_down",
+        "ArrowLeft" => "arrow_left",
+        "ArrowRight" => "arrow_right",
+        "ArrowUp" => "arrow_up",
+        "ArrowDown" => "arrow_down",
+        "ControlLeft" | "ControlRight" => "control",
+        "ShiftLeft" | "ShiftRight" => "shift",
+        "AltLeft" | "AltRight" => "alt",
+        "Minus" => "minus",
+        "Equals" => "equals",
+        "Comma" => "comma",
+        "Period" => "period",
+        "Slash" => "slash",
+        "Semicolon" => "semicolon",
+        "Apostrophe" => "apostrophe",
+        "BracketLeft" => "bracket_left",
+        "BracketRight" => "bracket_right",
+        "Backslash" => "backslash",
+        "Grave" => "grave",
+        "NumpadAdd" => "numpad_add",
+        "NumpadSubtract" => "numpad_subtract",
+        "NumpadMultiply" => "numpad_multiply",
+        "NumpadDivide" => "numpad_divide",
+        _ => return normalized_key_token(key),
+    })
+}
+
+fn normalized_key_token(key: &str) -> Option<&'static str> {
+    match key {
+        "KeyA" => Some("key_a"),
+        "KeyB" => Some("key_b"),
+        "KeyC" => Some("key_c"),
+        "KeyD" => Some("key_d"),
+        "KeyE" => Some("key_e"),
+        "KeyF" => Some("key_f"),
+        "KeyG" => Some("key_g"),
+        "KeyH" => Some("key_h"),
+        "KeyI" => Some("key_i"),
+        "KeyJ" => Some("key_j"),
+        "KeyK" => Some("key_k"),
+        "KeyL" => Some("key_l"),
+        "KeyM" => Some("key_m"),
+        "KeyN" => Some("key_n"),
+        "KeyO" => Some("key_o"),
+        "KeyP" => Some("key_p"),
+        "KeyQ" => Some("key_q"),
+        "KeyR" => Some("key_r"),
+        "KeyS" => Some("key_s"),
+        "KeyT" => Some("key_t"),
+        "KeyU" => Some("key_u"),
+        "KeyV" => Some("key_v"),
+        "KeyW" => Some("key_w"),
+        "KeyX" => Some("key_x"),
+        "KeyY" => Some("key_y"),
+        "KeyZ" => Some("key_z"),
+        "Digit0" | "Numpad0" => Some("digit_0"),
+        "Digit1" | "Numpad1" => Some("digit_1"),
+        "Digit2" | "Numpad2" => Some("digit_2"),
+        "Digit3" | "Numpad3" => Some("digit_3"),
+        "Digit4" | "Numpad4" => Some("digit_4"),
+        "Digit5" | "Numpad5" => Some("digit_5"),
+        "Digit6" | "Numpad6" => Some("digit_6"),
+        "Digit7" | "Numpad7" => Some("digit_7"),
+        "Digit8" | "Numpad8" => Some("digit_8"),
+        "Digit9" | "Numpad9" => Some("digit_9"),
+        "F1" => Some("f1"),
+        "F2" => Some("f2"),
+        "F3" => Some("f3"),
+        "F4" => Some("f4"),
+        "F5" => Some("f5"),
+        "F6" => Some("f6"),
+        "F7" => Some("f7"),
+        "F8" => Some("f8"),
+        "F9" => Some("f9"),
+        "F10" => Some("f10"),
+        "F11" => Some("f11"),
+        "F12" => Some("f12"),
+        _ => None,
+    }
+}
+
+fn input_key_digest(key: &str) -> u64 {
+    native_save::fnv1a64(key.as_bytes())
+}
+
+fn input_trace_fields(input: &QueuedInput) -> Value {
+    let key = if input.physical_key.is_empty() {
+        input.logical_key.as_str()
+    } else {
+        input.physical_key.as_str()
+    };
+    json!({
+        "kind": input.kind,
+        "pressed": input.pressed,
+        "repeat": input.repeat,
+        "button": input.button,
+        "x": input.x,
+        "y": input.y,
+        "key": normalized_key_name(key),
+        "key_hash": input_key_digest(key),
+        "key_len": key.len(),
+    })
+}
+
+fn vm_audio_trace_fields(command: &VmAudioCommand, script: u32, pos: usize) -> Value {
+    let mut fields = match command {
+        VmAudioCommand::Bgm(bgm) => json!({
+            "command": "bgm",
+            "op0": bgm.op0,
+            "id": bgm.id,
+            "duration": bgm.duration,
+            "flag": bgm.flag,
+            "control": bgm.is_control(),
+            "tail_len": bgm.tail.len(),
+        }),
+        VmAudioCommand::Se(se) => json!({
+            "command": "se",
+            "channel": se.channel,
+            "id": se.id,
+            "tail_len": se.tail.len(),
+        }),
+        VmAudioCommand::Voice {
+            voice_id,
+            operand,
+            duration,
+            tail,
+            ..
+        } => json!({
+            "command": "voice",
+            "voice_id": voice_id,
+            "operand": operand,
+            "duration": duration,
+            "tail_len": tail.len(),
+        }),
+        VmAudioCommand::VoiceStop => json!({"command": "voice_stop"}),
+        VmAudioCommand::Volume(volume) => json!({
+            "command": "volume",
+            "target": volume.target,
+            "channel": volume.channel,
+            "level": volume.level,
+            "duration": volume.duration,
+        }),
+        VmAudioCommand::SeStop => json!({"command": "se_stop"}),
+        VmAudioCommand::SeStopAt(stop) => json!({
+            "command": "se_stop_at",
+            "channel_or_id": stop.channel_or_id,
+            "id": stop.id,
+        }),
+        VmAudioCommand::BgmPush => json!({"command": "bgm_push"}),
+        VmAudioCommand::BgmPop => json!({"command": "bgm_pop"}),
+        VmAudioCommand::BgmAsyncFadeStop => json!({"command": "bgm_async_fade_stop"}),
+    };
+    if let Some(object) = fields.as_object_mut() {
+        object.insert("script".to_string(), json!(script));
+        object.insert("pos".to_string(), json!(pos));
+    }
+    fields
+}
+
+fn output_audio_trace_fields(command: &AudioCommand) -> Value {
+    match command {
+        AudioCommand::PlayBgm {
+            loop_point,
+            fade_frames,
+            ..
+        } => json!({
+            "command": "play_bgm",
+            "fade_frames": fade_frames,
+            "loop_point": loop_point.is_some(),
+        }),
+        AudioCommand::StopBgm { fade_frames } => json!({
+            "command": "stop_bgm",
+            "fade_frames": fade_frames,
+        }),
+        AudioCommand::PlaySe { channel, .. } => json!({
+            "command": "play_se",
+            "channel": channel,
+        }),
+        AudioCommand::PlaySeObject { channel, .. } => json!({
+            "command": "play_se_object",
+            "channel": channel,
+        }),
+        AudioCommand::StopSe { channel } => json!({
+            "command": "stop_se",
+            "channel": channel,
+        }),
+        AudioCommand::StopSeObject { channel } => json!({
+            "command": "stop_se_object",
+            "channel": channel,
+        }),
+        AudioCommand::StopAllSe => json!({"command": "stop_all_se"}),
+        AudioCommand::PlayVoice { .. } => json!({"command": "play_voice"}),
+        AudioCommand::StopVoice => json!({"command": "stop_voice"}),
+        AudioCommand::SetVoicePolicy(_) => json!({"command": "set_voice_policy"}),
+        AudioCommand::SetMasterVolume(gain) => json!({
+            "command": "set_master_volume",
+            "gain": f64::from(*gain),
+        }),
+        AudioCommand::SetBgmVolume(gain) => json!({
+            "command": "set_bgm_volume",
+            "gain": f64::from(*gain),
+        }),
+        AudioCommand::SetSeVolume(gain) => json!({
+            "command": "set_se_volume",
+            "gain": f64::from(*gain),
+        }),
+        AudioCommand::SetVoiceVolume(gain) => json!({
+            "command": "set_voice_volume",
+            "gain": f64::from(*gain),
+        }),
+        AudioCommand::ApplyVolume(volume) => json!({
+            "command": "apply_volume",
+            "target": volume.target,
+            "channel": volume.channel,
+            "level": volume.level,
+            "duration": volume.duration,
+        }),
+    }
+}
+
+fn vm_step_fields(mut fields: Value, vm: Option<&Vm>) -> Value {
+    let Some(vm) = vm else {
+        return fields;
+    };
+    if let Some(object) = fields.as_object_mut() {
+        if let Some(last) = vm.trace().last() {
+            object.insert("script".to_string(), json!(last.script));
+            object.insert("pos".to_string(), json!(last.pos));
+            object.insert("opcode".to_string(), json!(last.opcode));
+        }
+        if let Some(position) = vm.script_position() {
+            object.insert("script_slot".to_string(), json!(position.script_slot));
+            object.insert("script_offset".to_string(), json!(position.script_offset));
+        }
+        object.insert("trace_len".to_string(), json!(vm.trace().len()));
+    }
+    fields
+}
+
 fn is_primary_click(input: &QueuedInput) -> bool {
     input.kind == abi::INPUT_POINTER_BUTTON && input.button == abi::BUTTON_PRIMARY
 }
@@ -2608,6 +2955,7 @@ fn title_hit(title: &TitleScreen, x: f64, y: f64) -> Option<usize> {
 
 struct Pump {
     clock: Arc<dyn Clock + Send + Sync>,
+    trace: Option<TraceSink>,
     profile: ScriptProfile,
     engine: Option<EngineProfile>,
     task_registry: Option<TaskRegistry>,
@@ -2725,9 +3073,14 @@ struct Pump {
 }
 
 impl Pump {
-    fn new(clock: Arc<dyn Clock + Send + Sync>, audio: AudioOutput) -> Self {
+    fn new(
+        clock: Arc<dyn Clock + Send + Sync>,
+        audio: AudioOutput,
+        trace: Option<TraceSink>,
+    ) -> Self {
         Self {
             clock,
+            trace: trace.clone(),
             profile: ScriptProfile::default(),
             engine: None,
             task_registry: None,
@@ -2760,6 +3113,7 @@ impl Pump {
                 HudControlPlan::empty(),
                 SelectPlan::empty(),
                 BacklogPlan::empty(),
+                trace,
             ),
             options_plan: OptionsPlan::empty(),
             options: None,
@@ -2931,6 +3285,24 @@ impl Pump {
         };
         self.resources = Some(resources);
         self.config = config;
+        if let Some(trace) = self.trace.as_ref() {
+            trace.emit(
+                "config_load",
+                None,
+                None,
+                json!({
+                    "base_width": self.config.screen.base_width,
+                    "base_height": self.config.screen.base_height,
+                    "window_mode": self.config.options.window_mode,
+                    "language": self.config.language_tag(),
+                    "native_config_files": self.config.diagnostics.native_config_files,
+                    "native_config_blocks": self.config.diagnostics.native_config_blocks,
+                    "native_config_trailing_bytes": self.config.diagnostics.native_config_trailing_bytes,
+                    "resolution_from_assets": self.config.diagnostics.resolution_from_assets,
+                    "language_from_profile": self.config.diagnostics.language_from_profile,
+                }),
+            );
+        }
         self.options_plan = options_plan;
         self.options = None;
         self.options_applied = 0;
@@ -3029,6 +3401,7 @@ impl Pump {
             hud,
             select,
             backlog,
+            self.trace.clone(),
         );
         let has_boot = !ui.boot_logo.entries.is_empty();
         let boot_player = BootLogoPlayer::new(&ui.boot_logo);
@@ -3036,7 +3409,51 @@ impl Pump {
             .title
             .as_ref()
             .is_some_and(|title| !title.items.is_empty() || title.background.is_some());
+        let ui_diagnostics = ui.diagnostics.clone();
+        let boot_timing = ui.boot_logo.timing;
+        let title_background_id = ui.title.as_ref().and_then(|title| title.background_id);
+        let title_has_logo = ui
+            .title
+            .as_ref()
+            .is_some_and(|title| title.logo.is_some());
+        let title_item_count = ui.title.as_ref().map_or(0, |title| title.items.len());
+        let boot_order_fallback = ui.boot_logo.diagnostics.order_fallback;
+        let boot_hold_from_code = ui.boot_logo.diagnostics.hold_from_code;
+        let boot_hold_from_data = ui.boot_logo.diagnostics.hold_from_data;
+        let boot_timing_fallback = ui.boot_logo.diagnostics.timing_fallback;
         self.ui = Some(ui);
+        if let Some(trace) = self.trace.as_ref() {
+            trace.emit(
+                "ui_pack",
+                None,
+                None,
+                json!({
+                    "boot_logos": ui_diagnostics.boot_logos,
+                    "boot_hold_ticks": boot_timing.hold_ticks,
+                    "boot_fade_ticks": boot_timing.fade_ticks,
+                    "boot_skip_fade_ticks": boot_timing.skip_fade_ticks,
+                    "boot_order_fallback": boot_order_fallback,
+                    "boot_hold_from_code": boot_hold_from_code,
+                    "boot_hold_from_data": boot_hold_from_data,
+                    "boot_timing_fallback": boot_timing_fallback,
+                    "title_background_id": title_background_id,
+                    "title_has_logo": title_has_logo,
+                    "title_item_count": title_item_count,
+                    "title_references": ui_diagnostics.title_references,
+                    "title_fallback": ui_diagnostics.title_fallback,
+                    "missing_title_background": ui_diagnostics.missing_title_background,
+                    "missing_title_logo": ui_diagnostics.missing_title_logo,
+                    "missing_title_menu": ui_diagnostics.missing_title_menu,
+                    "missing_title_bar": ui_diagnostics.missing_title_bar,
+                    "missing_message_window": ui_diagnostics.missing_message_window,
+                    "missing_options": ui_diagnostics.missing_options,
+                    "missing_save_load": ui_diagnostics.missing_save_load,
+                    "missing_system_menu": ui_diagnostics.missing_system_menu,
+                    "missing_body_font": ui_diagnostics.missing_body_font,
+                    "missing_count": ui_diagnostics.missing_count(),
+                }),
+            );
+        }
         if has_boot {
             self.frontend = Some(Frontend::Boot {
                 player: boot_player,
@@ -3069,6 +3486,7 @@ impl Pump {
         vm.set_host_blocking(true);
         vm.set_task_blocking(true);
         vm.set_profile(self.profile.clone());
+        vm.set_trace_sink(self.trace.clone());
         let loader_resources = Arc::clone(&resources);
         vm.set_loader(move |name: &str| {
             let index = loader_resources
@@ -3394,6 +3812,35 @@ impl Pump {
                         .vm
                         .as_mut()
                         .map(|vm| vm.step(VM_BUDGET_PER_FRAME));
+                    if let Some(trace) = self.trace.as_ref() {
+                        let fields = match &result {
+                            Some(Ok(StepOutcome::Ended)) => json!({"outcome": "ended"}),
+                            Some(Ok(StepOutcome::BudgetExhausted)) => {
+                                json!({"outcome": "budget_exhausted"})
+                            }
+                            Some(Ok(StepOutcome::Waiting { until_micros })) => json!({
+                                "outcome": "waiting",
+                                "until_micros": until_micros,
+                            }),
+                            Some(Ok(StepOutcome::TextFeed)) => json!({"outcome": "text_feed"}),
+                            Some(Ok(StepOutcome::Task { id })) => json!({
+                                "outcome": "task",
+                                "task_id": id,
+                            }),
+                            Some(Ok(StepOutcome::FastForwardStop { value })) => json!({
+                                "outcome": "fast_forward_stop",
+                                "value": value,
+                            }),
+                            Some(Ok(StepOutcome::Message)) => json!({"outcome": "message"}),
+                            Some(Ok(StepOutcome::Select)) => json!({"outcome": "select"}),
+                            Some(Err(error)) => json!({
+                                "outcome": "error",
+                                "error": RuntimeFailure::classify(error).as_str(),
+                            }),
+                            None => json!({"outcome": "none"}),
+                        };
+                        trace.emit("vm_state", None, None, vm_step_fields(fields, self.vm.as_ref()));
+                    }
                     match result {
                         Some(Ok(StepOutcome::Ended)) => {
                             self.script_done = true;
@@ -3688,12 +4135,12 @@ impl Pump {
         route_event: &mut Option<String>,
         pending_task: &mut Option<String>,
         unrouted: &mut bool,
-    ) {
+    ) -> TitleMenuAction {
         let action = routes
             .get(index)
             .cloned()
             .unwrap_or(TitleMenuAction::Unmapped);
-        match action {
+        match &action {
             TitleMenuAction::Start => {
                 if state.transition_to_game.is_none() {
                     state.transition_to_game = Some(now_micros);
@@ -3701,13 +4148,44 @@ impl Pump {
             }
             TitleMenuAction::Task(task) => {
                 *route_event = Some(task.clone());
-                *pending_task = Some(task);
+                *pending_task = Some(task.clone());
             }
             TitleMenuAction::Unmapped => {
                 *route_event = Some(format!("unmapped:{index}"));
                 *unrouted = true;
             }
         }
+        action
+    }
+
+    fn emit_title_action_trace(
+        trace: Option<&TraceSink>,
+        index: usize,
+        action: &TitleMenuAction,
+    ) {
+        let Some(trace) = trace else {
+            return;
+        };
+        let fields = match action {
+            TitleMenuAction::Start => json!({
+                "surface": "title",
+                "selection": index,
+                "route": "start",
+            }),
+            TitleMenuAction::Task(task) => json!({
+                "surface": "title",
+                "selection": index,
+                "route": "task",
+                "route_len": task.len(),
+                "route_hash": native_save::fnv1a64(task.as_bytes()),
+            }),
+            TitleMenuAction::Unmapped => json!({
+                "surface": "title",
+                "selection": index,
+                "route": "unmapped",
+            }),
+        };
+        trace.emit("ui_action", None, None, fields);
     }
 
     fn is_options_task(name: &str) -> bool {
@@ -3754,6 +4232,22 @@ impl Pump {
     }
 
     fn finish_options_outcome(&mut self, outcome: OptionsOutcome) {
+        let label = match outcome {
+            OptionsOutcome::Unchanged => "unchanged",
+            OptionsOutcome::Changed => "changed",
+            OptionsOutcome::Applied => "applied",
+            OptionsOutcome::Cancelled => "cancelled",
+        };
+        if label != "unchanged"
+            && let Some(trace) = self.trace.as_ref()
+        {
+            trace.emit(
+                "ui_action",
+                None,
+                None,
+                json!({"surface": "options", "outcome": label}),
+            );
+        }
         match outcome {
             OptionsOutcome::Changed => {
                 if let Some(state) = self.options.as_ref() {
@@ -3864,9 +4358,24 @@ impl Pump {
             let Ok(mut document) = crate::config::native::parse(&bytes) else {
                 continue;
             };
-            let Ok(true) = document.write_core_settings(&self.config) else {
+            let wrote_core = matches!(
+                document.write_core_settings(&self.config),
+                Ok(true)
+            );
+            let wrote_native = self
+                .engine
+                .as_ref()
+                .and_then(|engine| engine.native_save_variant())
+                .is_some_and(|variant| {
+                    let fullscreen = self.config.options.window_mode == "fullscreen";
+                    matches!(
+                        document.write_native_screen_mode(variant, fullscreen),
+                        Ok(true)
+                    )
+                });
+            if !wrote_core && !wrote_native {
                 continue;
-            };
+            }
             let Ok(written) = document.serialize() else {
                 continue;
             };
@@ -3991,6 +4500,14 @@ impl Pump {
 
     fn record_system_menu_action(&mut self, action: SystemMenuAction) {
         let label = action.label();
+        if let Some(trace) = self.trace.as_ref() {
+            trace.emit(
+                "ui_action",
+                None,
+                None,
+                json!({"surface": "system_menu", "action": label}),
+            );
+        }
         self.system_menu_routes = self.system_menu_routes.saturating_add(1);
         self.system_menu_last_action = Some(label);
         *self.system_menu_actions.entry(label).or_insert(0) += 1;
@@ -4055,6 +4572,17 @@ impl Pump {
     }
 
     fn apply_system_menu_outcome(&mut self, outcome: SystemMenuOutcome, now_micros: u64) {
+        let label = outcome.label();
+        if label != "unchanged"
+            && let Some(trace) = self.trace.as_ref()
+        {
+            trace.emit(
+                "ui_action",
+                None,
+                None,
+                json!({"surface": "system_menu", "outcome": label}),
+            );
+        }
         match outcome {
             SystemMenuOutcome::Closed => self.close_system_menu(),
             SystemMenuOutcome::Action(action) => {
@@ -4275,6 +4803,19 @@ impl Pump {
     }
 
     fn apply_language_switch(&mut self, code: String) {
+        if let Some(trace) = self.trace.as_ref() {
+            trace.emit(
+                "ui_action",
+                None,
+                None,
+                json!({
+                    "surface": "language",
+                    "outcome": "switched",
+                    "language_len": code.len(),
+                    "language_hash": native_save::fnv1a64(code.as_bytes()),
+                }),
+            );
+        }
         let mut new_config = self.config.clone();
         new_config.language = code;
         self.language_switches = self.language_switches.saturating_add(1);
@@ -4662,6 +5203,13 @@ impl Pump {
         autosave: bool,
         now_micros: u64,
     ) {
+        let mut trace_fields = json!({
+            "event": "ui_save_slot",
+            "slot": slot,
+            "overwrite": overwrite_confirmed,
+            "autosave": autosave,
+            "ok": false,
+        });
         let state = self
             .vm
             .as_ref()
@@ -4758,9 +5306,21 @@ impl Pump {
             ),
             None => {
                 self.save_ui_errors = self.save_ui_errors.saturating_add(1);
+                if let Some(trace) = self.trace.as_ref() {
+                    trace.emit("save_event", None, None, trace_fields);
+                }
                 return;
             }
         };
+        if let Some(trace) = self.trace.as_ref() {
+            if let Some(object) = trace_fields.as_object_mut() {
+                object.insert("ok".to_string(), json!(result.is_ok()));
+                if let Ok(outcome) = &result {
+                    object.insert("mode".to_string(), json!(outcome.mode.label()));
+                }
+            }
+            trace.emit("save_event", None, None, trace_fields);
+        }
         match result {
             Ok(outcome) => {
                 let native_slots: Vec<NativeSlotImport> = self
@@ -4948,10 +5508,22 @@ impl Pump {
     }
 
     fn perform_load_slot(&mut self, slot: u32, now_micros: u64) {
+        let ok = self.perform_load_slot_inner(slot, now_micros);
+        if let Some(trace) = self.trace.as_ref() {
+            trace.emit(
+                "save_event",
+                None,
+                None,
+                json!({"event": "ui_load_slot", "slot": slot, "ok": ok}),
+            );
+        }
+    }
+
+    fn perform_load_slot_inner(&mut self, slot: u32, now_micros: u64) -> bool {
         let occupied = self.save_occupied();
         if !occupied.contains(&slot) {
             self.save_ui_missing = self.save_ui_missing.saturating_add(1);
-            return;
+            return false;
         }
         let load_state = self
             .save_manager
@@ -4965,7 +5537,7 @@ impl Pump {
             )
         ) {
             self.reject_save_load();
-            return;
+            return false;
         }
         let restored: Result<SlotCoreState, ()> = (|| {
             let manager = self.save_manager.as_ref().ok_or(())?;
@@ -5040,7 +5612,7 @@ impl Pump {
         })();
         let Ok(state) = restored else {
             self.reject_save_load();
-            return;
+            return false;
         };
         let script_frames = match self
             .save_manager
@@ -5055,7 +5627,7 @@ impl Pump {
         };
         if script_frames.is_none() {
             self.reject_save_load();
-            return;
+            return false;
         }
         if let Some(vm) = self.vm.as_mut() {
             let next_state = State::from_snapshot(state.state.clone());
@@ -5079,13 +5651,13 @@ impl Pump {
                 .is_err()
             {
                 self.reject_save_load();
-                return;
+                return false;
             }
             if let Some(frames) = script_frames.as_deref()
                 && vm.restore_return_stack(frames).is_err()
             {
                 self.reject_save_load();
-                return;
+                return false;
             }
             self.scene = next_scene;
             self.pending_load = None;
@@ -5106,49 +5678,97 @@ impl Pump {
         self.save_ui_last_slot = Some(slot);
         self.save_ui_restored = self.save_ui_restored.saturating_add(1);
         self.close_save_load();
+        true
     }
 
     fn perform_delete_slot(&mut self, slot: u32) {
-        let result = match self.save_manager.as_mut() {
-            Some(manager) => manager.delete_slot(slot, true, true),
+        let ok = match self.save_manager.as_mut() {
+            Some(manager) => match manager.delete_slot(slot, true, true) {
+                Ok(_) => {
+                    self.forget_native_slot(slot);
+                    self.save_ui_deleted = self.save_ui_deleted.saturating_add(1);
+                    self.save_ui_last_slot = Some(slot);
+                    true
+                }
+                Err(_) => {
+                    self.save_ui_errors = self.save_ui_errors.saturating_add(1);
+                    false
+                }
+            },
             None => {
                 self.save_ui_errors = self.save_ui_errors.saturating_add(1);
-                return;
+                false
             }
         };
-        match result {
-            Ok(_) => {
-                self.forget_native_slot(slot);
-                self.save_ui_deleted = self.save_ui_deleted.saturating_add(1);
-                self.save_ui_last_slot = Some(slot);
-            }
-            Err(_) => {
-                self.save_ui_errors = self.save_ui_errors.saturating_add(1);
-            }
+        if let Some(trace) = self.trace.as_ref() {
+            trace.emit(
+                "save_event",
+                None,
+                None,
+                json!({"event": "ui_delete_slot", "slot": slot, "ok": ok}),
+            );
         }
     }
 
     fn perform_clear_saves(&mut self) {
-        let result = match self.save_manager.as_mut() {
-            Some(manager) => manager.clear_all(true, true),
+        let ok = match self.save_manager.as_mut() {
+            Some(manager) => match manager.clear_all(true, true) {
+                Ok(_) => {
+                    self.clear_native_slots();
+                    self.save_ui_cleared = self.save_ui_cleared.saturating_add(1);
+                    self.save_ui_last_slot = None;
+                    true
+                }
+                Err(_) => {
+                    self.save_ui_errors = self.save_ui_errors.saturating_add(1);
+                    false
+                }
+            },
             None => {
                 self.save_ui_errors = self.save_ui_errors.saturating_add(1);
-                return;
+                false
             }
         };
-        match result {
-            Ok(_) => {
-                self.clear_native_slots();
-                self.save_ui_cleared = self.save_ui_cleared.saturating_add(1);
-                self.save_ui_last_slot = None;
-            }
-            Err(_) => {
-                self.save_ui_errors = self.save_ui_errors.saturating_add(1);
-            }
+        if let Some(trace) = self.trace.as_ref() {
+            trace.emit(
+                "save_event",
+                None,
+                None,
+                json!({"event": "ui_clear_saves", "ok": ok}),
+            );
         }
     }
 
     fn apply_save_load_outcome(&mut self, outcome: SaveLoadOutcome, now_micros: u64) {
+        let label = match &outcome {
+            SaveLoadOutcome::Unchanged => "unchanged",
+            SaveLoadOutcome::PageChanged => "page_changed",
+            SaveLoadOutcome::ModeChanged => "mode_changed",
+            SaveLoadOutcome::ConfirmOpened(_) => "confirm_opened",
+            SaveLoadOutcome::ConfirmCancelled => "confirm_cancelled",
+            SaveLoadOutcome::Closed => "closed",
+            SaveLoadOutcome::Saved { .. } => "saved",
+            SaveLoadOutcome::Loaded { .. } => "loaded",
+            SaveLoadOutcome::Deleted { .. } => "deleted",
+            SaveLoadOutcome::Missing { .. } => "missing",
+            SaveLoadOutcome::Cleared => "cleared",
+        };
+        if label != "unchanged"
+            && let Some(trace) = self.trace.as_ref()
+        {
+            let slot = match &outcome {
+                SaveLoadOutcome::Saved { slot, .. }
+                | SaveLoadOutcome::Loaded { slot }
+                | SaveLoadOutcome::Deleted { slot }
+                | SaveLoadOutcome::Missing { slot } => Some(*slot),
+                _ => None,
+            };
+            let mut fields = json!({"surface": "save_load", "outcome": label});
+            if let Some(slot) = slot {
+                fields["slot"] = json!(slot);
+            }
+            trace.emit("ui_action", None, None, fields);
+        }
         match outcome {
             SaveLoadOutcome::Unchanged
             | SaveLoadOutcome::PageChanged
@@ -5342,7 +5962,21 @@ impl Pump {
         if matches!(outcome, GalleryOutcome::Unchanged) {
             return;
         }
-        self.gallery_last_action = Some(outcome.label());
+        let label = outcome.label();
+        if let Some(trace) = self.trace.as_ref() {
+            let mut fields = json!({"surface": "gallery", "outcome": label});
+            match &outcome {
+                GalleryOutcome::OpenedView { item } | GalleryOutcome::Locked { item } => {
+                    fields["item"] = json!(item);
+                }
+                GalleryOutcome::ViewItemChanged { item } => {
+                    fields["item"] = json!(item);
+                }
+                _ => {}
+            }
+            trace.emit("ui_action", None, None, fields);
+        }
+        self.gallery_last_action = Some(label);
         match outcome {
             GalleryOutcome::OpenedView { .. } => {
                 self.gallery_views = self.gallery_views.saturating_add(1);
@@ -5633,7 +6267,20 @@ impl Pump {
         if persist {
             self.commit_audio_store(store, true);
         }
-        self.audio_ui_last_action = Some(outcome.label());
+        let label = outcome.label();
+        if let Some(trace) = self.trace.as_ref() {
+            let mut fields = json!({"surface": "voice_collection", "outcome": label});
+            match &outcome {
+                VoiceCollectionOutcome::Played { word }
+                | VoiceCollectionOutcome::FavoriteAdded { word }
+                | VoiceCollectionOutcome::FavoriteRemoved { word } => {
+                    fields["word"] = json!(word);
+                }
+                _ => {}
+            }
+            trace.emit("ui_action", None, None, fields);
+        }
+        self.audio_ui_last_action = Some(label);
         match outcome {
             VoiceCollectionOutcome::Played { word } => match u16::try_from(word) {
                 Ok(voice_id) => self.interface.request_voice(voice_id),
@@ -5741,7 +6388,24 @@ impl Pump {
         if persist {
             self.commit_audio_store(store, true);
         }
-        self.audio_ui_last_action = Some(outcome.label());
+        let label = outcome.label();
+        if let Some(trace) = self.trace.as_ref() {
+            let mut fields = json!({"surface": "music_player", "outcome": label});
+            match &outcome {
+                MusicPlayerOutcome::Played { word }
+                | MusicPlayerOutcome::Switched { word }
+                | MusicPlayerOutcome::FavoriteAdded { word }
+                | MusicPlayerOutcome::FavoriteRemoved { word } => {
+                    fields["word"] = json!(word);
+                }
+                MusicPlayerOutcome::LoopingChanged { looping } => {
+                    fields["looping"] = json!(looping);
+                }
+                _ => {}
+            }
+            trace.emit("ui_action", None, None, fields);
+        }
+        self.audio_ui_last_action = Some(label);
         let looping = self
             .music_player
             .as_ref()
@@ -5833,6 +6497,7 @@ impl Pump {
         now_micros: u64,
     ) -> Result<(), NativeFailure> {
         let mut begin_game = false;
+        let title_trace = self.trace.clone();
         self.render_stats = None;
         let mut start_audio = false;
         let mut start_movie = false;
@@ -5933,23 +6598,8 @@ impl Pump {
                 {
                     state.selection = (state.selection + 1) % count;
                 } else if is_confirm_input(input) {
-                    Self::activate_title(
-                        state,
-                        &menu_routes,
-                        state.selection,
-                        now_micros,
-                        &mut route_event,
-                        &mut pending_task,
-                        &mut unrouted_event,
-                    );
-                    break;
-                } else if is_primary_click(input)
-                    && let Some(title) = self.ui.as_ref().and_then(|pack| pack.title.as_ref())
-                    && let Some((x, y)) = pointer_to_base(&self.config, input)
-                    && let Some(index) = title_hit(title, x, y)
-                {
-                    state.selection = index;
-                    Self::activate_title(
+                    let index = state.selection;
+                    let action = Self::activate_title(
                         state,
                         &menu_routes,
                         index,
@@ -5958,6 +6608,24 @@ impl Pump {
                         &mut pending_task,
                         &mut unrouted_event,
                     );
+                    Self::emit_title_action_trace(title_trace.as_ref(), index, &action);
+                    break;
+                } else if is_primary_click(input)
+                    && let Some(title) = self.ui.as_ref().and_then(|pack| pack.title.as_ref())
+                    && let Some((x, y)) = pointer_to_base(&self.config, input)
+                    && let Some(index) = title_hit(title, x, y)
+                {
+                    state.selection = index;
+                    let action = Self::activate_title(
+                        state,
+                        &menu_routes,
+                        index,
+                        now_micros,
+                        &mut route_event,
+                        &mut pending_task,
+                        &mut unrouted_event,
+                    );
+                    Self::emit_title_action_trace(title_trace.as_ref(), index, &action);
                     break;
                 }
             }
@@ -6239,6 +6907,7 @@ pub struct Session {
     audio_stop: Arc<AtomicBool>,
     leases: Arc<AtomicUsize>,
     directories: Option<Directories>,
+    trace: Option<TraceSink>,
     pump: Mutex<Pump>,
 }
 
@@ -6287,10 +6956,19 @@ impl Session {
     }
 
     fn build(session_epoch: u64, clock: Box<dyn Clock + Send + Sync>, device: AudioDevice) -> Self {
+        Self::build_with_trace(session_epoch, clock, device, TraceSink::from_env())
+    }
+
+    fn build_with_trace(
+        session_epoch: u64,
+        clock: Box<dyn Clock + Send + Sync>,
+        device: AudioDevice,
+        trace: Option<TraceSink>,
+    ) -> Self {
         let clock: Arc<dyn Clock + Send + Sync> = Arc::from(clock);
         let audio_stop = Arc::new(AtomicBool::new(false));
         let audio = AudioOutput::new(device, Arc::clone(&audio_stop));
-        Self {
+        let session = Self {
             session_epoch,
             context_epoch: CONTEXT_EPOCH,
             output_epoch: OUTPUT_EPOCH,
@@ -6298,7 +6976,33 @@ impl Session {
             audio_stop,
             leases: Arc::new(AtomicUsize::new(0)),
             directories: None,
-            pump: Mutex::new(Pump::new(clock, audio)),
+            trace: trace.clone(),
+            pump: Mutex::new(Pump::new(clock, audio, trace)),
+        };
+        if let Some(trace) = session.trace.as_ref() {
+            trace.emit(
+                "session_start",
+                None,
+                None,
+                json!({
+                    "session_epoch": session.session_epoch,
+                    "context_epoch": session.context_epoch,
+                    "output_epoch": session.output_epoch,
+                }),
+            );
+        }
+        session
+    }
+
+    /// Emit a checkpoint marker on the behavior trace when tracing is enabled.
+    pub fn emit_checkpoint(&self, checkpoint: &str) {
+        if let Some(trace) = self.trace.as_ref() {
+            trace.emit(
+                "checkpoint",
+                None,
+                Some(checkpoint),
+                json!({"session_epoch": self.session_epoch}),
+            );
         }
     }
 
@@ -6316,6 +7020,34 @@ impl Session {
 
     pub fn surface(&self) -> abi::SurfaceInfo {
         self.lock_pump().surface_info()
+    }
+
+    /// Request a new host-frame extent. The canvas keeps its logical base
+    /// resolution and is scaled into this frame on the next publication.
+    pub fn request_render_extent(&self, width: u32, height: u32) -> Result<(), NativeFailure> {
+        if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+            return Err(NativeFailure::new(
+                abi::INVALID_ARGUMENT,
+                "LUCA_EXTENT",
+                "render extent is outside its range",
+            ));
+        }
+        let mut pump = self.lock_pump();
+        pump.config.screen.frame_width = Some(width);
+        pump.config.screen.frame_height = Some(height);
+        pump.interface.config = pump.config.clone();
+        if let Some(trace) = self.trace.as_ref() {
+            trace.emit(
+                "render_extent",
+                None,
+                None,
+                json!({
+                    "width": width,
+                    "height": height,
+                }),
+            );
+        }
+        Ok(())
     }
 
     /// Install the resolved save/cache directories for this session.
@@ -6354,11 +7086,28 @@ impl Session {
 
     /// Write a save container, thumbnail included, below the declared save root.
     pub fn write_save(&self, save: &crate::save::SaveFile, name: &str) -> Result<PathBuf, LucaError> {
-        let directories = self.directories.as_ref().ok_or_else(|| {
-            LucaError::Invalid("session has no declared save directory".to_string())
-        })?;
-        directories.save_path(Path::new(name))?;
-        save.write(&directories.save_directory, name)
+        let result = match self.directories.as_ref() {
+            Some(directories) => directories
+                .save_path(Path::new(name))
+                .and_then(|_| save.write(&directories.save_directory, name)),
+            None => Err(LucaError::Invalid(
+                "session has no declared save directory".to_string(),
+            )),
+        };
+        if let Some(trace) = self.trace.as_ref() {
+            trace.emit(
+                "save_event",
+                None,
+                None,
+                json!({
+                    "event": "write_save",
+                    "ok": result.is_ok(),
+                    "name_len": name.len(),
+                    "name_hash": native_save::fnv1a64(name.as_bytes()),
+                }),
+            );
+        }
+        result
     }
 
     /// Write one native slot below the declared save directory only.
@@ -6367,10 +7116,40 @@ impl Session {
         draft: &native_save::NativeSlotWrite,
         options: native_save::NativeWriteOptions,
     ) -> Result<native_save::NativeWriteOutcome, LucaError> {
-        let directories = self.directories.as_ref().ok_or_else(|| {
-            LucaError::Invalid("session has no declared save directory".to_string())
-        })?;
-        native_save::write_slot(&directories.save_directory, draft, options)
+        self.write_native_slot_event("write_native_slot", draft, options)
+    }
+
+    fn write_native_slot_event(
+        &self,
+        event: &str,
+        draft: &native_save::NativeSlotWrite,
+        options: native_save::NativeWriteOptions,
+    ) -> Result<native_save::NativeWriteOutcome, LucaError> {
+        let result = match self.directories.as_ref() {
+            Some(directories) => {
+                native_save::write_slot(&directories.save_directory, draft, options)
+            }
+            None => Err(LucaError::Invalid(
+                "session has no declared save directory".to_string(),
+            )),
+        };
+        if let Some(trace) = self.trace.as_ref() {
+            trace.emit(
+                "save_event",
+                None,
+                None,
+                json!({
+                    "event": event,
+                    "slot": draft.slot,
+                    "variant": draft.variant.label(),
+                    "ok": result.is_ok(),
+                    "written": result.as_ref().map_or(0, |outcome| outcome.written.len()),
+                    "removed": result.as_ref().map_or(0, |outcome| outcome.removed.len()),
+                    "backups": result.as_ref().map_or(0, |outcome| outcome.backups.len()),
+                }),
+            );
+        }
+        result
     }
 
     /// Write a core snapshot back to a native slot below the declared save
@@ -6381,7 +7160,7 @@ impl Session {
         options: native_save::NativeWriteOptions,
     ) -> Result<native_save::NativeWriteOutcome, LucaError> {
         let draft = native_save::NativeSlotWrite::from_core_save(save)?;
-        self.write_native_slot(&draft, options)
+        self.write_native_slot_event("write_native_save", &draft, options)
     }
 
     /// Decode the imported system slot when one is present.
@@ -6400,10 +7179,28 @@ impl Session {
         system: &crate::save::system::SystemSaveData,
         options: native_save::NativeWriteOptions,
     ) -> Result<native_save::NativeWriteOutcome, LucaError> {
-        let directories = self.directories.as_ref().ok_or_else(|| {
-            LucaError::Invalid("session has no declared save directory".to_string())
-        })?;
-        system.write(&directories.save_directory, options)
+        let result = match self.directories.as_ref() {
+            Some(directories) => system.write(&directories.save_directory, options),
+            None => Err(LucaError::Invalid(
+                "session has no declared save directory".to_string(),
+            )),
+        };
+        if let Some(trace) = self.trace.as_ref() {
+            trace.emit(
+                "save_event",
+                None,
+                None,
+                json!({
+                    "event": "write_native_system",
+                    "slot": native_save::SYSTEM_SLOT,
+                    "ok": result.is_ok(),
+                    "written": result.as_ref().map_or(0, |outcome| outcome.written.len()),
+                    "removed": result.as_ref().map_or(0, |outcome| outcome.removed.len()),
+                    "backups": result.as_ref().map_or(0, |outcome| outcome.backups.len()),
+                }),
+            );
+        }
+        result
     }
 
     /// Persist shared system progress (native system slot when loaded and the
@@ -6413,10 +7210,34 @@ impl Session {
         store: &crate::save::system::SystemDataStore,
         options: native_save::NativeWriteOptions,
     ) -> Result<crate::save::system::SystemWriteOutcome, LucaError> {
-        let directories = self.directories.as_ref().ok_or_else(|| {
-            LucaError::Invalid("session has no declared save directory".to_string())
-        })?;
-        store.persist(&directories.save_directory, options)
+        let result = match self.directories.as_ref() {
+            Some(directories) => store.persist(&directories.save_directory, options),
+            None => Err(LucaError::Invalid(
+                "session has no declared save directory".to_string(),
+            )),
+        };
+        if let Some(trace) = self.trace.as_ref() {
+            let (ok, native_written, sidecar_written) = match &result {
+                Ok(outcome) => (
+                    true,
+                    outcome.native.as_ref().map_or(0, |item| item.written.len()),
+                    outcome.sidecar.as_ref().map_or(0, |item| item.written.len()),
+                ),
+                Err(_) => (false, 0, 0),
+            };
+            trace.emit(
+                "save_event",
+                None,
+                None,
+                json!({
+                    "event": "persist_system_data",
+                    "ok": ok,
+                    "native_written": native_written,
+                    "sidecar_written": sidecar_written,
+                }),
+            );
+        }
+        result
     }
 
     /// Read original slot samples from `directory` without modifying them and
@@ -6424,7 +7245,30 @@ impl Session {
     /// files are counted and leave any previously imported slot untouched;
     /// the running session continues with its state unchanged.
     pub fn import_native_saves(&self, directory: &Path) -> Result<native_save::NativeDirectoryImport, LucaError> {
-        let report = native_save::import_directory(directory)?;
+        let imported = native_save::import_directory(directory);
+        if let Some(trace) = self.trace.as_ref() {
+            let fields = match &imported {
+                Ok(report) => json!({
+                    "event": "import_native_saves",
+                    "ok": true,
+                    "accepted": report.slots.len(),
+                    "rejected": report.rejected.len(),
+                    "ignored": report.ignored,
+                    "skipped": report.skipped,
+                    "digest": report.slots_digest(),
+                }),
+                Err(_) => json!({
+                    "event": "import_native_saves",
+                    "ok": false,
+                    "accepted": 0,
+                    "rejected": 0,
+                    "ignored": 0,
+                    "skipped": 0,
+                }),
+            };
+            trace.emit("save_event", None, None, fields);
+        }
+        let report = imported?;
         let mut pump = self.lock_pump();
         pump.native_slots_rejected += report.rejected.len();
         pump.native_slots_ignored += report.ignored;
@@ -7117,6 +7961,11 @@ impl Session {
                 "input queue is full",
             ));
         }
+        if let Some(trace) = self.trace.as_ref() {
+            for record in &records {
+                trace.emit("ui_input", None, None, input_trace_fields(record));
+            }
+        }
         pump.inputs.extend(records);
         Ok(())
     }
@@ -7231,14 +8080,22 @@ impl Session {
         if self.is_cancelled() {
             return Err(cancelled());
         }
+        let mut fields = output_audio_trace_fields(&command);
         let mut pump = self.lock_pump();
-        pump.audio.send(command).map_err(|_| {
+        let result = pump.audio.send(command).map_err(|_| {
             NativeFailure::new(
                 abi::CORE_ERROR,
                 "LUCA_AUDIO",
                 "audio output is unavailable",
             )
-        })
+        });
+        if let Some(trace) = self.trace.as_ref() {
+            if let Some(object) = fields.as_object_mut() {
+                object.insert("ok".to_string(), json!(result.is_ok()));
+            }
+            trace.emit("audio_command", None, None, fields);
+        }
+        result
     }
 
     /// Drop the session's reference to the last published frame.
@@ -7319,6 +8176,101 @@ fn native_bodies_totals(bodies: &BTreeMap<u32, NativeBodyState>) -> NativeBodyTo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TraceTestClock;
+
+    impl Clock for TraceTestClock {
+        fn now_micros(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn behavior_trace_records_normalized_session_events() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "luca-session-trace-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("trace.jsonl");
+        let trace = TraceSink::open(&path).expect("trace opens");
+        let session = Session::build_with_trace(
+            7,
+            Box::new(TraceTestClock),
+            AudioDevice::Null,
+            Some(trace),
+        );
+        session.emit_checkpoint("title");
+        let event = abi::InputEvent {
+            kind: abi::INPUT_KEY,
+            pressed: 1,
+            repeat: 0,
+            button: 0,
+            physical_key: abi::Bytes::from_static(b"Escape"),
+            logical_key: abi::Bytes::from_static(b"Escape"),
+            x: 0.0,
+            y: 0.0,
+            displayed: abi::FrameIdentity::default(),
+            window: abi::WindowState {
+                drawable_width: 1920,
+                drawable_height: 1080,
+                scale_factor: 1.0,
+                focused: 1,
+                suspended: 0,
+            },
+        };
+        session.input(&[event]).expect("input queues");
+        session
+            .send_audio(AudioCommand::StopAllSe)
+            .expect("audio command queues");
+        let _ = session.close();
+        drop(session);
+
+        let text = std::fs::read_to_string(&path).expect("trace reads");
+        assert!(!text.contains("Escape"), "raw key text must not enter trace");
+        assert!(
+            !text.contains(&root.to_string_lossy().to_string()),
+            "host paths must not enter trace"
+        );
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid jsonl line"))
+            .collect();
+        let kinds: Vec<&str> = lines
+            .iter()
+            .filter_map(|line| line["kind"].as_str())
+            .collect();
+        assert_eq!(kinds.first().copied(), Some("session_start"));
+        assert!(kinds.contains(&"checkpoint"));
+        assert!(kinds.contains(&"ui_input"));
+        assert!(kinds.contains(&"audio_command"));
+        let input = lines
+            .iter()
+            .find(|line| line["kind"] == "ui_input")
+            .expect("ui_input event");
+        assert_eq!(input["fields"]["key"], "escape");
+        assert_eq!(input["fields"]["kind"], abi::INPUT_KEY);
+        assert!(input["fields"]["key_hash"].as_u64().is_some());
+        let checkpoint = lines
+            .iter()
+            .find(|line| line["kind"] == "checkpoint")
+            .expect("checkpoint event");
+        assert_eq!(checkpoint["checkpoint"], "title");
+        let audio = lines
+            .iter()
+            .find(|line| line["kind"] == "audio_command")
+            .expect("audio event");
+        assert_eq!(audio["fields"]["command"], "stop_all_se");
+        assert_eq!(audio["fields"]["ok"], true);
+        let start = lines
+            .iter()
+            .find(|line| line["kind"] == "session_start")
+            .expect("session_start event");
+        assert_eq!(start["fields"]["session_epoch"], 7);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn bgm_control_and_tick_durations_map_to_fade_intents() {

@@ -1283,6 +1283,46 @@ impl GlobalConfig {
         Ok(self.apply_system_scan(&scan))
     }
 
+    /// Apply the engine's native configuration fields that have verified
+    /// layouts (variant A `config2.dat` and variant B `config.dat` screen
+    /// mode). The native document bytes are never rewritten here; unknown
+    /// payload fields stay opaque.
+    pub fn apply_native_engine_fields(
+        &mut self,
+        scan: &SystemScan,
+        variant: crate::save::native::NativeVariant,
+    ) -> Vec<ConfigIssue> {
+        let mut issues = Vec::new();
+        for file in &scan.files {
+            if !file.name.eq_ignore_ascii_case("config.dat")
+                && !file.name.eq_ignore_ascii_case("config2.dat")
+            {
+                continue;
+            }
+            let Ok(document) = native::parse(&file.bytes) else {
+                continue;
+            };
+            match document.read_native_screen_mode(variant) {
+                Ok(Some(fullscreen)) => {
+                    self.options.window_mode = if fullscreen {
+                        "fullscreen".to_string()
+                    } else {
+                        "window".to_string()
+                    };
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.diagnostics.invalid_fields += 1;
+                    issues.push(ConfigIssue {
+                        key: format!("{}.screen_mode", file.name.to_ascii_lowercase()),
+                        message: error.to_string(),
+                    });
+                }
+            }
+        }
+        issues
+    }
+
     /// Apply an already scanned system-file set. Text files override fields;
     /// opaque and container files are preserved and counted.
     pub fn apply_system_scan(&mut self, scan: &SystemScan) -> Vec<ConfigIssue> {
@@ -1462,6 +1502,87 @@ fn detect_base_resolution(index: &ResourceIndex) -> Option<u32> {
         }
     }
     candidates.iter().next_back().copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::param::{SystemFile, SystemFileKind};
+    use crate::save::native::NativeVariant;
+
+    fn config2_scan(mode: u8) -> SystemScan {
+        let payload = [0u8, mode, 0, 0, 0, 0];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(b"config2\0");
+        bytes.extend_from_slice(&payload);
+        SystemScan {
+            files: vec![SystemFile {
+                name: "config2.dat".to_string(),
+                relative: "config2.dat".to_string(),
+                kind: SystemFileKind::Opaque,
+                bytes,
+                unrecorded_fields: 0,
+            }],
+            skipped: Vec::new(),
+        }
+    }
+
+    fn variant_b_config_scan(mode: u8) -> SystemScan {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(b"config\0");
+        bytes.extend_from_slice(&[0x09, 0x01, 0x00]);
+        bytes.extend_from_slice(&7u32.to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&[mode, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01]);
+        bytes.extend_from_slice(&[0x00, 0x00, 0x00]);
+        SystemScan {
+            files: vec![SystemFile {
+                name: "config.dat".to_string(),
+                relative: "config.dat".to_string(),
+                kind: SystemFileKind::Opaque,
+                bytes,
+                unrecorded_fields: 0,
+            }],
+            skipped: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn native_engine_fields_apply_variant_b_config_screen_mode() {
+        let mut variant_b = GlobalConfig::with_frame(1920, 1080);
+        variant_b.options.window_mode = "fullscreen".to_string();
+        assert!(variant_b
+            .apply_native_engine_fields(&variant_b_config_scan(0), NativeVariant::Md5)
+            .is_empty());
+        assert_eq!(variant_b.options.window_mode, "window");
+
+        let mut variant_a = GlobalConfig::with_frame(1920, 1080);
+        variant_a.options.window_mode = "window".to_string();
+        assert!(variant_a
+            .apply_native_engine_fields(&variant_b_config_scan(0), NativeVariant::Xxh64)
+            .is_empty());
+        assert_eq!(variant_a.options.window_mode, "window");
+    }
+
+    #[test]
+    fn native_engine_fields_apply_variant_a_screen_mode_only() {
+        let scan = config2_scan(0);
+        let mut variant_a = GlobalConfig::with_frame(1920, 1080);
+        variant_a.options.window_mode = "fullscreen".to_string();
+        assert!(variant_a
+            .apply_native_engine_fields(&scan, NativeVariant::Xxh64)
+            .is_empty());
+        assert_eq!(variant_a.options.window_mode, "window");
+
+        let mut variant_b = GlobalConfig::with_frame(1920, 1080);
+        variant_b.options.window_mode = "window".to_string();
+        assert!(variant_b
+            .apply_native_engine_fields(&scan, NativeVariant::Md5)
+            .is_empty());
+        assert_eq!(variant_b.options.window_mode, "window");
+    }
 }
 
 
