@@ -838,6 +838,7 @@ mod tests {
             channel: 0xff,
             level: 0x0000,
             duration: None,
+            fade2: None,
         });
         for level in &mixer.se_levels[..SE_CHANNELS] {
             assert_eq!(level.value_at(0), 0.0);
@@ -855,6 +856,7 @@ mod tests {
             channel: 5,
             level: 0x0000,
             duration: None,
+            fade2: None,
         });
         assert_eq!(mixer.se_levels[5].value_at(0), 0.0);
         assert_eq!(mixer.se_levels[4].value_at(0), 1.0);
@@ -868,6 +870,7 @@ mod tests {
                 channel,
                 level: 0x0000,
                 duration: None,
+                fade2: None,
             });
         }
         assert_eq!(mixer.se_levels[7].value_at(0), 1.0);
@@ -879,6 +882,7 @@ mod tests {
             channel: 0,
             level: 0x0000,
             duration: Some(10),
+            fade2: None,
         });
         assert_eq!(mixer.bgm_level.value_at(0), 1.0);
         assert_eq!(mixer.bgm_level.value_at(10), 0.0);

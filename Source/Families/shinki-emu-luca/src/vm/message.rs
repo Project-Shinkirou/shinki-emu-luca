@@ -29,6 +29,8 @@ pub struct Message {
     /// Bytes after the third text slot. Observed as one or five bytes in the
     /// reference scripts; kept verbatim because its meaning is still open.
     pub trailer: Vec<u8>,
+    /// Second message body in the seven-field second-variant layout.
+    pub secondary: Option<String>,
 }
 
 /// One decoded `SELECT` record.
@@ -49,6 +51,8 @@ pub struct CloseWindow {
     pub value: Option<u16>,
     /// Optional trailing byte, observed as `1` when present. Meaning is open.
     pub flag: Option<u8>,
+    /// Second trailing byte in the four-byte second-variant form.
+    pub second_flag: Option<u8>,
 }
 
 /// One decoded `MESSAGE_AR_SET` record. The reference scripts contain no
@@ -86,6 +90,10 @@ pub struct LogBegin {
     pub texts: [String; TEXT_SLOTS],
     /// Trailing byte, observed as `0x10` or `0x11`; meaning is open.
     pub trailer: u8,
+    /// Second-variant task index when the record carries one.
+    pub task: Option<u16>,
+    /// Second-variant trailing signed word.
+    pub tail: Option<i16>,
 }
 
 /// One decoded `LOG_END` record.
@@ -181,7 +189,7 @@ pub fn decode_with(
     let layout = profile.layout();
 
     match semantic {
-        Sem::Message => decode_message(body, layout),
+        Sem::Message => decode_message(body, layout, profile.is_second_recorded_variant()),
         Sem::MessageClear => {
             if !body.is_empty() {
                 return Ok(Decoded::Unrecorded(
@@ -191,10 +199,13 @@ pub fn decode_with(
             Ok(Decoded::Event(EventKind::Clear))
         }
         Sem::MessageArSet => decode_message_ar_set(body),
-        Sem::FadeWindow => decode_fade_window(body),
+        Sem::FadeWindow => decode_fade_window(body, profile.is_second_recorded_variant()),
         Sem::Select => decode_select(body, layout),
-        Sem::CloseWindow => Ok(decode_close_window(body)),
-        Sem::LogBegin => decode_log_begin(body, layout),
+        Sem::CloseWindow => Ok(decode_close_window(
+            body,
+            profile.is_second_recorded_variant(),
+        )),
+        Sem::LogBegin => decode_log_begin(body, layout, profile.is_second_recorded_variant()),
         Sem::LogBreak => {
             if !body.is_empty() {
                 return Ok(Decoded::Unrecorded(
@@ -211,13 +222,46 @@ pub fn decode_with(
             }
             Ok(Decoded::Event(EventKind::LogPause))
         }
-        Sem::LogEnd => decode_log_end(body, layout),
+        Sem::LogEnd => decode_log_end(body, layout, profile.is_second_recorded_variant()),
         _ => unreachable!("the match above accepts only message-family semantics"),
     }
 }
 
-fn decode_message(body: &[u8], layout: ScriptLayout) -> Result<Decoded, LucaError> {
+fn decode_message(
+    body: &[u8],
+    layout: ScriptLayout,
+    second_variant: bool,
+) -> Result<Decoded, LucaError> {
     let (voice_id, rest) = take_u16(body, "MESSAGE voice id")?;
+    if second_variant {
+        let Some((first, rest)) = take_text16(rest)? else {
+            return Ok(Decoded::Unrecorded(
+                "MESSAGE first body is not a length-prefixed UTF-16 field",
+            ));
+        };
+        let trailer = rest.to_vec();
+        let (_, rest) = take_u16(rest, "MESSAGE header word")?;
+        let (_, rest) = take_u16(rest, "MESSAGE header high word")?;
+        let (_, rest) = take_u16(rest, "MESSAGE header low word")?;
+        let (_, rest) = take_u16(rest, "MESSAGE selector word")?;
+        let Some((second, rest)) = take_text16(rest)? else {
+            return Ok(Decoded::Unrecorded(
+                "MESSAGE second body is not a length-prefixed UTF-16 field",
+            ));
+        };
+        let (_, rest) = take_u16(rest, "MESSAGE trailing word")?;
+        if !rest.is_empty() {
+            return Ok(Decoded::Unrecorded(
+                "MESSAGE carries bytes after the trailing word",
+            ));
+        }
+        return Ok(Decoded::Event(EventKind::Message(Message {
+            voice_id,
+            texts: [first, String::new(), String::new()],
+            trailer,
+            secondary: Some(second),
+        })));
+    }
     if layout.is_single() {
         let Some((jp, rest)) = take_text16(rest)? else {
             return Ok(Decoded::Unrecorded(
@@ -228,6 +272,7 @@ fn decode_message(body: &[u8], layout: ScriptLayout) -> Result<Decoded, LucaErro
             voice_id,
             texts: [jp, String::new(), String::new()],
             trailer: rest.to_vec(),
+            secondary: None,
         })));
     }
     let Some((jp, rest)) = take_text16(rest)? else {
@@ -249,10 +294,38 @@ fn decode_message(body: &[u8], layout: ScriptLayout) -> Result<Decoded, LucaErro
         voice_id,
         texts: [jp, en, cn],
         trailer: rest.to_vec(),
+        secondary: None,
     })))
 }
 
 fn decode_select(body: &[u8], layout: ScriptLayout) -> Result<Decoded, LucaError> {
+    if let Some((header, mut rest)) = body.split_at_checked(8) {
+        let variable = u16::from_le_bytes([header[0], header[1]]);
+        let count = u16::from_le_bytes([header[6], header[7]]);
+        if count > 0 {
+            let mut labels = Vec::with_capacity(usize::from(count));
+            let mut valid = true;
+            for _ in 0..count {
+                match take_text16(rest) {
+                    Ok(Some((label, tail))) => {
+                        labels.push(label);
+                        rest = tail;
+                    }
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid && rest.len() == 4 {
+                return Ok(Decoded::Event(EventKind::Select(Select {
+                    variable,
+                    texts: [labels.join("$d"), String::new(), String::new()],
+                    choices: count,
+                })));
+            }
+        }
+    }
     let Some((header, mut rest)) = body.split_at_checked(8) else {
         return Err(LucaError::Invalid(
             "SELECT header needs four words".to_string(),
@@ -295,30 +368,36 @@ fn decode_select(body: &[u8], layout: ScriptLayout) -> Result<Decoded, LucaError
 }
 
 fn decode_message_ar_set(body: &[u8]) -> Result<Decoded, LucaError> {
-    if !body.len().is_multiple_of(2) {
+    if !body.is_empty() {
         return Ok(Decoded::Unrecorded(
-            "MESSAGE_AR_SET operand length is not an even word count",
+            "MESSAGE_AR_SET carries bytes after the fixed words",
         ));
     }
-    let Some((head, extra)) = body.split_at_checked(2) else {
-        return Ok(Decoded::Event(EventKind::MessageArSet(MessageArSet {
-            value: None,
-            extra: Vec::new(),
-        })));
-    };
     Ok(Decoded::Event(EventKind::MessageArSet(MessageArSet {
-        value: Some(u16::from_le_bytes([head[0], head[1]])),
-        extra: extra.to_vec(),
+        value: None,
+        extra: Vec::new(),
     })))
 }
 
-fn decode_fade_window(body: &[u8]) -> Result<Decoded, LucaError> {
+fn decode_fade_window(body: &[u8], second_variant: bool) -> Result<Decoded, LucaError> {
     if !body.len().is_multiple_of(2) {
         return Ok(Decoded::Unrecorded(
             "FADE_WINDOW operand length is not an even word count",
         ));
     }
     let value = |bytes: &[u8]| u16::from_le_bytes([bytes[0], bytes[1]]);
+    if second_variant {
+        if body.len() != 4 {
+            return Ok(Decoded::Unrecorded(
+                "FADE_WINDOW requires exactly two i16 operands",
+            ));
+        }
+        return Ok(Decoded::Event(EventKind::FadeWindow(FadeWindow {
+            target: Some(value(&body[..2])),
+            ticks: Some(value(&body[2..4])),
+            extra: Vec::new(),
+        })));
+    }
     match body.len() {
         0 => Ok(Decoded::Event(EventKind::FadeWindow(FadeWindow {
             target: None,
@@ -338,58 +417,114 @@ fn decode_fade_window(body: &[u8]) -> Result<Decoded, LucaError> {
     }
 }
 
-fn decode_close_window(body: &[u8]) -> Decoded {
+fn decode_close_window(body: &[u8], second_variant: bool) -> Decoded {
     match body {
         [] => Decoded::Event(EventKind::CloseWindow(CloseWindow {
             value: None,
             flag: None,
+            second_flag: None,
         })),
         [low, high] => Decoded::Event(EventKind::CloseWindow(CloseWindow {
             value: Some(u16::from_le_bytes([*low, *high])),
             flag: None,
+            second_flag: None,
         })),
         [low, high, flag] => Decoded::Event(EventKind::CloseWindow(CloseWindow {
             value: Some(u16::from_le_bytes([*low, *high])),
             flag: Some(*flag),
+            second_flag: None,
         })),
+        [low, high, flag, second] if second_variant => {
+            Decoded::Event(EventKind::CloseWindow(CloseWindow {
+                value: Some(u16::from_le_bytes([*low, *high])),
+                flag: Some(*flag),
+                second_flag: Some(*second),
+            }))
+        }
         _ => Decoded::Unrecorded("CLOSE_WINDOW operand length is not recorded"),
     }
 }
 
-fn decode_log_begin(body: &[u8], layout: ScriptLayout) -> Result<Decoded, LucaError> {
-    let (header_word, rest) = take_u16(body, "LOG_BEGIN header word")?;
-    let Some((&header_byte, mut rest)) = rest.split_first() else {
-        return Err(LucaError::Invalid(
-            "LOG_BEGIN header byte is missing".to_string(),
-        ));
-    };
-    let mut texts: [String; TEXT_SLOTS] = Default::default();
-    let slots = usize::from(layout.text_slots);
-    for text in texts.iter_mut().take(slots) {
-        let Some((value, tail)) = take_text16(rest)? else {
+fn decode_log_begin(
+    body: &[u8],
+    layout: ScriptLayout,
+    second_variant: bool,
+) -> Result<Decoded, LucaError> {
+    if second_variant {
+        let Some((&header_byte, rest)) = body.split_first() else {
+            return Ok(Decoded::Unrecorded("LOG_BEGIN header byte is missing"));
+        };
+        let (header_word, rest) = take_u16(rest, "LOG_BEGIN header word")?;
+        let mut texts: [String; TEXT_SLOTS] = Default::default();
+        let Some((value, rest)) = take_text16(rest)? else {
             return Ok(Decoded::Unrecorded(
                 "LOG_BEGIN text slot is not a length-prefixed UTF-16 field",
             ));
         };
-        *text = value;
-        rest = tail;
+        if !rest.is_empty() {
+            return Ok(Decoded::Unrecorded(
+                "LOG_BEGIN carries bytes after the direct operands",
+            ));
+        }
+        texts[0] = value;
+        return Ok(Decoded::Event(EventKind::LogBegin(LogBegin {
+            header_word,
+            header_byte,
+            texts,
+            trailer: 0,
+            task: None,
+            tail: None,
+        })));
     }
-    let [trailer] = rest else {
-        return Ok(Decoded::Unrecorded(
-            "LOG_BEGIN trailer is not the recorded single byte",
+    let Some((&header_byte, rest)) = body.split_first() else {
+        return Err(LucaError::Invalid(
+            "LOG_BEGIN header byte is missing".to_string(),
         ));
+    };
+    let (header_word, mut rest) = take_u16(rest, "LOG_BEGIN header word")?;
+    let mut texts: [String; TEXT_SLOTS] = Default::default();
+    let slots = usize::from(layout.text_slots);
+    let mut filled = 0usize;
+    while filled < slots && !rest.is_empty() {
+        match take_text16(rest) {
+            Ok(Some((value, tail))) => {
+                texts[filled] = value;
+                filled += 1;
+                rest = tail;
+            }
+            Ok(None) => break,
+            Err(error) => return Err(error),
+        }
+    }
+    let trailer = match rest {
+        [] => 0,
+        [trailer] => *trailer,
+        _ => {
+            return Ok(Decoded::Unrecorded(
+                "LOG_BEGIN trailer is not the recorded single byte",
+            ));
+        }
     };
     Ok(Decoded::Event(EventKind::LogBegin(LogBegin {
         header_word,
         header_byte,
         texts,
-        trailer: *trailer,
+        trailer,
+        task: None,
+        tail: None,
     })))
 }
 
-fn decode_log_end(body: &[u8], layout: ScriptLayout) -> Result<Decoded, LucaError> {
+fn decode_log_end(
+    body: &[u8],
+    layout: ScriptLayout,
+    second_variant: bool,
+) -> Result<Decoded, LucaError> {
     let (code, arguments) = take_u16(body, "LOG_END code")?;
-    let recorded = if layout.is_single() {
+    let recorded = if second_variant {
+        // T22 B: LOG_END reads four signed i16 operands (8 bytes total).
+        arguments.len() == 6
+    } else if layout.is_single() {
         matches!((code, arguments.len()), (0, 0) | (0, 2) | (1, 0))
     } else {
         matches!(

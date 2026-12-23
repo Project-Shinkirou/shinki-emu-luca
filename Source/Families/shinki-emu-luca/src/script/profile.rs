@@ -248,7 +248,7 @@ mod tests {
             .find(|entry| entry.name == "MESSAGE")
             .expect("recorded table has MESSAGE");
         assert_eq!(profile.semantic(message.opcode + 2), Some(Sem::Message));
-        assert_eq!(profile.semantic(message.opcode), None);
+        assert_eq!(profile.semantic(message.opcode), Some(Sem::ShakelistSet));
     }
 
     #[test]

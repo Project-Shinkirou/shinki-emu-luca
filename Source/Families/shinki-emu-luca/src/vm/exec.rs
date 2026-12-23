@@ -56,7 +56,7 @@ use crate::vm::message::{self, Decoded, Event, EventKind};
 use crate::vm::movie::{self, MovieCommand};
 use crate::vm::state::{
     Applied, State, WAIT_STATE_BLOCKED, WaitScanReport, WaitScanState, auto_skip_cleanup,
-    fixed_body, fixed_words, scan_wait_frame, split_expression,
+    decode_utf16, fixed_body, fixed_words, scan_wait_frame, split_expression,
 };
 
 /// Assumed rate of the `WAIT` operand, which the reference uses in values whose
@@ -135,7 +135,12 @@ enum Outcome {
     Advance,
     Jump(u32),
     Call { target: u32, aux: u16 },
-    FarCall { name: String, target: u32, aux: u16 },
+    FarCall {
+        name: String,
+        target: u32,
+        aux: u16,
+        args: Vec<i32>,
+    },
     JumpScript { name: String, target: u32 },
     Return,
     End,
@@ -197,7 +202,12 @@ enum Action {
     Advance,
     Jump(u32),
     Call { target: u32, aux: u16 },
-    FarCall { name: String, target: u32, aux: u16 },
+    FarCall {
+        name: String,
+        target: u32,
+        aux: u16,
+        args: Vec<i32>,
+    },
     JumpScript { name: String, target: u32 },
     Return,
     End,
@@ -992,6 +1002,10 @@ impl Vm {
                 }),
             );
         }
+        let semantic = profile.semantic(instruction.opcode);
+        if semantic == Some(Sem::LogPause) {
+            wait_scan.continue_bit = false;
+        }
         match state.apply_with_script_slot(instruction, profile, script_slot)? {
             Applied::Handled => return Ok(Outcome::Advance),
             Applied::Unrecorded(reason) => {
@@ -1017,7 +1031,6 @@ impl Vm {
                 _ => scene::ImageInfo::from_role(scene::ImageRole::Base),
             },
         };
-        let semantic = profile.semantic(instruction.opcode);
         match scene::apply_at_with_info_and_profile(
             instruction,
             scene,
@@ -1037,6 +1050,13 @@ impl Vm {
                 return Ok(Outcome::Advance);
             }
             scene::Decoded::Applied => {
+                if semantic == Some(Sem::Draw) {
+                    if let Some(draw) = scene.draw() {
+                        wait_scan.continue_bit = draw.ctrl != 0;
+                    }
+                } else if semantic == Some(Sem::Wipe) {
+                    wait_scan.continue_bit = false;
+                }
                 if let Some(trace) = behavior_trace.as_ref() {
                     trace.emit(
                         "scene_op",
@@ -1061,6 +1081,12 @@ impl Vm {
 
         if semantic == Some(Sem::Task) {
             let body = fixed_body(instruction)?;
+            if profile.is_second_recorded_variant() && body.len() >= 2 {
+                let index = i16::from_le_bytes([body[0], body[1]]);
+                if index <= 0 {
+                    return Ok(Outcome::Advance);
+                }
+            }
             let request = crate::task::TaskRequest::from_body(body);
             let (id, recorded) = (request.id, request.has_id);
             if !recorded {
@@ -1099,14 +1125,21 @@ impl Vm {
         }
         if semantic == Some(Sem::MessageWait) && *host_blocking {
             let body = fixed_body(instruction)?;
-            if !body.is_empty() {
-                count_unrecorded(
+            match body {
+                [] => {}
+                [a, b, c, d] => {
+                    let first = i16::from_le_bytes([*a, *b]);
+                    let second = i16::from_le_bytes([*c, *d]);
+                    wait_scan.wait_timer_ticks = u32::try_from(first.max(0)).unwrap_or(0);
+                    wait_scan.wait_phase = i32::from(second);
+                }
+                _ => count_unrecorded(
                     unrecorded,
                     unrecorded_by_opcode,
                     unrecorded_reasons,
                     instruction.opcode,
-                    "wait uses a fallback duration for an unrecorded operand form",
-                );
+                    "MESSAGE_WAIT requires zero or two i16 operands",
+                ),
             }
             events.push(Event {
                 script: active.id,
@@ -1148,34 +1181,16 @@ impl Vm {
                     "WAIT_COUNT uses a fallback operand form",
                 );
             }
-            // `sub_140037B00` is the fast-skip mode guard; the handler exits
-            // without scheduling a timer while it is set.
             if wait_scan.skip_active {
                 return Ok(Outcome::Advance);
             }
             if !report.wait_flag && wait_scan.wait_state != WAIT_STATE_BLOCKED {
                 return Ok(Outcome::Advance);
             }
+            // T29 follow-up: WAIT_COUNT has no timer; arg1 is stored and the
+            // wait remains armed by the scan state until the guard clears.
+            wait_scan.wait_timer_ticks = 0;
             wait_scan.wait_phase = i32::from(parsed.flags);
-            if parsed.duration > 0 {
-                wait_scan.wait_timer_ticks = parsed.ticks.min(u64::from(u32::MAX)) as u32;
-                // The second operand >= 0 makes the handler's auto-mode guard
-                // suppress timer setup; a negative operand resets it and
-                // always schedules the first operand.
-                let timer_allowed = parsed.flags < 0 || !wait_scan.auto_active;
-                if timer_allowed {
-                    let until_micros = clock
-                        .now_micros()
-                        .saturating_add(wait_micros(parsed.ticks));
-                    return Ok(Outcome::Suspend(
-                        Suspended::Wait {
-                            until_micros,
-                            skippable: true,
-                        },
-                        StepOutcome::Waiting { until_micros },
-                    ));
-                }
-            }
             return Ok(Outcome::Suspend(
                 Suspended::Wait {
                     until_micros: SCAN_WAIT_NO_DEADLINE,
@@ -1185,6 +1200,25 @@ impl Vm {
                     until_micros: SCAN_WAIT_NO_DEADLINE,
                 },
             ));
+        }
+        if semantic == Some(Sem::WaitBskip) {
+            if wait_scan.skip_active {
+                return Ok(Outcome::Advance);
+            }
+            let body = fixed_body(instruction)?;
+            let arg0 = if body.len() >= 2 {
+                i16::from_le_bytes([body[0], body[1]])
+            } else {
+                0
+            };
+            let arg1 = if body.len() >= 4 {
+                i16::from_le_bytes([body[2], body[3]])
+            } else {
+                0
+            };
+            wait_scan.bskip_active = arg0 != 0;
+            wait_scan.wait_phase = i32::from(arg1);
+            return Ok(Outcome::Advance);
         }
         if is_scan_wait(semantic) {
             let report = scan_wait_frame(
@@ -1220,31 +1254,29 @@ impl Vm {
                     "wait uses a fallback duration for an unrecorded operand form",
                 );
             }
-            if semantic == Some(Sem::WaitBskip) && parsed.duration <= 0 {
+            if semantic == Some(Sem::WaitTime) && wait_scan.skip_active {
                 return Ok(Outcome::Advance);
             }
-            if semantic == Some(Sem::WaitBskip) && wait_scan.skip_active {
+            if semantic == Some(Sem::WaitTime)
+                && parsed.duration == 0
+                && profile.is_second_recorded_variant()
+            {
+                // T22 B: duration 0 stores the reference timestamp and
+                // returns true without suspending.
                 return Ok(Outcome::Advance);
             }
             let _ = (parsed._arg3, parsed._arg4);
-            let until_micros = clock
-                .now_micros()
-                .saturating_add(wait_micros(parsed.ticks));
-            let skippable = matches!(
-                semantic,
-                Some(Sem::Wait | Sem::WaitBskip | Sem::WaitTime)
-            );
+            let duration_micros = parsed.micros.unwrap_or_else(|| wait_micros(parsed.ticks));
+            let until_micros = clock.now_micros().saturating_add(duration_micros);
+            let skippable = matches!(semantic, Some(Sem::Wait | Sem::WaitTime));
             if let Some(semantic) = semantic {
-                if semantic == Sem::WaitBskip {
-                    wait_scan.wait_timer_ticks =
-                        parsed.ticks.min(u64::from(u32::MAX)) as u32;
-                    wait_scan.wait_phase = i32::from(parsed.flags);
-                    wait_scan.bskip_active = true;
-                } else if semantic == Sem::Wait && parsed.duration >= 0 {
+                if semantic == Sem::Wait && parsed.duration >= 0 {
                     wait_scan.wait_timer_ticks =
                         parsed.ticks.min(u64::from(u32::MAX)) as u32;
                     wait_scan.wait_phase = i32::from(parsed.flags);
                     wait_scan.bskip_active = false;
+                } else if semantic == Sem::WaitTime {
+                    wait_scan.wait_phase = i32::from(parsed.flags);
                 }
             }
             return Ok(Outcome::Suspend(
@@ -1368,6 +1400,16 @@ impl Vm {
             }
         }
 
+        if semantic == Some(Sem::CharVolume) {
+            let body = fixed_body(instruction)?;
+            let arg = body
+                .get(..2)
+                .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
+                .unwrap_or(0);
+            wait_scan.char_volume = arg as u16;
+            return Ok(Outcome::Advance);
+        }
+
         if semantic == Some(Sem::Ex) {
             // B `0x14012D1E1` and A `0x1402276C7` are the jump-table default
             // case: EX has no main-handler arm and returns without consuming
@@ -1377,7 +1419,7 @@ impl Vm {
 
         if matches!(
             semantic,
-            Some(Sem::Dialog | Sem::Printf | Sem::CharVolume)
+            Some(Sem::Dialog | Sem::Printf | Sem::TaskScrVar)
         ) {
             if fixed_words(instruction.flag).is_none() {
                 count_unrecorded(
@@ -1392,7 +1434,7 @@ impl Vm {
                 let reason = match semantic {
                     Some(Sem::Dialog) => "DIALOG operand semantics are not recorded",
                     Some(Sem::Printf) => "PRINTF operand semantics are not recorded",
-                    _ => "CHAR_VOLUME operand semantics are not recorded",
+                    _ => "TASKSCRVAR operand semantics are not recorded",
                 };
                 count_unrecorded(
                     unrecorded,
@@ -1411,12 +1453,23 @@ impl Vm {
             unresolved_conditions,
             unimplemented,
             semantic,
+            profile,
         )?;
         Ok(match action {
             Action::Advance => Outcome::Advance,
             Action::Jump(target) => Outcome::Jump(target),
             Action::Call { target, aux } => Outcome::Call { target, aux },
-            Action::FarCall { name, target, aux } => Outcome::FarCall { name, target, aux },
+            Action::FarCall {
+                name,
+                target,
+                aux,
+                args,
+            } => Outcome::FarCall {
+                name,
+                target,
+                aux,
+                args,
+            },
             Action::JumpScript { name, target } => Outcome::JumpScript { name, target },
             Action::Return => Outcome::Return,
             Action::End => Outcome::End,
@@ -1472,7 +1525,20 @@ impl Vm {
                     .index = index;
                 Ok(None)
             }
-            Outcome::FarCall { name, target, aux } => {
+            Outcome::FarCall {
+                name,
+                target,
+                aux,
+                args,
+            } => {
+                for (offset, value) in args.into_iter().enumerate() {
+                    let index = 20_001u16
+                        .checked_add(u16::try_from(offset).unwrap_or(u16::MAX))
+                        .ok_or_else(|| {
+                            LucaError::Invalid("FARCALL argument index overflows".to_string())
+                        })?;
+                    self.state.set_int(index, value);
+                }
                 let callee_slot = self
                     .script_slots
                     .as_ref()
@@ -1529,16 +1595,20 @@ impl Vm {
                 Ok(None)
             }
             Outcome::Return => {
-                let frame = self.frames.pop().ok_or_else(|| {
-                    LucaError::Invalid("return stack underflow".to_string())
-                })?;
-                self.active = Some(Active {
-                    id: frame.id,
-                    name: frame.name,
-                    script: frame.script,
-                    index: frame.index,
-                    slot: frame.slot,
-                });
+                // Both recorded variants treat RETURN/FARRETURN with an empty
+                // stack as a no-op that advances past the record (T22 empty
+                // stack paths), not as a VM error.
+                if let Some(frame) = self.frames.pop() {
+                    self.active = Some(Active {
+                        id: frame.id,
+                        name: frame.name,
+                        script: frame.script,
+                        index: frame.index,
+                        slot: frame.slot,
+                    });
+                } else {
+                    self.advance_active()?;
+                }
                 Ok(None)
             }
             Outcome::End => Ok(Some(StepOutcome::Ended)),
@@ -1576,12 +1646,15 @@ fn is_scan_wait(semantic: Option<Sem>) -> bool {
 fn is_clock_wait(semantic: Option<Sem>) -> bool {
     matches!(
         semantic,
-        Some(Sem::MessageWait | Sem::Wait | Sem::WaitBskip | Sem::WaitTime)
+        Some(Sem::MessageWait | Sem::Wait | Sem::WaitTime)
     )
 }
 
 struct WaitOperand {
     ticks: u64,
+    /// Explicit microseconds for handlers whose duration is already a time
+    /// value rather than a 60 Hz tick count.
+    micros: Option<u64>,
     duration: i32,
     flags: i16,
     /// Optional signed bytes read by the original handlers after the two
@@ -1613,21 +1686,23 @@ fn parse_wait(
     let body = fixed_body(instruction)?;
     // B `0x14012DD12` / A `0x1402286D9`: signed i16 duration, signed i16
     // flags, then two signed i8 optional arguments, each independently
-    // defaulted when the body ends early. WAIT_TIME instead carries one
-    // unsigned u16 (old SPEC §4.8).
+    // defaulted when the body ends early. WAIT_TIME instead carries an i32
+    // millisecond duration and an optional i8 mode defaulting to -1.
     let mut duration = match semantic {
         Some(Sem::WaitTime) => body
-            .get(..2)
-            .map(|bytes| i32::from(u16::from_le_bytes([bytes[0], bytes[1]])))
+            .get(..4)
+            .map(|bytes| i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
             .unwrap_or(0),
         Some(Sem::Wait) if body.len() >= 2 => i32::from(read_wait_i16(body, 0, -1)),
-        Some(Sem::WaitBskip | Sem::WaitCount) if body.len() >= 2 => {
+        Some(Sem::WaitCount) if body.len() >= 2 => {
             i32::from(read_wait_i16(body, 0, 0))
         }
         _ => 0,
     };
-    let mut flags = if matches!(semantic, Some(Sem::Wait | Sem::WaitBskip | Sem::WaitCount)) {
+    let mut flags = if matches!(semantic, Some(Sem::Wait | Sem::WaitCount)) {
         read_wait_i16(body, 2, 0)
+    } else if semantic == Some(Sem::WaitTime) {
+        i16::from(read_wait_i8(body, 4, -1))
     } else {
         0
     };
@@ -1635,9 +1710,9 @@ fn parse_wait(
     let arg4 = read_wait_i8(body, 5, -1);
     let mut recorded = match semantic {
         Some(Sem::Wait) => matches!(body.len(), 0 | 2 | 4 | 6),
-        Some(Sem::WaitBskip | Sem::WaitCount) => matches!(body.len(), 0 | 2 | 4 | 6),
-        Some(Sem::WaitTime) => body.len() == 2,
-        Some(Sem::MessageWait) => body.is_empty(),
+        Some(Sem::WaitCount) => matches!(body.len(), 0 | 2 | 4 | 6),
+        Some(Sem::WaitTime) => matches!(body.len(), 4 | 5),
+        Some(Sem::MessageWait) => matches!(body.len(), 0 | 4),
         _ => false,
     };
     let mut ticks;
@@ -1653,7 +1728,7 @@ fn parse_wait(
         recorded = true;
         ticks = 1;
     } else if semantic == Some(Sem::WaitTime) {
-        ticks = u64::try_from(duration.max(0)).unwrap_or(0);
+        ticks = 0;
     } else if duration < 0 {
         duration = 1;
         flags = 0;
@@ -1668,8 +1743,14 @@ fn parse_wait(
         recorded = false;
         ticks = 1;
     }
+    let micros = if semantic == Some(Sem::WaitTime) {
+        Some(u64::try_from(duration.max(0)).unwrap_or(0).saturating_mul(1000))
+    } else {
+        None
+    };
     Ok(WaitOperand {
         ticks,
+        micros,
         duration,
         flags,
         _arg3: arg3,
@@ -1689,6 +1770,7 @@ fn parse_action(
     unresolved_conditions: &mut usize,
     unimplemented: &mut BTreeMap<u8, usize>,
     semantic: Option<Sem>,
+    profile: &ScriptProfile,
 ) -> Result<Action, LucaError> {
     let opcode = instruction.opcode;
     let Some(semantic) = semantic.filter(|semantic| {
@@ -1748,6 +1830,24 @@ fn parse_action(
         }
         Sem::Ongoto => parse_ongoto(body, state, unresolved_conditions),
         Sem::Gosub => {
+            if profile.is_second_recorded_variant() {
+                if body.len() != 2 {
+                    return Err(LucaError::Invalid(format!(
+                        "GOSUB carries {} bytes after the fixed words, expected 2",
+                        body.len()
+                    )));
+                }
+                let target = i16::from_le_bytes([body[0], body[1]]);
+                if target < 0 {
+                    return Err(LucaError::Invalid(format!(
+                        "GOSUB target {target} is negative"
+                    )));
+                }
+                return Ok(Action::Call {
+                    target: target as u32,
+                    aux: 0,
+                });
+            }
             if body.len() != 6 {
                 return Err(LucaError::Invalid(format!(
                     "GOSUB carries {} bytes after the fixed words, expected 6",
@@ -1761,35 +1861,68 @@ fn parse_action(
             })
         }
         Sem::Jump => {
-            let Some((expression, rest)) = split_expression(body)? else {
-                return Err(LucaError::Invalid(
-                    "JUMP carries no script name expression".to_string(),
-                ));
-            };
-            let name = decode_name(expression)?;
+            let (label, rest) = decode_signed_label(body)?;
             let target = if rest.is_empty() {
                 0
             } else {
                 read_target("JUMP", rest)?
             };
-            Ok(Action::JumpScript { name, target })
+            Ok(if label.is_empty() {
+                Action::Jump(target)
+            } else {
+                Action::JumpScript {
+                    name: label,
+                    target,
+                }
+            })
         }
         Sem::Farcall => {
             if body.len() < 2 {
                 return Err(LucaError::Invalid(
-                    "FARCALL is shorter than its reserved word".to_string(),
+                    "FARCALL is shorter than its selector word".to_string(),
                 ));
             }
             let aux = u16::from_le_bytes([body[0], body[1]]);
-            let Some((expression, rest)) = split_expression(&body[2..])? else {
-                return Err(LucaError::Invalid(
-                    "FARCALL carries no script name expression".to_string(),
-                ));
+            let (name, rest) = decode_signed_label(&body[2..])?;
+            let (target, mut rest) = if rest.len() < 4 {
+                (0u32, rest)
+            } else {
+                let (target_bytes, tail) = rest.split_at(4);
+                (
+                    u32::from_le_bytes([
+                        target_bytes[0],
+                        target_bytes[1],
+                        target_bytes[2],
+                        target_bytes[3],
+                    ]),
+                    tail,
+                )
             };
+            let mut args = Vec::new();
+            while !rest.is_empty() {
+                let Some((expression, tail)) = split_expression(rest)? else {
+                    return Err(LucaError::Invalid(
+                        "FARCALL argument is not an inline expression".to_string(),
+                    ));
+                };
+                let value = match state.evaluate(expression)? {
+                    Some(value) => value,
+                    None => {
+                        *unresolved_conditions += 1;
+                        return Ok(Action::Advance);
+                    }
+                };
+                rest = tail;
+                if value == 0xcccc_ccccu32.cast_signed() {
+                    break;
+                }
+                args.push(value);
+            }
             Ok(Action::FarCall {
-                name: decode_name(expression)?,
-                target: read_target("FARCALL", rest)?,
+                name,
+                target,
                 aux,
+                args,
             })
         }
         Sem::Return | Sem::Farrreturn => {
@@ -1838,29 +1971,6 @@ fn parse_ongoto(
             "ONGOTO carries no inline selector expression".to_string(),
         ));
     };
-    let Some((count_bytes, targets)) = rest.split_at_checked(2) else {
-        return Err(LucaError::Invalid(
-            "ONGOTO carries no path count".to_string(),
-        ));
-    };
-    let count = u16::from_le_bytes([count_bytes[0], count_bytes[1]]);
-    let wide_len = 2usize
-        .checked_add(usize::from(count).checked_mul(4).ok_or_else(|| {
-            LucaError::Invalid("ONGOTO path count overflows".to_string())
-        })?)
-        .ok_or_else(|| LucaError::Invalid("ONGOTO path table overflows".to_string()))?;
-    let entry_stride = if count > 0 && rest.len() == wide_len {
-        // Count-prefixed table: two header bytes then four-byte offsets.
-        4usize
-    } else if rest.len().is_multiple_of(6) {
-        // Six-byte entries: a reserved word before each four-byte offset.
-        6usize
-    } else {
-        return Err(LucaError::Invalid(format!(
-            "ONGOTO carries {} bytes after the selector, expected count-prefixed or six-byte entries",
-            rest.len()
-        )));
-    };
     let value = match state.evaluate(expression)? {
         Some(value) => value,
         None => {
@@ -1868,32 +1978,49 @@ fn parse_ongoto(
             return Ok(Action::Advance);
         }
     };
+    let value = if value < 0 { value + 0x100 } else { value };
     if value < 0 {
         return Ok(Action::Advance);
     }
-    let Ok(index) = usize::try_from(value) else {
-        return Ok(Action::Advance);
-    };
-    let (path_count, table, offset) = if entry_stride == 4 {
-        (usize::from(count), targets, 0usize)
-    } else {
-        (rest.len() / 6, rest, 2usize)
-    };
-    if index >= path_count {
-        return Ok(Action::Advance);
+    let count = usize::try_from(value)
+        .ok()
+        .and_then(|count| count.checked_add(1))
+        .ok_or_else(|| LucaError::Invalid("ONGOTO path count overflows".to_string()))?;
+    let mut cursor = rest;
+    let mut label = String::new();
+    let mut target = -1i32;
+    for _ in 0..count {
+        let (decoded, after_label) = decode_signed_label(cursor)?;
+        if !decoded.is_empty() {
+            label = decoded;
+        }
+        let Some((target_bytes, after_target)) = after_label.split_at_checked(4) else {
+            return Err(LucaError::Invalid(
+                "ONGOTO path target is truncated".to_string(),
+            ));
+        };
+        target = i32::from_le_bytes([
+            target_bytes[0],
+            target_bytes[1],
+            target_bytes[2],
+            target_bytes[3],
+        ]);
+        cursor = after_target;
     }
-    let at = index
-        .checked_mul(entry_stride)
-        .and_then(|start| start.checked_add(offset))
-        .ok_or_else(|| LucaError::Invalid("ONGOTO path offset overflows".to_string()))?;
-    let Some(bytes) = table.get(at..at + 4) else {
-        return Err(LucaError::Invalid(
-            "ONGOTO path table is truncated".to_string(),
-        ));
+    if !cursor.is_empty() {
+        return Err(LucaError::Invalid(format!(
+            "ONGOTO carries {} trailing bytes",
+            cursor.len()
+        )));
+    }
+    let Ok(target) = u32::try_from(target) else {
+        return Ok(Action::Advance);
     };
-    Ok(Action::Jump(u32::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3],
-    ])))
+    Ok(if label.is_empty() {
+        Action::Jump(target)
+    } else {
+        Action::JumpScript { name: label, target }
+    })
 }
 
 fn read_target(name: &str, bytes: &[u8]) -> Result<u32, LucaError> {
@@ -1904,6 +2031,53 @@ fn read_target(name: &str, bytes: &[u8]) -> Result<u32, LucaError> {
         )));
     };
     Ok(u32::from_le_bytes(array))
+}
+
+/// Signed-i16-count label used by second-variant JUMP/FARCALL/ONGOTO:
+/// positive count is UTF-16 plus a terminator word, zero is empty, negative
+/// is `abs(count)` narrow bytes plus a one-byte terminator.
+fn decode_signed_label(bytes: &[u8]) -> Result<(String, &[u8]), LucaError> {
+    let Some((count_bytes, rest)) = bytes.split_at_checked(2) else {
+        return Err(LucaError::Invalid(
+            "signed label is shorter than its count word".to_string(),
+        ));
+    };
+    let count = i16::from_le_bytes([count_bytes[0], count_bytes[1]]);
+    match count {
+        0 => Ok((String::new(), rest)),
+        n if n > 0 => {
+            let units = usize::from(n as u16);
+            let bytes_needed = units
+                .checked_mul(2)
+                .and_then(|raw| raw.checked_add(2))
+                .ok_or_else(|| LucaError::Invalid("signed label length overflows".to_string()))?;
+            let Some((field, tail)) = rest.split_at_checked(bytes_needed) else {
+                return Err(LucaError::Invalid(
+                    "positive signed label is truncated".to_string(),
+                ));
+            };
+            if field[units * 2..] != [0, 0] {
+                return Err(LucaError::Invalid(
+                    "positive signed label has no terminator word".to_string(),
+                ));
+            }
+            Ok((decode_utf16(&field[..units * 2])?, tail))
+        }
+        n => {
+            let length = usize::from(n.unsigned_abs());
+            let Some((field, tail)) = rest.split_at_checked(length + 1) else {
+                return Err(LucaError::Invalid(
+                    "negative signed label is truncated".to_string(),
+                ));
+            };
+            if field[length] != 0 {
+                return Err(LucaError::Invalid(
+                    "negative signed label has no terminator byte".to_string(),
+                ));
+            }
+            Ok((decode_name(&field[..length])?, tail))
+        }
+    }
 }
 
 fn decode_name(bytes: &[u8]) -> Result<String, LucaError> {
@@ -2056,23 +2230,17 @@ mod tests {
     }
 
     #[test]
-    fn wait_bskip_sets_timer_and_bskip_flag_or_advances_when_zero() {
+    fn wait_bskip_advances_without_timer_and_sets_active_marker() {
+        let mut body = 60u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&2u16.to_le_bytes());
         let mut vm = vm_for(&[
-            Instr::new(opcode("WAIT_BSKIP"), 0, 60u16.to_le_bytes().to_vec()),
+            Instr::new(opcode("WAIT_BSKIP"), 0, body),
             Instr::new(opcode("END"), 0, Vec::new()),
         ]);
-        let expected = wait_micros(60);
-        assert_eq!(
-            vm.step(8).expect("wait"),
-            StepOutcome::Waiting {
-                until_micros: expected
-            }
-        );
-        assert_eq!(vm.wait_scan().wait_timer_ticks, 60);
+        assert_eq!(vm.step(8).expect("bskip advance"), StepOutcome::Ended);
+        assert_eq!(vm.wait_scan().wait_timer_ticks, 0);
+        assert_eq!(vm.wait_scan().wait_phase, 2);
         assert!(vm.wait_scan().bskip_active);
-        assert!(vm.skip_wait());
-        assert!(!vm.wait_scan().bskip_active);
-        assert_eq!(vm.step(8).expect("after skip"), StepOutcome::Ended);
 
         let mut empty = vm_for(&[
             Instr::new(opcode("WAIT_BSKIP"), 0, Vec::new()),
@@ -2081,24 +2249,50 @@ mod tests {
         assert_eq!(empty.step(8).expect("no wait"), StepOutcome::Ended);
         assert_eq!(empty.trace().len(), 2);
         assert_eq!(empty.unrecorded(), 0);
+        assert!(!empty.wait_scan().bskip_active);
     }
 
     #[test]
-    fn wait_count_operands_schedule_the_recorded_timer() {
+    fn wait_count_arms_scan_wait_without_timer() {
+        let mut body = 180u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&2u16.to_le_bytes());
         let mut vm = vm_for(&[
-            Instr::new(opcode("WAIT_COUNT"), 0, 180u16.to_le_bytes().to_vec()),
+            Instr::new(opcode("WAIT_COUNT"), 0, body),
             Instr::new(opcode("END"), 0, Vec::new()),
         ]);
-        let expected = wait_micros(180);
         assert_eq!(
             vm.step(8).expect("wait count"),
             StepOutcome::Waiting {
-                until_micros: expected
+                until_micros: SCAN_WAIT_NO_DEADLINE
             }
         );
-        assert_eq!(vm.wait_scan().wait_timer_ticks, 180);
+        assert_eq!(vm.wait_scan().wait_timer_ticks, 0);
+        assert_eq!(vm.wait_scan().wait_phase, 2);
         assert_eq!(vm.wait_scan().wait_state, WAIT_STATE_BLOCKED);
         assert!(vm.wait_scan().wait_flag);
+    }
+
+    #[test]
+    fn recorded_noop_opcodes_advance_without_operands() {
+        for name in [
+            "EQUV",
+            "FRAMEON",
+            "FRAMEOFF",
+            "FW",
+            "VIB_FILE",
+            "BACKJUMP_LOG_RESTORE_POINT",
+            "TEXTURE_PREFETCH",
+            "CLOSE_PRELOAD_FILE",
+            "CLEAR_UNDO_INFO",
+        ] {
+            let mut vm = vm_for(&[
+                Instr::new(opcode(name), 0, Vec::new()),
+                Instr::new(opcode("END"), 0, Vec::new()),
+            ]);
+            assert_eq!(vm.step(8).expect("noop"), StepOutcome::Ended);
+            assert_eq!(vm.unrecorded(), 0, "{name}");
+            assert!(vm.unimplemented().is_empty(), "{name}");
+        }
     }
 
     #[test]
@@ -2138,8 +2332,10 @@ mod tests {
         for (name, body) in [
             ("DIALOG", Vec::new()),
             ("PRINTF", Vec::new()),
-            ("CHAR_VOLUME", Vec::new()),
-            ("DRAW", vec![0, 0]),
+            ("TASKSCRVAR", Vec::new()),
+            ("TROPHY", vec![1, 0]),
+            ("VIB_PLAY", Vec::new()),
+            ("VIB_STOP", Vec::new()),
         ] {
             let mut vm = vm_for(&[
                 Instr::new(opcode(name), 0, body),
@@ -2176,6 +2372,922 @@ mod tests {
         assert_eq!(vm.trace().len(), 2);
         assert!(vm.unimplemented().is_empty());
         assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn second_variant_ongoto_reads_last_label_and_target() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(-1i16).to_le_bytes());
+        body.extend_from_slice(b"0");
+        body.push(0);
+        let label: Vec<u16> = "main".encode_utf16().collect();
+        body.extend_from_slice(&(label.len() as u16).to_le_bytes());
+        for unit in &label {
+            body.extend_from_slice(&unit.to_le_bytes());
+        }
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(&120u32.to_le_bytes());
+        let state = State::default();
+        let mut unresolved = 0;
+        let action = parse_ongoto(&body, &state, &mut unresolved)
+            .expect("parse ONGOTO");
+        assert!(matches!(
+            action,
+            Action::JumpScript { name, target } if name == "main" && target == 120
+        ));
+        assert_eq!(unresolved, 0);
+    }
+
+    #[test]
+    fn message_wait_records_two_i16_operands_in_host_blocking_mode() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("MESSAGE_WAIT"), 0, vec![10, 0, 2, 0]),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_host_blocking(true);
+        assert_eq!(
+            vm.step(8).expect("message wait step"),
+            StepOutcome::Message
+        );
+        assert_eq!(vm.wait_scan().wait_timer_ticks, 10);
+        assert_eq!(vm.wait_scan().wait_phase, 2);
+        assert_eq!(vm.unrecorded(), 0);
+
+        let mut empty = vm_for(&[
+            Instr::new(opcode("MESSAGE_WAIT"), 0, Vec::new()),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        empty.set_host_blocking(true);
+        assert_eq!(
+            empty.step(8).expect("empty message wait step"),
+            StepOutcome::Message
+        );
+        assert_eq!(empty.unrecorded(), 0);
+    }
+
+    #[test]
+    fn second_variant_fade_window_requires_two_i16_operands() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("FADE_WINDOW"), 0, vec![1, 0, 2, 0]),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("fade window step"), StepOutcome::Ended);
+        match &vm.events()[0].kind {
+            EventKind::FadeWindow(fade) => {
+                assert_eq!(fade.target, Some(1));
+                assert_eq!(fade.ticks, Some(2));
+                assert!(fade.extra.is_empty());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(vm.unrecorded(), 0);
+
+        let mut bad = vm_for(&[
+            Instr::new(opcode("FADE_WINDOW"), 0, vec![1, 0]),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        bad.set_profile(second_profile());
+        assert_eq!(bad.step(8).expect("bad fade window advances"), StepOutcome::Ended);
+        assert_eq!(bad.unrecorded(), 1);
+    }
+
+    #[test]
+    fn second_variant_close_window_reads_sixteen_bit_and_two_bytes() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("CLOSE_WINDOW"), 0, vec![1, 0, 2, 3]),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("close window step"), StepOutcome::Ended);
+        match &vm.events()[0].kind {
+            EventKind::CloseWindow(close) => {
+                assert_eq!(close.value, Some(1));
+                assert_eq!(close.flag, Some(2));
+                assert_eq!(close.second_flag, Some(3));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn second_variant_movie_reads_fixed_header_and_utf16_name() {
+        let mut body = vec![0u8; 18];
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&u16::from(b'M').to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("MOVIE"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("movie step"), StepOutcome::Ended);
+        match &vm.events()[0].kind {
+            EventKind::Movie(movie) => {
+                assert_eq!(movie.name, "M");
+                assert!(movie.image.is_none());
+                assert_eq!(movie.tail.len(), 18);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn farcall_reads_signed_label_target_and_expression_args() {
+        let profile = second_profile();
+        let mut params = 5i16.to_le_bytes().to_vec();
+        params.extend_from_slice(&(-4i16).to_le_bytes());
+        params.extend_from_slice(b"main\0");
+        params.extend_from_slice(&120u32.to_le_bytes());
+        params.extend_from_slice(&(-1i16).to_le_bytes());
+        params.push(b'7');
+        params.push(0);
+        let instruction = OwnedInstruction {
+            pos: 0,
+            len: (4 + params.len()) as u16,
+            opcode: opcode("FARCALL"),
+            flag: 0,
+            params,
+            pad: None,
+        };
+        let mut unresolved = 0;
+        let mut unimplemented = std::collections::BTreeMap::new();
+        let action = parse_action(
+            &instruction,
+            &State::default(),
+            &mut unresolved,
+            &mut unimplemented,
+            profile.semantic(instruction.opcode),
+            &profile,
+        )
+        .expect("parse FARCALL");
+        assert!(matches!(
+            action,
+            Action::FarCall { name, target, aux, args }
+                if name == "main" && target == 120 && aux == 5 && args == [7]
+        ));
+        assert_eq!(unresolved, 0);
+    }
+
+    #[test]
+    fn jump_reads_narrow_label_without_target() {
+        for profile in [second_profile(), ScriptProfile::default()] {
+            let mut params = (-4i16).to_le_bytes().to_vec();
+            params.extend_from_slice(b"main\0");
+            let instruction = OwnedInstruction {
+                pos: 0,
+                len: (4 + params.len()) as u16,
+                opcode: opcode("JUMP"),
+                flag: 0,
+                params,
+                pad: None,
+            };
+            let mut unresolved = 0;
+            let mut unimplemented = std::collections::BTreeMap::new();
+            let action = parse_action(
+                &instruction,
+                &State::default(),
+                &mut unresolved,
+                &mut unimplemented,
+                profile.semantic(instruction.opcode),
+                &profile,
+            )
+            .expect("parse JUMP");
+            assert!(matches!(
+                action,
+                Action::JumpScript { name, target } if name == "main" && target == 0
+            ));
+            assert_eq!(unresolved, 0);
+        }
+    }
+
+    #[test]
+    fn second_variant_task_zero_index_is_ignored() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("TASK"), 0, vec![0, 0]),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("task zero"), StepOutcome::Ended);
+        assert!(vm.pending_task().is_none());
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn arithmetic_reads_rhs_and_offset() {
+        for profile in [second_profile(), ScriptProfile::default()] {
+            let mut body = 10u16.to_le_bytes().to_vec();
+            body.extend_from_slice(&(-1i16).to_le_bytes());
+            body.push(b'5');
+            body.push(0);
+            body.extend_from_slice(&2i16.to_le_bytes());
+            let mut vm = vm_for(&[
+                Instr::new(opcode("ADD"), 0, body),
+                Instr::new(opcode("END"), 0, Vec::new()),
+            ]);
+            vm.set_profile(profile);
+            assert_eq!(vm.step(8).expect("add"), StepOutcome::Ended);
+            assert_eq!(vm.state().int(12), 5);
+            assert_eq!(vm.unrecorded(), 0);
+        }
+    }
+
+    #[test]
+    fn second_variant_varstr_alloc_rejects_slot_above_table() {
+        let mut body = 0x00c9u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&8i16.to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("VARSTR_ALLOC"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("varstr_alloc"), StepOutcome::Ended);
+        assert!(vm.state().string(0x00c9).is_none());
+        assert_eq!(vm.unrecorded(), 1);
+    }
+
+    #[test]
+    fn second_variant_varstr_alloc_reads_slot_and_capacity() {
+        let mut body = 0x0065u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&8i16.to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("VARSTR_ALLOC"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("varstr_alloc"), StepOutcome::Ended);
+        assert_eq!(
+            vm.state().string(0x0065).and_then(|var| var.capacity(0)),
+            Some(8)
+        );
+        assert_eq!(
+            vm.state().string(0x0065).and_then(|var| var.capacity(1)),
+            None
+        );
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn varstr_add_mode2_is_a_noop() {
+        let mut body = 0x0065u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&2u16.to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("VARSTR_ADD"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(vm.step(8).expect("varstr_add"), StepOutcome::Ended);
+        assert!(vm.state().string(0x0065).is_none());
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn varstr_alloc_reads_slot_and_three_capacities() {
+        let mut body = 0x0065u16.to_le_bytes().to_vec();
+        for capacity in [8u16, 9, 10] {
+            body.extend_from_slice(&capacity.to_le_bytes());
+        }
+        let mut vm = vm_for(&[
+            Instr::new(opcode("VARSTR_ALLOC"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(vm.step(8).expect("varstr_alloc"), StepOutcome::Ended);
+        let var = vm.state().string(0x0065).expect("string variable");
+        assert_eq!(var.capacity(0), Some(8));
+        assert_eq!(var.capacity(1), Some(9));
+        assert_eq!(var.capacity(2), Some(10));
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn second_variant_varstr_mode0_copies_table_text() {
+        let mut set = 0x00c9u16.to_le_bytes().to_vec();
+        set.extend_from_slice(&[1, 0, b'A', 0, 0, 0]);
+        let mut copy = 0x0065u16.to_le_bytes().to_vec();
+        copy.extend_from_slice(&0u16.to_le_bytes());
+        copy.extend_from_slice(&0x00c9u16.to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("VARSTR_SET"), 0, set),
+            Instr::new(opcode("VARSTR"), 0, copy),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("varstr"), StepOutcome::Ended);
+        assert_eq!(
+            vm.state().string(0x0065).and_then(|var| var.text(0)),
+            Some("A")
+        );
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn second_variant_varstr_mode1_reads_constant_text() {
+        let mut body = 0x0065u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&u16::from(b'A').to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("VARSTR"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("varstr"), StepOutcome::Ended);
+        assert_eq!(
+            vm.state().string(0x0065).and_then(|var| var.text(0)),
+            Some("A")
+        );
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn varstr_and_add_mode0_use_table_selectors() {
+        let mut set_source = (-1i16).to_le_bytes().to_vec();
+        set_source.push(b'x');
+        set_source.push(0);
+        set_source.extend_from_slice(&0x00c9u16.to_le_bytes());
+        for ch in ['A', 'B', 'C'] {
+            set_source.extend_from_slice(&[1, 0, ch as u8, 0, 0, 0]);
+        }
+        let mut copy = 0x0065u16.to_le_bytes().to_vec();
+        copy.extend_from_slice(&0u16.to_le_bytes());
+        for _ in 0..3 {
+            copy.extend_from_slice(&0x00c9u16.to_le_bytes());
+        }
+        let mut set_dest = 0x0066u16.to_le_bytes().to_vec();
+        set_dest.extend_from_slice(&1u16.to_le_bytes());
+        for ch in ['X', 'Y', 'Z'] {
+            set_dest.extend_from_slice(&(ch as u16).to_le_bytes());
+            set_dest.extend_from_slice(&0u16.to_le_bytes());
+        }
+        let mut append = 0x0066u16.to_le_bytes().to_vec();
+        append.extend_from_slice(&0u16.to_le_bytes());
+        for _ in 0..3 {
+            append.extend_from_slice(&0x00c9u16.to_le_bytes());
+        }
+        let mut vm = vm_for(&[
+            Instr::new(opcode("VARSTR_SET"), 0, set_source),
+            Instr::new(opcode("VARSTR"), 0, copy),
+            Instr::new(opcode("VARSTR"), 0, set_dest),
+            Instr::new(opcode("VARSTR_ADD"), 0, append),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(vm.step(8).expect("varstr mode0"), StepOutcome::Ended);
+        let copied = vm.state().string(0x0065).expect("copied variable");
+        assert_eq!(copied.text(0), Some("A"));
+        assert_eq!(copied.text(1), Some("B"));
+        assert_eq!(copied.text(2), Some("C"));
+        let appended = vm.state().string(0x0066).expect("appended variable");
+        assert_eq!(appended.text(0), Some("XA"));
+        assert_eq!(appended.text(1), Some("YB"));
+        assert_eq!(appended.text(2), Some("ZC"));
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn varstr_mode2_copies_source_slot_texts() {
+        let mut set = (-1i16).to_le_bytes().to_vec();
+        set.push(b'x');
+        set.push(0);
+        set.extend_from_slice(&0x00c9u16.to_le_bytes());
+        for ch in ['A', 'B', 'C'] {
+            set.extend_from_slice(&[1, 0, ch as u8, 0, 0, 0]);
+        }
+        let mut copy = 0x0065u16.to_le_bytes().to_vec();
+        copy.extend_from_slice(&2u16.to_le_bytes());
+        copy.extend_from_slice(&0x00c9u16.to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("VARSTR_SET"), 0, set),
+            Instr::new(opcode("VARSTR"), 0, copy),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(vm.step(8).expect("varstr copy"), StepOutcome::Ended);
+        let var = vm.state().string(0x0065).expect("copied string variable");
+        assert_eq!(var.text(0), Some("A"));
+        assert_eq!(var.text(1), Some("B"));
+        assert_eq!(var.text(2), Some("C"));
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn varstr_mode1_reads_slot_mode_and_three_strings() {
+        let mut body = 0x0065u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&1u16.to_le_bytes());
+        for ch in ['A', 'B', 'C'] {
+            body.extend_from_slice(&(ch as u16).to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+        }
+        let mut vm = vm_for(&[
+            Instr::new(opcode("VARSTR"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(vm.step(8).expect("varstr"), StepOutcome::Ended);
+        let var = vm.state().string(0x0065).expect("string variable");
+        assert_eq!(var.text(0), Some("A"));
+        assert_eq!(var.text(1), Some("B"));
+        assert_eq!(var.text(2), Some("C"));
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn varstr_set_reads_label_slot_and_three_bodies() {
+        let mut body = (-1i16).to_le_bytes().to_vec();
+        body.push(b'x');
+        body.push(0);
+        body.extend_from_slice(&0x00c9u16.to_le_bytes());
+        for ch in ['A', 'B', 'C'] {
+            body.extend_from_slice(&[1, 0, ch as u8, 0, 0, 0]);
+        }
+        let mut vm = vm_for(&[
+            Instr::new(opcode("VARSTR_SET"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(vm.step(8).expect("varstr_set"), StepOutcome::Ended);
+        let var = vm.state().string(0x00c9).expect("string variable");
+        assert_eq!(var.text(0), Some("A"));
+        assert_eq!(var.text(1), Some("B"));
+        assert_eq!(var.text(2), Some("C"));
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn varstr_add_mode1_appends_three_variants() {
+        let mut body = 0x0065u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&1u16.to_le_bytes());
+        for ch in ['A', 'B', 'C'] {
+            body.extend_from_slice(&(ch as u16).to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+        }
+        let mut vm = vm_for(&[
+            Instr::new(opcode("VARSTR_ADD"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(vm.step(8).expect("varstr_add"), StepOutcome::Ended);
+        let var = vm.state().string(0x0065).expect("string variable");
+        assert_eq!(var.text(0), Some("A"));
+        assert_eq!(var.text(1), Some("B"));
+        assert_eq!(var.text(2), Some("C"));
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn second_variant_varstr_add_mode0_appends_table_text() {
+        let mut set = 0x00c9u16.to_le_bytes().to_vec();
+        set.extend_from_slice(&[1, 0, b'A', 0, 0, 0]);
+        let mut append = 0x0065u16.to_le_bytes().to_vec();
+        append.extend_from_slice(&0u16.to_le_bytes());
+        append.extend_from_slice(&0x00c9u16.to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("VARSTR_SET"), 0, set),
+            Instr::new(opcode("VARSTR_ADD"), 0, append),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("varstr_add"), StepOutcome::Ended);
+        assert_eq!(
+            vm.state().string(0x0065).and_then(|var| var.text(0)),
+            Some("A")
+        );
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn second_variant_varstr_add_mode2_appends_source_text() {
+        let mut set = 0x00c9u16.to_le_bytes().to_vec();
+        set.extend_from_slice(&[1, 0, b'A', 0, 0, 0]);
+        let mut append = 0x0065u16.to_le_bytes().to_vec();
+        append.extend_from_slice(&2u16.to_le_bytes());
+        append.extend_from_slice(&0x00c9u16.to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("VARSTR_SET"), 0, set),
+            Instr::new(opcode("VARSTR_ADD"), 0, append),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("varstr_add"), StepOutcome::Ended);
+        assert_eq!(
+            vm.state().string(0x0065).and_then(|var| var.text(0)),
+            Some("A")
+        );
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn second_variant_varstr_add_appends_constant_text() {
+        let mut body = 0x0065u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&u16::from(b'A').to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("VARSTR_ADD"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("varstr_add"), StepOutcome::Ended);
+        assert_eq!(
+            vm.state().string(0x0065).and_then(|var| var.text(0)),
+            Some("A")
+        );
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn second_variant_varstr_set_reads_slot_and_text() {
+        let mut body = 0x00c9u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&[1, 0, b'A', 0, 0, 0]);
+        let mut vm = vm_for(&[
+            Instr::new(opcode("VARSTR_SET"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("varstr_set"), StepOutcome::Ended);
+        assert_eq!(
+            vm.state().string(0x00c9).and_then(|var| var.text(0)),
+            Some("A")
+        );
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn second_variant_equ_assigns_expression_at_base_plus_offset() {
+        let mut body = 10u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&(-2i16).to_le_bytes());
+        body.extend_from_slice(b"42");
+        body.push(0);
+        body.extend_from_slice(&2i16.to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("EQU"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("equ"), StepOutcome::Ended);
+        assert_eq!(vm.state().int(12), 42);
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn flagclr_writes_inclusive_range_and_ignores_reversed_range() {
+        let mut body = 10u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&12u16.to_le_bytes());
+        body.extend_from_slice(&7u16.to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("FLAGCLR"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(vm.step(8).expect("flagclr"), StepOutcome::Ended);
+        assert_eq!(vm.state().int(10), 7);
+        assert_eq!(vm.state().int(11), 7);
+        assert_eq!(vm.state().int(12), 7);
+        assert_eq!(vm.unrecorded(), 0);
+
+        let mut reversed = 12u16.to_le_bytes().to_vec();
+        reversed.extend_from_slice(&10u16.to_le_bytes());
+        reversed.extend_from_slice(&9u16.to_le_bytes());
+        let mut noop = vm_for(&[
+            Instr::new(opcode("FLAGCLR"), 0, reversed),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(noop.step(8).expect("flagclr reversed"), StepOutcome::Ended);
+        assert_eq!(noop.state().int(10), 0);
+        assert_eq!(noop.unrecorded(), 0);
+    }
+
+    #[test]
+    fn random_reads_base_bounds_and_offset() {
+        let mut body = 10u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&(-1i16).to_le_bytes());
+        body.push(b'1');
+        body.push(0);
+        body.extend_from_slice(&(-1i16).to_le_bytes());
+        body.push(b'5');
+        body.push(0);
+        body.extend_from_slice(&2i16.to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("RANDOM"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(vm.step(8).expect("random"), StepOutcome::Ended);
+        let value = vm.state().int(12);
+        assert!((1..=5).contains(&value), "value {value} outside 1..=5");
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn second_variant_equn_reads_base_value_and_offset() {
+        let mut body = 10u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&42i16.to_le_bytes());
+        body.extend_from_slice(&2i16.to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("EQUN"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("equn"), StepOutcome::Ended);
+        assert_eq!(vm.state().int(12), 42);
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn set_writes_consecutive_variables_from_payload_bytes() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("SET"), 0, vec![10, 0, 1, 2, 3]),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(vm.step(8).expect("set step"), StepOutcome::Ended);
+        assert_eq!(vm.state().int(10), 1);
+        assert_eq!(vm.state().int(11), 2);
+        assert_eq!(vm.state().int(12), 3);
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn default_profile_select_reads_choice_bodies_and_trailing_words() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&5i16.to_le_bytes());
+        body.extend_from_slice(&0i16.to_le_bytes());
+        body.extend_from_slice(&0i16.to_le_bytes());
+        body.extend_from_slice(&2u16.to_le_bytes());
+        for ch in *b"AB" {
+            body.extend_from_slice(&[1, 0, ch, 0, 0, 0]);
+        }
+        body.extend_from_slice(&7i16.to_le_bytes());
+        body.extend_from_slice(&(-1i16).to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("SELECT"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(vm.step(8).expect("select step"), StepOutcome::Ended);
+        match &vm.events()[0].kind {
+            EventKind::Select(select) => {
+                assert_eq!(select.variable, 5);
+                assert_eq!(select.texts[0], "A$dB");
+                assert_eq!(select.choices, 2);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn second_variant_select_reads_choice_bodies_and_trailing_words() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&5i16.to_le_bytes());
+        body.extend_from_slice(&0i16.to_le_bytes());
+        body.extend_from_slice(&0i16.to_le_bytes());
+        body.extend_from_slice(&2u16.to_le_bytes());
+        for ch in *b"AB" {
+            body.extend_from_slice(&[1, 0, ch, 0, 0, 0]);
+        }
+        body.extend_from_slice(&7i16.to_le_bytes());
+        body.extend_from_slice(&(-1i16).to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("SELECT"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("select step"), StepOutcome::Ended);
+        match &vm.events()[0].kind {
+            EventKind::Select(select) => {
+                assert_eq!(select.variable, 5);
+                assert_eq!(select.texts[0], "A$dB");
+                assert_eq!(select.choices, 2);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn second_variant_message_preserves_all_seven_field_bytes() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&7u16.to_le_bytes());
+        body.extend_from_slice(&[1, 0, b'A', 0, 0, 0]);
+        body.extend_from_slice(&3u16.to_le_bytes());
+        body.extend_from_slice(&(-5i32).to_le_bytes());
+        body.extend_from_slice(&9u16.to_le_bytes());
+        body.extend_from_slice(&[1, 0, b'B', 0, 0, 0]);
+        body.extend_from_slice(&11u16.to_le_bytes());
+        let mut vm = vm_for(&[
+            Instr::new(opcode("MESSAGE"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("message step"), StepOutcome::Ended);
+        match &vm.events()[0].kind {
+            EventKind::Message(message) => {
+                assert_eq!(message.voice_id, 7);
+                assert_eq!(message.texts[0], "A");
+                assert_eq!(message.secondary.as_deref(), Some("B"));
+                assert_eq!(message.trailer.len(), 16);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn message_ar_set_requires_empty_body() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("MESSAGE_AR_SET"), 0, Vec::new()),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(vm.step(8).expect("ar set step"), StepOutcome::Ended);
+        assert!(matches!(
+            &vm.events()[0].kind,
+            EventKind::MessageArSet(set) if set.value.is_none() && set.extra.is_empty()
+        ));
+        assert_eq!(vm.unrecorded(), 0);
+
+        let mut bad = vm_for(&[
+            Instr::new(opcode("MESSAGE_AR_SET"), 0, vec![1, 0]),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(bad.step(8).expect("bad ar set advances"), StepOutcome::Ended);
+        assert_eq!(bad.unrecorded(), 1);
+    }
+
+    #[test]
+    fn log_begin_accepts_absent_trailer() {
+        let mut body = vec![0x0a, 0x34, 0x12];
+        for _ in 0..3 {
+            body.extend_from_slice(&[1, 0, b'A', 0, 0, 0]);
+        }
+        let mut vm = vm_for(&[
+            Instr::new(opcode("LOG_BEGIN"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(vm.step(8).expect("log begin step"), StepOutcome::Ended);
+        match &vm.events()[0].kind {
+            EventKind::LogBegin(log) => {
+                assert_eq!(log.header_byte, 0x0a);
+                assert_eq!(log.header_word, 0x1234);
+                assert_eq!(log.trailer, 0);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn log_begin_accepts_one_or_fewer_bodies() {
+        let mut body = vec![0x0a, 0x34, 0x12];
+        body.extend_from_slice(&[1, 0, b'A', 0, 0, 0]);
+        let mut vm = vm_for(&[
+            Instr::new(opcode("LOG_BEGIN"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(vm.step(8).expect("log begin step"), StepOutcome::Ended);
+        match &vm.events()[0].kind {
+            EventKind::LogBegin(log) => {
+                assert_eq!(log.texts[0], "A");
+                assert_eq!(log.texts[1], "");
+                assert_eq!(log.trailer, 0);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn log_begin_reads_byte_before_word() {
+        let mut body = vec![0x0a, 0x34, 0x12];
+        for _ in 0..3 {
+            body.extend_from_slice(&[1, 0, b'A', 0, 0, 0]);
+        }
+        body.push(1);
+        let mut vm = vm_for(&[
+            Instr::new(opcode("LOG_BEGIN"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(vm.step(8).expect("log begin step"), StepOutcome::Ended);
+        match &vm.events()[0].kind {
+            EventKind::LogBegin(log) => {
+                assert_eq!(log.header_byte, 0x0a);
+                assert_eq!(log.header_word, 0x1234);
+                assert_eq!(log.trailer, 1);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn second_variant_log_begin_reads_header_and_single_body() {
+        let mut body = vec![0x0a, 0x34, 0x12];
+        body.extend_from_slice(&[1, 0, b'A', 0, 0, 0]);
+        let mut vm = vm_for(&[
+            Instr::new(opcode("LOG_BEGIN"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("log begin step"), StepOutcome::Ended);
+        match &vm.events()[0].kind {
+            EventKind::LogBegin(log) => {
+                assert_eq!(log.header_byte, 0x0a);
+                assert_eq!(log.header_word, 0x1234);
+                assert_eq!(log.texts[0], "A");
+                assert!(log.task.is_none());
+                assert!(log.tail.is_none());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn empty_return_stack_advances_to_end() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("FARRETURN"), 0, Vec::new()),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(vm.step(8).expect("empty return advances"), StepOutcome::Ended);
+        assert!(vm.return_stack().is_empty());
+    }
+
+    #[test]
+    fn second_variant_log_end_reads_four_i16_operands() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("LOG_END"), 0, vec![7, 0, 1, 0, 2, 0, 3, 0]),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("log end step"), StepOutcome::Ended);
+        match &vm.events()[0].kind {
+            EventKind::LogEnd(log_end) => {
+                assert_eq!(log_end.code, 7);
+                assert_eq!(log_end.arguments, &[1, 0, 2, 0, 3, 0]);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn wait_time_skip_gate_advances_without_suspend() {
+        let mut body = 250i32.to_le_bytes().to_vec();
+        body.push(0xff);
+        let mut vm = vm_for(&[
+            Instr::new(opcode("WAIT_TIME"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.wait_scan_mut().skip_active = true;
+        assert_eq!(vm.step(8).expect("wait time skip"), StepOutcome::Ended);
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn second_variant_wait_time_zero_does_not_suspend() {
+        let mut body = 0i32.to_le_bytes().to_vec();
+        body.push(0xff);
+        let mut vm = vm_for(&[
+            Instr::new(opcode("WAIT_TIME"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_profile(second_profile());
+        assert_eq!(vm.step(8).expect("zero wait advances"), StepOutcome::Ended);
+        assert_eq!(vm.unrecorded(), 0);
+    }
+
+    #[test]
+    fn wait_time_reads_i32_milliseconds_and_optional_mode() {
+        let mut body = 250i32.to_le_bytes().to_vec();
+        body.push(0xff);
+        let mut vm = vm_for(&[
+            Instr::new(opcode("WAIT_TIME"), 0, body),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        assert_eq!(
+            vm.step(1).expect("wait time step"),
+            StepOutcome::Waiting {
+                until_micros: 250_000,
+            }
+        );
+        assert_eq!(vm.wait_scan().wait_phase, -1);
+    }
+
+    #[test]
+    fn second_variant_gosub_reads_two_byte_target() {
+        let bytes = script(&[
+            Instr::new(opcode("GOSUB"), 0, vec![10, 0]),
+            Instr::new(opcode("END"), 0, Vec::new()),
+            Instr::new(opcode("FARRETURN"), 0, Vec::new()),
+        ]);
+        let decoded = script::decode(&bytes).expect("fixture decodes");
+        let mut vm = Vm::new(State::with_seed(1));
+        vm.set_profile(second_profile());
+        vm.begin("caller", decoded);
+        assert_eq!(
+            vm.step(1).expect("gosub step"),
+            StepOutcome::BudgetExhausted
+        );
+        let stack = vm.return_stack();
+        assert_eq!(stack.len(), 1);
+        assert_eq!(stack[0].return_offset, 6);
+        assert_eq!(stack[0].aux, 0);
+        assert_eq!(
+            vm.script_position().map(|position| position.script_offset),
+            Some(10)
+        );
     }
 
     #[test]

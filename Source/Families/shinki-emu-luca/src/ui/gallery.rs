@@ -934,13 +934,19 @@ pub struct GalleryLayout {
 
 impl GalleryLayout {
     pub fn hit_cell(&self, x: f64, y: f64) -> Option<usize> {
-        self.cells.iter().position(|cell| cell.rect.contains(x, y))
+        self.cells
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, cell)| cell.rect.contains(x, y).then_some(index))
     }
 
     pub fn hit_tab(&self, x: f64, y: f64) -> Option<usize> {
         self.page_tabs
             .iter()
-            .position(|tab| tab.contains(x, y))
+            .enumerate()
+            .rev()
+            .find_map(|(index, tab)| tab.contains(x, y).then_some(index))
     }
 }
 

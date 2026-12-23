@@ -289,6 +289,8 @@ pub struct Volume {
     pub level: u16,
     /// Optional trailing `u16`, observed 6..480.
     pub duration: Option<u16>,
+    /// Second fade word when the recorded 8-byte form carries two of them.
+    pub fade2: Option<u16>,
 }
 
 /// Channel scope selected by a `VOLUME` record.
@@ -511,7 +513,12 @@ fn decode_se(body: &[u8]) -> Decoded {
             id: None,
             tail: Vec::new(),
         })),
-        5 | 6 | 7 | 8 | 11 => Decoded::Command(AudioCommand::Se(Se {
+        3 => Decoded::Command(AudioCommand::Se(Se {
+            channel: Some(body[0]),
+            id: None,
+            tail: body[1..].to_vec(),
+        })),
+        5..=19 => Decoded::Command(AudioCommand::Se(Se {
             channel: Some(body[0]),
             id: Some(word32_at(body, 1)),
             tail: body[5..].to_vec(),
@@ -527,6 +534,7 @@ fn decode_volume(body: &[u8]) -> Decoded {
             channel: *channel,
             level: u16::from_le_bytes([*low, *high]),
             duration: None,
+            fade2: None,
         })),
         [target, channel, low, high, dlow, dhigh] => Decoded::Command(AudioCommand::Volume(
             Volume {
@@ -534,8 +542,18 @@ fn decode_volume(body: &[u8]) -> Decoded {
                 channel: *channel,
                 level: u16::from_le_bytes([*low, *high]),
                 duration: Some(u16::from_le_bytes([*dlow, *dhigh])),
+                fade2: None,
             },
         )),
+        [target, channel, low, high, dlow, dhigh, f2low, f2high] => {
+            Decoded::Command(AudioCommand::Volume(Volume {
+                target: *target,
+                channel: *channel,
+                level: u16::from_le_bytes([*low, *high]),
+                duration: Some(u16::from_le_bytes([*dlow, *dhigh])),
+                fade2: Some(u16::from_le_bytes([*f2low, *f2high])),
+            }))
+        }
         _ => Decoded::Unrecorded("VOLUME operand length is not recorded"),
     }
 }
@@ -567,6 +585,36 @@ mod tests {
 
     fn push_u32(body: &mut Vec<u8>, value: u32) {
         body.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn se_decodes_short_and_full_recorded_forms() {
+        for length in [0usize, 1, 3, 5, 9, 11, 19] {
+            let mut body = vec![0u8; length];
+            if length > 0 {
+                body[0] = 2;
+            }
+            assert!(matches!(decode_se(&body), Decoded::Command(AudioCommand::Se(_))));
+        }
+        assert!(matches!(
+            decode_se(&[0u8; 20]),
+            Decoded::Unrecorded("SE operand length is not recorded")
+        ));
+    }
+
+    #[test]
+    fn volume_decodes_eight_byte_two_fade_form() {
+        let body = [0u8, 3, 0x00, 0x3c, 0x0c, 0x00, 0x18, 0x00];
+        match decode_volume(&body) {
+            Decoded::Command(AudioCommand::Volume(volume)) => {
+                assert_eq!(volume.target, 0);
+                assert_eq!(volume.channel, 3);
+                assert_eq!(volume.level, 0x3c00);
+                assert_eq!(volume.duration, Some(12));
+                assert_eq!(volume.fade2, Some(24));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

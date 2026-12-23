@@ -363,9 +363,9 @@ mod tests {
         assert_eq!(layout.hit(9.4, 20.0), None);
         assert_eq!(layout.hit(10.0, 19.5), Some(0));
         assert_eq!(layout.hit(10.0, 19.4), None);
-        // Both rectangles match (12, 22); the first item in order wins.
-        assert_eq!(layout.hit(12.0, 22.0), Some(0));
-        assert_eq!(layout.hit(14.4, 24.0), Some(0));
+        // Both rectangles match (12, 22); the later topmost item wins.
+        assert_eq!(layout.hit(12.0, 22.0), Some(1));
+        assert_eq!(layout.hit(14.4, 24.0), Some(1));
         // 14.5 rounds to 15, which is outside item 0 and inside item 1.
         assert_eq!(layout.hit(14.5, 24.0), Some(1));
         assert_eq!(layout.hit(14.5, 20.0), None);

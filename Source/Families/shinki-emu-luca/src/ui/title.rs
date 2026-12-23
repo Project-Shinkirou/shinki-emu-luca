@@ -15,6 +15,7 @@ use crate::config::UiLayout;
 use crate::cz::Image;
 use crate::exe::{EngineProfile, TitleTaskClassFacts};
 use crate::profile::{AudioWord, AudioWordKind, ResourceIndex};
+use crate::save::native::NativeVariant;
 
 use super::{DestRect, MenuItem, MenuStrip, PlacedImage, SourceRect, TitleScreen};
 
@@ -395,6 +396,19 @@ pub fn discover_with_names_layout(
     profile: Option<&EngineProfile>,
     layout: &UiLayout,
 ) -> Discovery {
+    let mut effective_layout = *layout;
+    let variant = profile.and_then(EngineProfile::native_save_variant);
+    if variant == Some(NativeVariant::Xxh64) {
+        effective_layout.title_logo_top = 15.0 / 1080.0;
+        effective_layout.title_logo_x_offset = 0.0;
+    }
+    if variant == Some(NativeVariant::Md5)
+        && effective_layout.title_transition_ticks == UiLayout::default().title_transition_ticks
+    {
+        // T30-B variant 0: 900 ms fade at 60 Hz.
+        effective_layout.title_transition_ticks = 54;
+    }
+    let layout = &effective_layout;
     let mut diagnostics = TitleDiagnostics::default();
     let facts = profile.map(EngineProfile::title_facts);
 
@@ -593,7 +607,8 @@ pub fn discover_with_names_layout(
     let logo = logo_candidate.as_ref().map(|(_, image)| {
         let width = (image.width as f32 * design_scale).round() as i32;
         PlacedImage {
-            x: (frame_width as i32 - width) / 2,
+            x: (frame_width as i32 - width) / 2
+                + (frame_width as f32 * layout.title_logo_x_offset).round() as i32,
             y: (frame_height as f32 * layout.title_logo_top).round() as i32,
             scale: design_scale,
             image: Arc::clone(image),
@@ -1045,10 +1060,12 @@ fn build_menu_strip(
     }
 
     if row_bands.len() >= 3 && first_groups.len() == 2 {
-        let anchor_x = (frame_width / 2) as i32;
-        let top_base = frame_height as i32 - (image.height as f32 * scale).round() as i32;
+        let anchor_x = (frame_width as f32 * layout.title_menu_anchor_x).round() as i32;
+        let normal_origin_x = (frame_width as f32 * layout.title_menu_normal_x).round() as i32;
+        let first_top = (frame_height as f32 * layout.title_menu_first_top).round() as i32;
+        let row_step = frame_height as f32 * layout.title_menu_row_step;
         let mut items = Vec::new();
-        for (y0, y1) in row_bands {
+        for (index, (y0, y1)) in row_bands.into_iter().enumerate() {
             let groups = row_column_groups(&image, y0, y1);
             if groups.len() < 2 {
                 continue;
@@ -1068,13 +1085,13 @@ fn build_menu_strip(
                 width: (right.1 - right.0 + 1) as u32,
                 height: row_height,
             };
-            let dest_y = top_base + (y0 as f32 * scale).round() as i32;
+            let dest_y = first_top + (index as f32 * row_step).round() as i32;
             let normal_width = (normal.width as f32 * scale).round().max(1.0) as u32;
             let normal_height = (normal.height as f32 * scale).round().max(1.0) as u32;
             let selected_width = (selected.width as f32 * scale).round().max(1.0) as u32;
             let selected_height = (selected.height as f32 * scale).round().max(1.0) as u32;
             let normal_dest = DestRect {
-                x: anchor_x - normal_width as i32 / 2,
+                x: normal_origin_x + (normal.x as f32 * scale).round() as i32,
                 y: dest_y,
                 width: normal_width,
                 height: normal_height,
@@ -1222,6 +1239,25 @@ pub fn draw_title_animated(
     animation_frame: Option<&Arc<Image>>,
     blackout: f32,
 ) {
+    draw_title_animated_with_snow(
+        canvas,
+        title,
+        selection,
+        animation_frame,
+        blackout,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_title_animated_with_snow(
+    canvas: &mut super::Canvas,
+    title: &TitleScreen,
+    selection: usize,
+    animation_frame: Option<&Arc<Image>>,
+    blackout: f32,
+    snow: Option<(&super::snow::SnowSystem, &Arc<Image>)>,
+) {
     use super::{Canvas, draw_image};
 
     fn paint_placed(canvas: &mut Canvas, placed: &PlacedImage, alpha: f32) {
@@ -1271,6 +1307,9 @@ pub fn draw_title_animated(
             1.0,
         );
     }
+    if let Some((system, sheet)) = snow {
+        system.draw(canvas, sheet);
+    }
     if let Some(placed) = &title.menu_background {
         paint_placed(canvas, placed, 1.0);
     }
@@ -1315,71 +1354,82 @@ pub fn draw_title_animated(
     if let Some(menu) = &title.menu {
         for (index, item) in menu.items.iter().enumerate() {
             let selected = index == selection;
-            let (source, dest) = match (selected, item.selected, item.selected_dest) {
-                (true, Some(source), Some(dest)) => (source, dest),
-                _ => (item.normal, item.normal_dest),
-            };
             if selected
-                && let Some(glow) = &title.menu_glow
-                && glow.width == menu.image.width
-                && glow.height == menu.image.height
+                && let Some((source, dest)) = item.selected.zip(item.selected_dest)
             {
-                let pad = (source.height.max(8)) as i32;
-                let sx0 = (source.x as i32 - pad).clamp(0, glow.width as i32);
-                let sy0 = (source.y as i32 - pad).clamp(0, glow.height as i32);
-                let sx1 = ((source.x + source.width) as i32 + pad).clamp(sx0, glow.width as i32);
-                let sy1 = ((source.y + source.height) as i32 + pad).clamp(sy0, glow.height as i32);
-                if sx1 > sx0 && sy1 > sy0 {
-                    let scale_x = dest.width as f32 / source.width.max(1) as f32;
-                    let scale_y = dest.height as f32 / source.height.max(1) as f32;
-                    let left_pad = ((source.x as i32 - sx0) as f32 * scale_x).round() as i32;
-                    let top_pad = ((source.y as i32 - sy0) as f32 * scale_y).round() as i32;
+                if let Some(glow) = &title.menu_glow
+                    && glow.width == menu.image.width
+                    && glow.height == menu.image.height
+                {
+                    let pad = (source.height.max(8)) as i32;
+                    let sx0 = (source.x as i32 - pad).clamp(0, glow.width as i32);
+                    let sy0 = (source.y as i32 - pad).clamp(0, glow.height as i32);
+                    let sx1 = ((source.x + source.width) as i32 + pad).clamp(sx0, glow.width as i32);
+                    let sy1 = ((source.y + source.height) as i32 + pad).clamp(sy0, glow.height as i32);
+                    if sx1 > sx0 && sy1 > sy0 {
+                        let scale_x = dest.width as f32 / source.width.max(1) as f32;
+                        let scale_y = dest.height as f32 / source.height.max(1) as f32;
+                        let left_pad = ((source.x as i32 - sx0) as f32 * scale_x).round() as i32;
+                        let top_pad = ((source.y as i32 - sy0) as f32 * scale_y).round() as i32;
+                        draw_image(
+                            canvas,
+                            glow,
+                            sx0 as u32,
+                            sy0 as u32,
+                            (sx1 - sx0) as u32,
+                            (sy1 - sy0) as u32,
+                            dest.x - left_pad,
+                            dest.y - top_pad,
+                            ((sx1 - sx0) as f32 * scale_x).round().max(1.0) as u32,
+                            ((sy1 - sy0) as f32 * scale_y).round().max(1.0) as u32,
+                            1.0,
+                        );
+                    }
+                }
+                if let Some(highlight) = &title.menu_selected
+                    && highlight.width == menu.image.width
+                    && highlight.height == menu.image.height
+                {
                     draw_image(
                         canvas,
-                        glow,
-                        sx0 as u32,
-                        sy0 as u32,
-                        (sx1 - sx0) as u32,
-                        (sy1 - sy0) as u32,
-                        dest.x - left_pad,
-                        dest.y - top_pad,
-                        ((sx1 - sx0) as f32 * scale_x).round().max(1.0) as u32,
-                        ((sy1 - sy0) as f32 * scale_y).round().max(1.0) as u32,
+                        highlight,
+                        source.x,
+                        source.y,
+                        source.width,
+                        source.height,
+                        dest.x,
+                        dest.y,
+                        dest.width,
+                        dest.height,
+                        1.0,
+                    );
+                } else {
+                    draw_image(
+                        canvas,
+                        &menu.image,
+                        source.x,
+                        source.y,
+                        source.width,
+                        source.height,
+                        dest.x,
+                        dest.y,
+                        dest.width,
+                        dest.height,
                         1.0,
                     );
                 }
             }
-            if selected
-                && let Some(highlight) = &title.menu_selected
-                && highlight.width == menu.image.width
-                && highlight.height == menu.image.height
-            {
-                draw_image(
-                    canvas,
-                    highlight,
-                    source.x,
-                    source.y,
-                    source.width,
-                    source.height,
-                    dest.x,
-                    dest.y,
-                    dest.width,
-                    dest.height,
-                    1.0,
-                );
-                continue;
-            }
             draw_image(
                 canvas,
                 &menu.image,
-                source.x,
-                source.y,
-                source.width,
-                source.height,
-                dest.x,
-                dest.y,
-                dest.width,
-                dest.height,
+                item.normal.x,
+                item.normal.y,
+                item.normal.width,
+                item.normal.height,
+                item.normal_dest.x,
+                item.normal_dest.y,
+                item.normal_dest.width,
+                item.normal_dest.height,
                 1.0,
             );
         }
@@ -1467,17 +1517,18 @@ pub fn draw_title_animated(
 
 /// Hit test over the title menu items for pointer input.
 pub fn hit_test(title: &TitleScreen, x: f64, y: f64) -> Option<usize> {
-    for (index, item) in title.items.iter().enumerate() {
-        let pad = (item.height / 3).max(6);
-        let left = f64::from(item.x - pad);
-        let right = f64::from(item.x + item.width + pad);
-        let top = f64::from(item.y - pad);
-        let bottom = f64::from(item.y + item.height + pad);
-        if x >= left && x <= right && y >= top && y <= bottom {
-            return Some(index);
-        }
-    }
-    None
+    title
+        .items
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, item)| {
+            let left = f64::from(item.x);
+            let right = f64::from(item.x + item.width);
+            let top = f64::from(item.y);
+            let bottom = f64::from(item.y + item.height);
+            (x >= left && x < right && y >= top && y < bottom).then_some(index)
+        })
 }
 
 /// Compact deterministic summary of a discovered title screen, used by

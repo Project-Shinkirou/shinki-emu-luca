@@ -159,20 +159,54 @@ pub fn scale_canvas(source: &Canvas, width: u32, height: u32) -> Result<Canvas, 
     }
     let src = &source.pixels;
     let dst = &mut canvas.pixels;
+    let sw = source.width as usize;
+    let sh = source.height as usize;
+    if src.len() < sw * sh * 4 {
+        return Ok(canvas);
+    }
+    if sw == width as usize && sh == height as usize {
+        dst.copy_from_slice(src);
+        return Ok(canvas);
+    }
+    let scale_x = sw as f64 / width as f64;
+    let scale_y = sh as f64 / height as f64;
+    let mut x_left = Vec::with_capacity(width as usize);
+    let mut x_right = Vec::with_capacity(width as usize);
+    let mut x_weight = Vec::with_capacity(width as usize);
+    for x in 0..width {
+        let position = ((x as f64 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f64);
+        let left = position.floor() as usize;
+        let right = (left + 1).min(sw - 1);
+        x_left.push(left * 4);
+        x_right.push(right * 4);
+        x_weight.push(((position - left as f64) * 256.0).round() as u32);
+    }
     for y in 0..height {
-        let sy = ((u64::from(y) * u64::from(source.height)) / u64::from(height))
-            .min(u64::from(source.height - 1)) as usize;
-        let src_row = sy * source.width as usize * 4;
+        let position = ((y as f64 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f64);
+        let top = position.floor() as usize;
+        let bottom = (top + 1).min(sh - 1);
+        let wy = ((position - top as f64) * 256.0).round() as u32;
+        let iwy = 256 - wy;
+        let top_row = top * sw * 4;
+        let bottom_row = bottom * sw * 4;
         let dst_row = y as usize * width as usize * 4;
-        for x in 0..width {
-            let sx = ((u64::from(x) * u64::from(source.width)) / u64::from(width))
-                .min(u64::from(source.width - 1)) as usize;
-            let from = src_row + sx * 4;
-            let to = dst_row + x as usize * 4;
-            if let (Some(src_pixel), Some(dst_pixel)) =
-                (src.get(from..from + 4), dst.get_mut(to..to + 4))
-            {
-                dst_pixel.copy_from_slice(src_pixel);
+        for x in 0..width as usize {
+            let left = x_left[x];
+            let right = x_right[x];
+            let wx = x_weight[x];
+            let iwx = 256 - wx;
+            let tl = top_row + left;
+            let tr = top_row + right;
+            let bl = bottom_row + left;
+            let br = bottom_row + right;
+            let to = dst_row + x * 4;
+            for channel in 0..4 {
+                let top_value = u32::from(src[tl + channel]) * iwx
+                    + u32::from(src[tr + channel]) * wx;
+                let bottom_value = u32::from(src[bl + channel]) * iwx
+                    + u32::from(src[br + channel]) * wx;
+                let value = (top_value * iwy + bottom_value * wy + 32_768) >> 16;
+                dst[to + channel] = value.min(255) as u8;
             }
         }
     }
@@ -301,7 +335,37 @@ fn composite_layer(canvas: &mut Canvas, layer: &Layer, image: &Image, displaceme
     if image.pixels.len() < width.saturating_mul(height).saturating_mul(4) {
         return;
     }
-
+    // UVWH is a source-image pixel crop rectangle; w <= 0 uses native size.
+    let (crop_x, crop_y, crop_w, crop_h) = if let Some(rect) = layer.uvwh_f32 {
+        let x = rect[0].max(0.0).floor() as usize;
+        let y = rect[1].max(0.0).floor() as usize;
+        let w = (rect[2].floor() as i32).max(0) as usize;
+        let h = (rect[3].floor() as i32).max(0) as usize;
+        if w == 0 || h == 0 {
+            (0usize, 0usize, width, height)
+        } else {
+            let w = w.min(width.saturating_sub(x));
+            let h = h.min(height.saturating_sub(y));
+            if w == 0 || h == 0 {
+                return;
+            }
+            (x, y, w, h)
+        }
+    } else {
+        let [raw_u, raw_v, raw_w, raw_h] = layer.uvwh.map(|word| word as i16);
+        if raw_w <= 0 {
+            (0usize, 0usize, width, height)
+        } else {
+            let x = raw_u.max(0) as usize;
+            let y = raw_v.max(0) as usize;
+            let w = (raw_w as usize).min(width.saturating_sub(x));
+            let h = (raw_h.max(0) as usize).min(height.saturating_sub(y));
+            if w == 0 || h == 0 {
+                return;
+            }
+            (x, y, w, h)
+        }
+    };
     // `anchor` places the image relative to the layer position: an image
     // without placement metadata starts at the position itself (top-left), a
     // padded sprite hangs so that its header anchor point sits on it.
@@ -313,8 +377,21 @@ fn composite_layer(canvas: &mut Canvas, layer: &Layer, image: &Image, displaceme
     // The image pixel that sits on the layer anchor point.
     let pivot_x = -(image.anchor[0] as f32);
     let pivot_y = -(image.anchor[1] as f32);
-    let width_f = image.width as f32;
-    let height_f = image.height as f32;
+    let width_f = crop_w as f32;
+    let height_f = crop_h as f32;
+    // SCISSOR stores (x, y, w, h) in signed pixel coordinates; w5 is background
+    // tween duration and is not kept on the layer.
+    let scissor = {
+        let [x, y, w, h] = layer.scissor.map(|word| word as i16);
+        (w >= 0 && h >= 0).then(|| {
+            (
+                i64::from(x),
+                i64::from(y),
+                i64::from(x) + i64::from(w),
+                i64::from(y) + i64::from(h),
+            )
+        })
+    };
 
     let radians = layer.rotation.to_radians();
     let (sin, cos) = radians.sin_cos();
@@ -348,6 +425,11 @@ fn composite_layer(canvas: &mut Canvas, layer: &Layer, image: &Image, displaceme
 
     for y in y_start..y_end {
         for x in x_start..x_end {
+            if let Some((x0, y0, x1, y1)) = scissor
+                && (x < x0 || x >= x1 || y < y0 || y >= y1)
+            {
+                continue;
+            }
             let relative_x = x as f32 + 0.5 - anchor_x;
             let relative_y = y as f32 + 0.5 - anchor_y;
             let unrotated_x = relative_x * cos + relative_y * sin;
@@ -363,10 +445,70 @@ fn composite_layer(canvas: &mut Canvas, layer: &Layer, image: &Image, displaceme
             }
             let source_x = source_x.floor() as usize;
             let source_y = source_y.floor() as usize;
-            let source_at = (source_y * width + source_x) * 4;
+            let image_x = crop_x + source_x;
+            let image_y = crop_y + source_y;
+            let source_at = (image_y * image.width as usize + image_x) * 4;
             let Some(source) = image.pixels.get(source_at..source_at + 4) else {
                 continue;
             };
+            let mut source = [source[0], source[1], source[2], source[3]];
+            if layer.tone_enabled {
+                for (channel, bits) in layer.tone.iter().enumerate() {
+                    let level = crate::audio::mixer::half_float(*bits);
+                    let value = (f32::from(source[channel]) * level).trunc();
+                    source[channel] = value.clamp(0.0, 255.0) as u8;
+                }
+            }
+            if layer.sepia != 0 {
+                let amount = f32::from(layer.sepia) / 255.0;
+                let red = f32::from(source[0]);
+                let green = f32::from(source[1]);
+                let blue = f32::from(source[2]);
+                let sepia = [
+                    (0.393 * red + 0.769 * green + 0.189 * blue).min(255.0),
+                    (0.349 * red + 0.686 * green + 0.168 * blue).min(255.0),
+                    (0.272 * red + 0.534 * green + 0.131 * blue).min(255.0),
+                ];
+                for channel in 0..3 {
+                    let original = f32::from(source[channel]);
+                    source[channel] = (original + (sepia[channel] - original) * amount) as u8;
+                }
+            }
+            if layer.color_level_enabled {
+                let [a, b, c, d] = layer.color_level.map(|level| f32::from(level) / 255.0);
+                source[0] = (f32::from(source[0]) * d) as u8;
+                source[1] = (f32::from(source[1]) * c) as u8;
+                source[2] = (f32::from(source[2]) * b) as u8;
+                source[3] = (f32::from(source[3]) * a) as u8;
+            }
+            if layer.saturation_enabled {
+                let level = crate::audio::mixer::half_float(layer.saturation);
+                let sat = (level * 128.0).trunc().clamp(0.0, 255.0) / 128.0;
+                if (sat - 1.0).abs() > f32::EPSILON {
+                    let gray = 0.299 * f32::from(source[0])
+                        + 0.587 * f32::from(source[1])
+                        + 0.114 * f32::from(source[2]);
+                    for value in source.iter_mut().take(3) {
+                        let adjusted = gray + (f32::from(*value) - gray) * sat;
+                        *value = adjusted.clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            if layer.contrast_enabled {
+                let level = crate::audio::mixer::half_float(layer.contrast);
+                let con = (level * 127.0 + 128.0).trunc().clamp(0.0, 255.0) / 128.0;
+                if (con - 1.0).abs() > f32::EPSILON {
+                    for value in source.iter_mut().take(3) {
+                        let adjusted = (f32::from(*value) - 127.5) * con + 127.5;
+                        *value = adjusted.clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            if layer.nega_enabled {
+                source[0] = 255 - source[0];
+                source[1] = 255 - source[1];
+                source[2] = 255 - source[2];
+            }
             let alpha = f32::from(source[3]) / 255.0 * opacity;
             if alpha <= 0.0 {
                 continue;
@@ -375,9 +517,32 @@ fn composite_layer(canvas: &mut Canvas, layer: &Layer, image: &Image, displaceme
             let Some(destination) = canvas.pixels.get_mut(destination_at..destination_at + 4) else {
                 continue;
             };
-            blend_source_over(destination, source, alpha);
+            blend_layer(destination, &source, alpha, (layer.blend_flags >> 5) & 7);
         }
     }
+}
+
+/// Apply the recorded blend mode; mode 0 is straight-alpha source-over.
+fn blend_layer(destination: &mut [u8], source: &[u8], source_alpha: f32, mode: u8) {
+    if mode == 0 || mode >= 5 {
+        blend_source_over(destination, source, source_alpha);
+        return;
+    }
+    let destination_alpha = f32::from(destination[3]) / 255.0;
+    let out_alpha = source_alpha + destination_alpha * (1.0 - source_alpha);
+    for channel in 0..3 {
+        let src = f32::from(source[channel]) / 255.0;
+        let dst = f32::from(destination[channel]) / 255.0;
+        let out = match mode {
+            1 => src * source_alpha + dst,
+            2 => src * (1.0 - dst) + dst,
+            3 => dst - src * source_alpha,
+            4 => dst * src,
+            _ => src * source_alpha + dst * destination_alpha * (1.0 - source_alpha),
+        };
+        destination[channel] = (out.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    }
+    destination[3] = (out_alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
 }
 
 /// Straight-alpha source-over blend of one pixel.

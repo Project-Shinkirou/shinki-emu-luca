@@ -1184,13 +1184,21 @@ impl SaveLoadLayout {
     pub fn hit_cell(&self, x: f64, y: f64) -> Option<usize> {
         self.cells
             .iter()
-            .position(|cell| cell.rect.contains(x, y))
+            .enumerate()
+            .rev()
+            .find_map(|(index, cell)| {
+                (cell.rect.contains(x, y)
+                    && (self.mode == SaveLoadMode::Save || cell.occupied))
+                    .then_some(index)
+            })
     }
 
     pub fn hit_tab(&self, x: f64, y: f64) -> Option<usize> {
         self.page_tabs
             .iter()
-            .position(|rect| rect.contains(x, y))
+            .enumerate()
+            .rev()
+            .find_map(|(index, rect)| rect.contains(x, y).then_some(index))
     }
 }
 
@@ -2140,6 +2148,24 @@ mod tests {
         assert_eq!(manual_pages_for_labels(1, 0), 1);
         assert_eq!(manual_pages_for_labels(2, 2), default_manual_pages());
         assert_eq!(manual_pages_for_labels(30, 2), default_manual_pages());
+    }
+
+    #[test]
+    fn load_mode_hit_ignores_unoccupied_slots() {
+        let config = GlobalConfig::fallback();
+        let plan = plan_with_pages(10, false, false);
+        let occupied = BTreeSet::from([1]);
+        let layout = plan.layout(&config, SaveLoadMode::Load, 0, &occupied);
+        let center = |rect: SaveLoadRect| {
+            (
+                f64::from(rect.x) + f64::from(rect.width) / 2.0,
+                f64::from(rect.y) + f64::from(rect.height) / 2.0,
+            )
+        };
+        let first = center(layout.cells[0].rect);
+        let second = center(layout.cells[1].rect);
+        assert_eq!(layout.hit_cell(first.0, first.1), Some(0));
+        assert_eq!(layout.hit_cell(second.0, second.1), None);
     }
 
     #[test]

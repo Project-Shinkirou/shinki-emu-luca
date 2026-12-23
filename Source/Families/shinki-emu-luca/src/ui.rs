@@ -23,6 +23,7 @@ pub mod input;
 pub mod message_win;
 pub mod options;
 pub mod save_load;
+pub mod snow;
 pub mod voice_music;
 pub mod select;
 pub mod system_menu;
@@ -238,6 +239,7 @@ pub struct UiPack {
     pub system_menu: SystemMenuPlan,
     pub diagnostics: UiDiagnostics,
     pub body_font: Option<FontFace>,
+    pub snow: Option<Arc<Image>>,
 }
 
 impl UiPack {
@@ -325,6 +327,7 @@ impl UiPack {
         diagnostics.missing_system_menu = system_menu.diagnostics.missing;
         let body_font = config.body_font(index);
         diagnostics.missing_body_font = body_font.is_none();
+        let snow = index.image("snow").ok();
         Self {
             boot_logo,
             title,
@@ -339,6 +342,7 @@ impl UiPack {
             system_menu,
             diagnostics,
             body_font,
+            snow,
         }
     }
 

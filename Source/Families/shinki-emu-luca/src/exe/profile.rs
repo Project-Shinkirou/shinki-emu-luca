@@ -82,9 +82,6 @@ const BOOT_WAIT_WINDOW: usize = 32;
 const MIN_BOOT_TICKS: u32 = 1;
 /// Upper bound of one boot screen wait in 60 Hz ticks (ten seconds).
 const MAX_BOOT_TICKS: u32 = 600;
-/// Lowest negative integral double accepted from static data as a wait.
-const MIN_DATA_HOLD_SECONDS: f64 = 10.0;
-const MAX_DATA_HOLD_SECONDS: f64 = 600.0;
 /// Title task RTTI class prefix and namespace suffix.
 const TITLE_CLASS_PREFIX: &str = "c";
 const TITLE_CLASS_NAMESPACE: &str = "@task@@";
@@ -200,6 +197,10 @@ pub struct MenuFacts {
 }
 
 /// Boot-screen clues read from an executable without disassembling it.
+///
+/// Static-data dwell scanning was removed: T30 title/boot evidence showed
+/// the previous "largest negative integral double" rule selected unrelated
+/// constants (for example 300 ticks) that do not exist in the boot path.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BootLogoFacts {
     pub code_refs: Vec<BootLogoCodeRef>,
@@ -1409,10 +1410,9 @@ fn boot_logo_facts(image: &ExeImage) -> BootLogoFacts {
             }
         }
     }
-    let data_hold_ticks = static_data_hold_ticks(image);
     BootLogoFacts {
         code_refs,
-        data_hold_ticks,
+        data_hold_ticks: None,
     }
 }
 
@@ -1436,41 +1436,6 @@ fn nearby_boot_wait(text: &[u8]) -> Option<u32> {
         at += 1;
     }
     found
-}
-
-fn static_data_hold_ticks(image: &ExeImage) -> Option<u32> {
-    let bytes = image.bytes();
-    let mut best: Option<u32> = None;
-    for section in image.sections() {
-        if !section.name.eq_ignore_ascii_case(".rdata") {
-            continue;
-        }
-        let start = section.raw_pointer as usize;
-        let end = start
-            .saturating_add(section.raw_size as usize)
-            .min(bytes.len());
-        if start >= end {
-            continue;
-        }
-        let (chunks, _) = bytes[start..end].as_chunks::<8>();
-        for chunk in chunks {
-            let value = f64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]);
-            if !value.is_finite()
-                || value >= -MIN_DATA_HOLD_SECONDS
-                || value < -MAX_DATA_HOLD_SECONDS
-                || value.fract() != 0.0
-            {
-                continue;
-            }
-            let ticks = (-value) as u32;
-            if best.is_none_or(|current| ticks > current) {
-                best = Some(ticks);
-            }
-        }
-    }
-    best
 }
 
 /// `task::<Name>` where the suffix is a single C-like identifier.

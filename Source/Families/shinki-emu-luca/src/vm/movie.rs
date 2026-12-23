@@ -11,7 +11,7 @@ use crate::error::LucaError;
 use crate::script::OwnedInstruction;
 use crate::script::opcode::Sem;
 use crate::script::profile::ScriptProfile;
-use crate::vm::state::{fixed_body, fixed_words, split_expression};
+use crate::vm::state::{decode_utf16, fixed_body, fixed_words, split_expression, split_text};
 
 /// One decoded `MOVIE` record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +53,29 @@ pub fn decode_with(
         return Ok(Decoded::Unrecorded("flag above the recorded range"));
     }
     let body = fixed_body(instruction)?;
+    if profile.is_second_recorded_variant() {
+        let Some((fixed, rest)) = body.split_at_checked(18) else {
+            return Ok(Decoded::Unrecorded(
+                "MOVIE is shorter than its eighteen-byte fixed header",
+            ));
+        };
+        let Some((name_bytes, rest)) = split_text(rest)? else {
+            return Ok(Decoded::Unrecorded(
+                "MOVIE name is not a length-prefixed UTF-16 field",
+            ));
+        };
+        if !rest.is_empty() {
+            return Ok(Decoded::Unrecorded(
+                "MOVIE carries bytes after the name field",
+            ));
+        }
+        let name = decode_utf16(name_bytes)?;
+        return Ok(Decoded::Command(MovieCommand {
+            name,
+            image: None,
+            tail: fixed.to_vec(),
+        }));
+    }
     let Some((name_bytes, tail)) = split_expression(body)? else {
         return Ok(Decoded::Unrecorded(
             "MOVIE name is not a negative-length UTF-8 field",

@@ -213,7 +213,9 @@ pub fn parse(raw: &str) -> Document {
                 }
             }
             Some('C') => {
-                if let Some((colour, consumed)) = colour_argument(&chars, at + 2) {
+                if let Some((colour, consumed)) = colour_argument(&chars, at + 2)
+                    .or_else(|| colour_triplet_argument(&chars, at + 2))
+                {
                     document.colours += 1;
                     style.color = colour;
                     at += 2 + consumed;
@@ -324,6 +326,43 @@ fn colour_argument(chars: &[char], at: usize) -> Option<(Option<Rgb>, usize)> {
     let bytes: Vec<u8> = rest[..end].iter().map(|ch| *ch as u8).collect();
     let colour = if end == 0 { None } else { Some(Rgb::parse(&bytes)?) };
     Some((colour, end + 2))
+}
+
+/// Read `$C(r,g,b)` decimal channels.
+fn colour_triplet_argument(chars: &[char], at: usize) -> Option<(Option<Rgb>, usize)> {
+    if chars.get(at) != Some(&'(') {
+        return None;
+    }
+    let mut cursor = at + 1;
+    let mut channels = [0u8; 3];
+    for (index, channel) in channels.iter_mut().enumerate() {
+        let start = cursor;
+        let mut value = 0u16;
+        while let Some(digit) = chars.get(cursor).and_then(|ch| ch.to_digit(10)) {
+            value = value.saturating_mul(10).saturating_add(digit as u16);
+            if value > 255 {
+                return None;
+            }
+            cursor += 1;
+        }
+        if cursor == start {
+            return None;
+        }
+        *channel = value as u8;
+        match chars.get(cursor) {
+            Some(',') if index < 2 => cursor += 1,
+            Some(')') if index == 2 => cursor += 1,
+            _ => return None,
+        }
+    }
+    Some((
+        Some(Rgb {
+            red: channels[0],
+            green: channels[1],
+            blue: channels[2],
+        }),
+        cursor - at,
+    ))
 }
 
 /// Read a `$[ ... $]` span starting at `at` and return the position after it.
@@ -969,6 +1008,25 @@ impl TextFeed {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn c_triplet_sets_colour() {
+        let document = super::parse("$C(10,20,30)x");
+        assert_eq!(document.colours, 1);
+        assert!(matches!(
+            document.tokens.as_slice(),
+            [super::Token::Char {
+                ch: 'x',
+                style: super::Style {
+                    color: Some(super::Rgb {
+                        red: 10,
+                        green: 20,
+                        blue: 30,
+                    }),
+                    ..
+                },
+            }]
+        ));
+    }
     use super::*;
     use crate::fixtures::metrics_table;
 

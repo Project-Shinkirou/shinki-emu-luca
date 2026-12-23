@@ -1291,16 +1291,24 @@ pub struct OptionsLayout {
 
 impl OptionsLayout {
     pub fn hit_tab(&self, x: f64, y: f64) -> Option<usize> {
-        self.tabs.iter().position(|rect| rect.contains(x, y))
+        topmost_hit(&self.tabs, x, y)
     }
 
     pub fn hit_row(&self, x: f64, y: f64) -> Option<usize> {
-        self.rows.iter().position(|rect| rect.contains(x, y))
+        topmost_hit(&self.rows, x, y)
     }
 
     pub fn hit_action(&self, x: f64, y: f64) -> Option<usize> {
-        self.actions.iter().position(|rect| rect.contains(x, y))
+        topmost_hit(&self.actions, x, y)
     }
+}
+
+fn topmost_hit(rects: &[OptionsRect], x: f64, y: f64) -> Option<usize> {
+    rects
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, rect)| rect.contains(x, y).then_some(index))
 }
 
 impl OptionsPlan {

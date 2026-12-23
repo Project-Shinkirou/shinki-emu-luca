@@ -27,7 +27,7 @@ const MAX_VOICE_COLUMNS: u32 = 16;
 /// Longest NUL-terminated label accepted in a parameter table.
 const MAX_LABEL_LEN: usize = 2048;
 /// Candidate global configuration/system files named by engine strings.
-pub const SYSTEM_FILE_NAMES: [&str; 3] = ["config.dat", "config2.dat", "system.cnf"];
+pub const SYSTEM_FILE_NAMES: [&str; 2] = ["config.dat", "config2.dat"];
 /// Largest system-data file kept verbatim by the scanner.
 pub const MAX_SYSTEM_FILE_BYTES: usize = 16 * 1024 * 1024;
 /// Directory recursion bound of the system-file scanner.
@@ -1213,23 +1213,17 @@ mod tests {
                 .unwrap_or(0)
         ));
         fs::create_dir_all(root.join("win32")).expect("temp tree creates");
-        fs::write(root.join("system.cnf"), b"[config]\nlang=ja\n").expect("system.cnf writes");
         fs::write(root.join("win32").join("config.dat"), b"SAVEDATA\x00\x01\x02")
             .expect("config.dat writes");
         fs::write(root.join("ignore.txt"), b"not a system file").expect("unrelated file writes");
 
         let scan = scan_system_files(&root).expect("temp root scans");
         fs::remove_dir_all(&root).expect("temp tree removes");
-        assert_eq!(scan.files.len(), 2);
-        assert_eq!(scan.files[0].relative, "system.cnf");
-        assert_eq!(scan.files[0].name, "system.cnf");
-        assert_eq!(scan.files[0].kind, SystemFileKind::Text);
-        assert_eq!(scan.files[0].bytes, b"[config]\nlang=ja\n");
-        assert_eq!(scan.files[0].unrecorded_fields, 17);
-        assert_eq!(scan.files[1].relative, "win32/config.dat");
-        assert_eq!(scan.files[1].kind, SystemFileKind::SavedataContainer);
-        assert_eq!(scan.files[1].bytes, b"SAVEDATA\x00\x01\x02");
-        assert_eq!(scan.files[1].unrecorded_fields, 11);
+        assert_eq!(scan.files.len(), 1);
+        assert_eq!(scan.files[0].relative, "win32/config.dat");
+        assert_eq!(scan.files[0].kind, SystemFileKind::SavedataContainer);
+        assert_eq!(scan.files[0].bytes, b"SAVEDATA\x00\x01\x02");
+        assert_eq!(scan.files[0].unrecorded_fields, 11);
         assert!(scan.skipped.is_empty());
         assert!(scan_system_files(&root.join("missing")).is_err());
     }

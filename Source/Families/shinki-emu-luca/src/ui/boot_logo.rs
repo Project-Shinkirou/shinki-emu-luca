@@ -9,7 +9,7 @@
 //! source. Missing profile facts fall back deterministically and are counted
 //! in [`BootLogoDiagnostics`], never assumed silently.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::cz::Image;
@@ -115,6 +115,8 @@ pub struct BootLogoEntry {
     pub image_id: u16,
     pub name: String,
     pub image: Arc<Image>,
+    /// Per-step dwell from executable immediates, when recorded.
+    pub hold_ticks: Option<u32>,
 }
 
 /// Counters describing how the boot-logo plan was derived.
@@ -235,37 +237,6 @@ pub fn discover_with_names(
         }
     };
 
-    let mut candidates: Vec<BootLogoEntry> = Vec::new();
-    for name in names {
-        let name = name.clone();
-        if !is_logo_name(&name, &token) {
-            continue;
-        }
-        let Some((width, height)) = index.image_size(&name) else {
-            continue;
-        };
-        if width != frame_width || height != frame_height {
-            continue;
-        }
-        let Some(image_id) = index.image_word_of(&name) else {
-            continue;
-        };
-        let Ok(image) = index.image(&name) else {
-            continue;
-        };
-        if !is_full_frame_opaque(&image, frame_width, frame_height) {
-            diagnostics.non_opaque_candidates += 1;
-            continue;
-        }
-        diagnostics.full_frame_candidates += 1;
-        candidates.push(BootLogoEntry {
-            image_id,
-            name,
-            image,
-        });
-    }
-
-    let mut timing = BootLogoTiming::default();
     let mut facts_refs: BTreeMap<u16, (u32, Option<u32>)> = BTreeMap::new();
     if let Some(profile) = profile {
         for reference in &profile.boot_logo_facts().code_refs {
@@ -281,6 +252,50 @@ pub fn discover_with_names(
         }
     }
 
+    let logo_ids: BTreeSet<u16> = names
+        .iter()
+        .filter(|name| is_logo_name(name, &token))
+        .filter_map(|name| index.image_word_of(name))
+        .collect();
+    let mut candidates: Vec<BootLogoEntry> = Vec::new();
+    for name in names {
+        let name = name.clone();
+        let Some((width, height)) = index.image_size(&name) else {
+            continue;
+        };
+        if width != frame_width || height != frame_height {
+            continue;
+        }
+        let Some(image_id) = index.image_word_of(&name) else {
+            continue;
+        };
+        let referenced_with_timing = facts_refs
+            .get(&image_id)
+            .is_some_and(|(_, ticks)| ticks.is_some());
+        let near_logo = logo_ids
+            .iter()
+            .any(|logo_id| logo_id.abs_diff(image_id) <= 256);
+        if !(referenced_with_timing && near_logo) && !is_logo_name(&name, &token) {
+            continue;
+        }
+        let Ok(image) = index.image(&name) else {
+            continue;
+        };
+        if !is_full_frame_opaque(&image, frame_width, frame_height) {
+            diagnostics.non_opaque_candidates += 1;
+            continue;
+        }
+        diagnostics.full_frame_candidates += 1;
+        let hold_ticks = facts_refs.get(&image_id).and_then(|(_, ticks)| *ticks);
+        candidates.push(BootLogoEntry {
+            image_id,
+            name,
+            image,
+            hold_ticks,
+        });
+    }
+
+    let mut timing = BootLogoTiming::default();
     let mut ordered: Vec<BootLogoEntry> = Vec::new();
     if !facts_refs.is_empty() {
         let mut referenced: Vec<(u32, BootLogoEntry)> = Vec::new();
@@ -362,6 +377,7 @@ pub enum BootStepOutcome {
 #[derive(Clone, Debug)]
 pub struct BootLogoPlayer {
     timing: BootLogoTiming,
+    holds: Vec<u32>,
     count: usize,
     index: usize,
     started: Option<u64>,
@@ -371,8 +387,14 @@ pub struct BootLogoPlayer {
 
 impl BootLogoPlayer {
     pub fn new(plan: &BootLogoPlan) -> Self {
+        let holds = plan
+            .entries
+            .iter()
+            .map(|entry| entry.hold_ticks.unwrap_or(plan.timing.hold_ticks))
+            .collect();
         Self {
             timing: plan.timing,
+            holds,
             count: plan.entries.len(),
             index: 0,
             started: None,
@@ -395,6 +417,7 @@ impl BootLogoPlayer {
 
     pub fn reset(&mut self, count: usize, timing: BootLogoTiming) {
         self.timing = timing;
+        self.holds = vec![timing.hold_ticks; count];
         self.count = count;
         self.index = 0;
         self.started = None;
@@ -416,7 +439,7 @@ impl BootLogoPlayer {
             Some(leaving_at) => {
                 now_micros.saturating_sub(leaving_at) >= self.timing.skip_fade_micros()
             }
-            None => elapsed >= self.timing.hold_micros(),
+            None => elapsed >= ticks_to_micros(self.current_hold_ticks()),
         };
         if !done {
             return BootStepOutcome::Showing;
@@ -449,8 +472,15 @@ impl BootLogoPlayer {
         self.normal_alpha(now_micros.saturating_sub(started))
     }
 
+    fn current_hold_ticks(&self) -> u32 {
+        self.holds
+            .get(self.index)
+            .copied()
+            .unwrap_or(self.timing.hold_ticks)
+    }
+
     fn normal_alpha(&self, elapsed: u64) -> f32 {
-        let hold = self.timing.hold_micros();
+        let hold = ticks_to_micros(self.current_hold_ticks());
         let fade = self.timing.fade_micros();
         if hold == 0 {
             return 1.0;

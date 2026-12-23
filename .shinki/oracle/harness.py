@@ -34,6 +34,14 @@ WORKSPACE_ROOT = CORE_REPO.parent
 AGENT_PATH = HERE / "frida_agent.js"
 DEFAULT_CORE_STEM = "shinki_emu_core_luca"
 
+if os.name == "nt":
+    try:
+        import ctypes
+
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+
 
 def oracle_root() -> Path:
     configured = os.environ.get("LUCA_ORACLE_ROOT")
@@ -194,7 +202,13 @@ def sync_tree(source: Path, destination: Path, mirror: bool = True) -> None:
             "/NJS",
             "/NP",
         ]
-        completed = subprocess.run(arguments, capture_output=True, text=True)
+        completed = subprocess.run(
+            arguments,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         if completed.returncode >= 8:
             raise RuntimeError(
                 f"robocopy failed ({completed.returncode}): {completed.stdout[-500:]} {completed.stderr[-500:]}"
@@ -439,7 +453,22 @@ def foreground_window(hwnd: int) -> None:
     import win32gui
 
     try:
-        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        flags = (
+            win32con.SWP_NOMOVE
+            | win32con.SWP_NOSIZE
+            | win32con.SWP_SHOWWINDOW
+        )
+        win32gui.SetWindowPos(
+            hwnd,
+            win32con.HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            flags,
+        )
         win32gui.SetForegroundWindow(hwnd)
         win32gui.BringWindowToTop(hwnd)
     except Exception:
@@ -507,6 +536,45 @@ def capture_raw(hwnd: int):
     return image, rgba
 
 
+def dismiss_process_dialogs(hwnd: int) -> int:
+    try:
+        import win32gui
+        import win32process
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    except Exception:
+        return 0
+    if not pid:
+        return 0
+    clicked = []
+
+    def callback(dialog: int, _: Any) -> None:
+        try:
+            if not win32gui.IsWindowVisible(dialog):
+                return
+            _, owner = win32process.GetWindowThreadProcessId(dialog)
+            if owner != pid or win32gui.GetClassName(dialog) != "#32770":
+                return
+            buttons: list[int] = []
+            win32gui.EnumChildWindows(
+                dialog,
+                lambda child, _: buttons.append(child)
+                if win32gui.GetClassName(child) == "Button"
+                else None,
+                None,
+            )
+            if buttons:
+                win32gui.SendMessage(buttons[0], 0x00F5, 0, 0)
+                clicked.append(dialog)
+        except Exception:
+            pass
+
+    try:
+        win32gui.EnumWindows(callback, None)
+    except Exception:
+        pass
+    return len(clicked)
+
+
 def wait_stable(hwnd: int, stable_ms: int, timeout_ms: int):
     deadline = time.time() + timeout_ms / 1000.0
     last_bytes: bytes | None = None
@@ -515,6 +583,7 @@ def wait_stable(hwnd: int, stable_ms: int, timeout_ms: int):
     latest_rgba = None
     while time.time() < deadline:
         foreground_window(hwnd)
+        dismiss_process_dialogs(hwnd)
         image, rgba = capture_raw(hwnd)
         current = rgba.tobytes()
         if not image_nonblank(rgba):
@@ -535,6 +604,27 @@ def wait_stable(hwnd: int, stable_ms: int, timeout_ms: int):
     if latest_image is not None:
         return latest_image, latest_rgba
     raise TimeoutError("original screen did not become stable")
+
+
+def wait_fixed(hwnd: int, delay_ms: int):
+    deadline = time.time() + delay_ms / 1000.0
+    latest_image = None
+    latest_rgba = None
+    while True:
+        foreground_window(hwnd)
+        dismiss_process_dialogs(hwnd)
+        latest_image, latest_rgba = capture_raw(hwnd)
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return latest_image, latest_rgba
+        time.sleep(min(0.1, remaining))
+
+
+def scenario_steps(scenario: dict[str, Any], variant: str) -> list[dict[str, Any]]:
+    per_variant = scenario.get("steps_by_variant")
+    if isinstance(per_variant, dict) and variant in per_variant:
+        return list(per_variant[variant])
+    return list(scenario["steps"])
 
 
 def save_original_capture(image, rgba, output: Path, capture_id: str, sample: int, writer: TraceWriter) -> dict[str, Any]:
@@ -671,6 +761,8 @@ def terminate_process(application: dict[str, Any] | None, hwnd: int | None) -> N
             ["taskkill", "/PID", str(pid), "/T", "/F"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
     if application:
         try:
@@ -733,7 +825,7 @@ def capture_original(args: argparse.Namespace) -> dict[str, Any]:
         sample = 0
         latest_image = None
         latest_rgba = None
-        for step in scenario["steps"]:
+        for step in scenario_steps(scenario, args.variant):
             acted = False
             wait = step.get("wait")
             if isinstance(wait, dict):
@@ -742,6 +834,9 @@ def capture_original(args: argparse.Namespace) -> dict[str, Any]:
                     int(wait.get("stable_ms", 500)),
                     int(wait.get("timeout_ms", 30000)),
                 )
+            delay_ms = step.get("delay_ms")
+            if isinstance(delay_ms, (int, float)) and delay_ms > 0:
+                latest_image, latest_rgba = wait_fixed(hwnd, int(delay_ms))
             if "key" in step:
                 send_key(hwnd, str(step["key"]))
                 acted = True
@@ -803,7 +898,7 @@ def capture_original(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
-def scenario_to_core_script(scenario: dict[str, Any], cfg: dict[str, Any]) -> tuple[list[dict[str, Any]], int, list[str]]:
+def scenario_to_core_script(scenario: dict[str, Any], cfg: dict[str, Any], variant: str | None = None) -> tuple[list[dict[str, Any]], int, list[str]]:
     viewport = scenario.get("viewport") or cfg.get("viewport") or [1920, 1080]
     width = max(1, int(viewport[0]))
     height = max(1, int(viewport[1]))
@@ -825,13 +920,19 @@ def scenario_to_core_script(scenario: dict[str, Any], cfg: dict[str, Any]) -> tu
             }
         )
 
-    for index, step in enumerate(scenario["steps"]):
+    steps = scenario_steps(scenario, variant) if variant else list(scenario["steps"])
+    for index, step in enumerate(steps):
         wait = step.get("wait")
         if isinstance(wait, dict):
             stable_ms = int(wait.get("stable_ms", 500))
             if index == 0:
                 stable_ms = max(stable_ms, 2000)
             ticks = max(1, int(math.ceil(stable_ms * 60.0 / 1000.0)))
+            emit({"type": "advance_ticks", "count": ticks})
+            tick += ticks
+        delay_ms = step.get("delay_ms")
+        if isinstance(delay_ms, (int, float)) and delay_ms > 0:
+            ticks = max(1, int(math.ceil(float(delay_ms) * 60.0 / 1000.0)))
             emit({"type": "advance_ticks", "count": ticks})
             tick += ticks
         if "key" in step:
@@ -936,7 +1037,7 @@ def capture_core(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(f"game seed directory not found: {seed}")
         shutil.copytree(seed, work / "core-game", dirs_exist_ok=True)
     _, before_digest = load_or_compute_manifest(root, args.variant, cfg)
-    messages, total_ticks, capture_ids = scenario_to_core_script(scenario, cfg)
+    messages, total_ticks, capture_ids = scenario_to_core_script(scenario, cfg, args.variant)
     script_path = output / "core-script.json"
     script_path.write_text(json.dumps(messages, indent=2) + "\n", encoding="utf-8")
     trace_path = output / "core-trace.jsonl"
@@ -969,6 +1070,8 @@ def capture_core(args: argparse.Namespace) -> dict[str, Any]:
         env=environment,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=900,
     )
     (output / "headless-stdout.txt").write_text(completed.stdout, encoding="utf-8")
@@ -1100,6 +1203,9 @@ def matrix(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(f"unknown variant: {variant}")
         for scenario_path in scenario_files:
             scenario = load_scenario(scenario_path)
+            variants_filter = scenario.get("variants")
+            if isinstance(variants_filter, list) and variant not in variants_filter:
+                continue
             scenario_id = scenario["id"]
             orig_dir = out_root / f"{variant}-{scenario_id}-original"
             core_dir = out_root / f"{variant}-{scenario_id}-core"

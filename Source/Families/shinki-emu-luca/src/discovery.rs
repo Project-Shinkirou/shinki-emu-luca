@@ -26,7 +26,7 @@ use crate::error::LucaError;
 use crate::exe::{EngineProfile, ExeImage};
 use crate::pak::Pak;
 use crate::pak::format::EntryFormat;
-use crate::profile::VariantCatalog;
+use crate::profile::{VariantCatalog, is_locale_patch_path};
 use crate::script::opcode::{Sem, Table};
 use crate::script::profile::{ScriptLayout, ScriptProfile};
 use crate::script::{self, Script};
@@ -445,6 +445,7 @@ struct Candidate {
     language: Option<String>,
     language_score: u8,
     reference_match: bool,
+    patch_priority: u8,
 }
 
 /// Locate the boot script below `root` using `profile` for opcode semantics.
@@ -528,12 +529,14 @@ pub fn discover_boot_script_with(
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             let reference_match = !references.is_empty() && references.contains(&file_name);
+            let patch_priority = u8::from(is_locale_patch_path(root, &package.path));
             Candidate {
                 package,
                 relative,
                 language,
                 language_score: 0,
                 reference_match,
+                patch_priority,
             }
         })
         .collect();
@@ -572,12 +575,14 @@ pub fn discover_boot_script_with(
 
     candidates.sort_by(|left, right| {
         let left_key = (
+            left.patch_priority,
             left.language_score,
             left.reference_match,
             &left.package.label,
             &left.package.path,
         );
         let right_key = (
+            right.patch_priority,
             right.language_score,
             right.reference_match,
             &right.package.label,
@@ -926,7 +931,11 @@ fn collect_package_files(root: &Path) -> Result<Vec<PathBuf>, LucaError> {
     }
     let mut files = Vec::new();
     collect_below(root, root, 0, &mut files)?;
-    files.sort();
+    files.sort_by(|left, right| {
+        is_locale_patch_path(root, left)
+            .cmp(&is_locale_patch_path(root, right))
+            .then_with(|| left.cmp(right))
+    });
     Ok(files)
 }
 

@@ -19,7 +19,9 @@ use crate::script::OwnedInstruction;
 use crate::vm::state::{fixed_body, fixed_words};
 
 pub use canvas::{Canvas, RenderStats, TextureSource, render};
-pub use layer::{BlendMode, Layer, LayerId, Scene, SceneSnapshot, TextureRequest};
+pub use layer::{
+    BlendMode, ColorBgState, Layer, LayerId, Scene, SceneSnapshot, TextureRequest,
+};
 pub use transition::{Transition, TransitionKind};
 pub use tween::{Easing, Tween, TweenKind, TweenValue};
 
@@ -229,6 +231,22 @@ pub fn apply_at_with_info_and_profile(
             | Sem::Wipe
             | Sem::Delay
             | Sem::Priority
+            | Sem::Bmode
+            | Sem::Mask
+            | Sem::Nega
+            | Sem::Sepia
+            | Sem::Saturation
+            | Sem::Contrast
+            | Sem::Uvwh
+            | Sem::Colorlevel
+            | Sem::Swap
+            | Sem::Scissor
+            | Sem::Tone
+            | Sem::Tonecurve
+            | Sem::Raster
+            | Sem::ColorBgSet
+            | Sem::AddColor
+            | Sem::SubColor
             | Sem::EvScroll
             | Sem::Quake
     ) {
@@ -240,7 +258,7 @@ pub fn apply_at_with_info_and_profile(
     let body = fixed_body(instruction)?;
     match semantic {
         Sem::Init => apply_init(body, scene),
-        Sem::Draw => Ok(apply_draw(body)),
+        Sem::Draw => Ok(apply_draw(body, scene)),
         Sem::ImageLoad => apply_imageload(body, scene, info),
         Sem::ImageUpdate => apply_imageupdate(body, scene, info),
         Sem::Move => apply_move(body, scene, now_micros, false),
@@ -253,8 +271,24 @@ pub fn apply_at_with_info_and_profile(
         Sem::Disp => apply_disp(body, scene),
         Sem::CustomMove => apply_custommove(body, scene, now_micros),
         Sem::Wipe => apply_wipe(body, scene, now_micros, profile),
-        Sem::Delay => apply_delay(body, scene, now_micros),
+        Sem::Delay => apply_delay(body, scene),
         Sem::Priority => apply_priority(body, scene),
+        Sem::Bmode => apply_bmode(body, scene, profile),
+        Sem::Mask => apply_mask(body, scene, profile),
+        Sem::Nega => apply_nega(body, scene, profile),
+        Sem::Sepia => apply_sepia(body, scene, profile),
+        Sem::Saturation => apply_saturation(body, scene, profile),
+        Sem::Contrast => apply_contrast(body, scene, profile),
+        Sem::Uvwh => apply_uvwh(body, scene, profile),
+        Sem::Colorlevel => apply_colorlevel(body, scene, profile),
+        Sem::Swap => apply_swap(body, scene, profile),
+        Sem::Scissor => apply_scissor(body, scene, profile),
+        Sem::Tone => apply_tone(body, scene, profile),
+        Sem::Tonecurve => apply_tonecurve(body, scene, profile),
+        Sem::Raster => apply_raster(body, scene, profile),
+        Sem::ColorBgSet => apply_colorbg_set(body, scene),
+        Sem::AddColor => apply_color_noop(body, scene, profile),
+        Sem::SubColor => apply_color_noop(body, scene, profile),
         Sem::EvScroll => apply_evscroll(body, scene, now_micros),
         Sem::Quake => apply_quake(body, scene, now_micros),
         _ => unreachable!("the match above accepts only scene semantics"),
@@ -306,12 +340,30 @@ fn apply_init(body: &[u8], scene: &mut Scene) -> Result<Decoded, LucaError> {
     Ok(Decoded::Applied)
 }
 
-/// `DRAW` selects a window group and invokes the engine's window-grid draw
-/// path (`tasks/LUCA-FLOW-DOSSIER.md` §2.2). The core `Scene` models image
-/// layers only, so keep an explicit diagnostic instead of counting this known
-/// opcode as an unknown unimplemented instruction.
-fn apply_draw(_body: &[u8]) -> Decoded {
-    Decoded::Unrecorded("DRAW window-grid operation is not represented in the scene layer")
+/// `DRAW` selects a window group and records the requested grid draw state.
+fn apply_draw(body: &[u8], scene: &mut Scene) -> Decoded {
+    let handle = read_raw_u16(body, 0);
+    let x = read_raw_u16(body, 2) as i16;
+    let y = read_raw_u16(body, 4) as i16;
+    let (a, b, tail) = if handle == 0xffff {
+        (read_i8(body, 6, -52), read_i8(body, 7, -52), 8)
+    } else {
+        (-52, -52, 6)
+    };
+    let z = read_raw_i16(body, tail, -1);
+    let w = read_raw_i16(body, tail + 2, -1);
+    let ctrl = read_raw_i16(body, tail + 4, 1);
+    scene.set_draw(crate::scene::layer::DrawState {
+        handle,
+        x,
+        y,
+        a,
+        b,
+        z,
+        w,
+        ctrl,
+    });
+    Decoded::Applied
 }
 
 /// Store an image in the slot selected by its role. A new base replaces the
@@ -817,7 +869,7 @@ fn apply_wipe(
     now_micros: u64,
     profile: &crate::script::profile::ScriptProfile,
 ) -> Result<Decoded, LucaError> {
-    if body.len() == 6
+    if body.len() >= 6
         && let (Some(style), Some(pattern), Some(ticks)) = (
             read_u16(body, 0),
             read_u16(body, 2),
@@ -857,37 +909,382 @@ fn apply_wipe(
     ))
 }
 
-/// `DELAY` (80): no records in the reference work. The synthetic working
-/// hypothesis mirrors `WAIT`: an empty body holds one tick and a two-byte body
-/// holds a `u16` tick count. Other lengths degrade to an immediate switch.
-fn apply_delay(
+/// `DELAY`: i8 group, i8 slot, i16 value; writes the layer tween-state word.
+fn b_layer_mut(scene: &mut Scene, group: i8, slot: i8) -> Option<&mut Layer> {
+    if group < 0 || !(0..=9).contains(&slot) {
+        return None;
+    }
+    let id = LayerId::from_bytes(group as u8, slot as u8);
+    if scene.layer(id).is_none() {
+        scene.insert(Layer::new(id));
+    }
+    scene.layer_mut(id)
+}
+
+fn b_scene_ready(profile: &crate::script::profile::ScriptProfile) -> bool {
+    profile.is_second_recorded_variant()
+}
+
+fn read_i8(body: &[u8], at: usize, default: i8) -> i8 {
+    body.get(at).map_or(default, |byte| *byte as i8)
+}
+
+fn read_raw_u16(body: &[u8], at: usize) -> u16 {
+    body.get(at..at + 2)
+        .map_or(0, |bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_raw_i16(body: &[u8], at: usize, default: i16) -> i16 {
+    body.get(at..at + 2)
+        .map_or(default, |bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn apply_bmode(
     body: &[u8],
     scene: &mut Scene,
-    now_micros: u64,
+    _profile: &crate::script::profile::ScriptProfile,
 ) -> Result<Decoded, LucaError> {
-    let (ticks, kind, degraded) = match body {
-        [] => (1, TransitionKind::Delay, false),
-        [low, high] => (
-            u16::from_le_bytes([*low, *high]),
-            TransitionKind::Delay,
-            false,
-        ),
-        _ => (0, TransitionKind::Instant, true),
-    };
-    scene.start_transition(Transition::new(
-        kind,
-        now_micros,
-        Transition::ticks_to_micros(ticks),
-        degraded,
-    ));
-    scene.sample(now_micros);
-    if degraded {
-        Ok(Decoded::Degraded(
-            "DELAY operand body is not the synthetic two-byte form",
-        ))
-    } else {
-        Ok(Decoded::Applied)
+    let group = read_i8(body, 0, 0);
+    let slot = read_i8(body, 1, 0);
+    let raw_mode = read_i8(body, 2, 0);
+    if raw_mode < 0 {
+        return Ok(Decoded::Applied);
     }
+    let mode = raw_mode as u8 & 7;
+    let Some(layer) = b_layer_mut(scene, group, slot) else {
+        return Ok(Decoded::Applied);
+    };
+    layer.blend_flags = (layer.blend_flags & 0x1f) | (mode << 5);
+    Ok(Decoded::Applied)
+}
+
+fn apply_mask(
+    body: &[u8],
+    scene: &mut Scene,
+    profile: &crate::script::profile::ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    let group = read_i8(body, 0, 0);
+    let slot = read_i8(body, 1, 0);
+    let mask = read_i8(body, 2, -1) as u8;
+    let bit = read_i8(body, 3, 0) as u8;
+    let max_group = if b_scene_ready(profile) { 8 } else { 7 };
+    if group < 0 || group > max_group || !(0..=9).contains(&slot) {
+        return Ok(Decoded::Applied);
+    }
+    let id = LayerId::from_bytes(group as u8, slot as u8);
+    if let Some(layer) = scene.layer_mut(id) {
+        layer.mask_id = mask & 0x0f;
+        layer.mask_enabled = bit & 1 != 0;
+    }
+    Ok(Decoded::Applied)
+}
+
+fn apply_nega(
+    body: &[u8],
+    scene: &mut Scene,
+    profile: &crate::script::profile::ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    let group = read_i8(body, 0, 0);
+    let slot = read_i8(body, 1, 0);
+    let value = read_i8(body, 2, 0);
+    if let Some(layer) = b_layer_mut(scene, group, slot) {
+        layer.nega = value as i16 as u16;
+        layer.nega_enabled = if b_scene_ready(profile) {
+            value > 0
+        } else {
+            value & 1 != 0
+        };
+    }
+    Ok(Decoded::Applied)
+}
+
+fn apply_sepia(
+    body: &[u8],
+    scene: &mut Scene,
+    profile: &crate::script::profile::ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    let group = read_i8(body, 0, 0);
+    let slot = read_i8(body, 1, 0);
+    let amount = body.get(2).copied().unwrap_or(0);
+    if group < 0 {
+        return Ok(Decoded::Applied);
+    }
+    if (0..=9).contains(&slot) {
+        if let Some(layer) = b_layer_mut(scene, group, slot) {
+            layer.sepia = amount;
+        }
+    } else if slot > 9 {
+        let ids: Vec<LayerId> = scene.layers().map(|layer| layer.id).collect();
+        for id in ids {
+            if !b_scene_ready(profile) && id.low() != group as u8 {
+                continue;
+            }
+            if let Some(layer) = scene.layer_mut(id) {
+                layer.sepia = amount;
+            }
+        }
+    }
+    Ok(Decoded::Applied)
+}
+
+fn apply_saturation(
+    body: &[u8],
+    scene: &mut Scene,
+    _profile: &crate::script::profile::ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    let group = read_i8(body, 0, 0);
+    let slot = read_i8(body, 1, 0);
+    let level = read_raw_u16(body, 2);
+    if let Some(layer) = b_layer_mut(scene, group, slot) {
+        layer.saturation = level;
+        layer.saturation_enabled = true;
+    }
+    Ok(Decoded::Applied)
+}
+
+fn apply_contrast(
+    body: &[u8],
+    scene: &mut Scene,
+    _profile: &crate::script::profile::ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    let group = read_i8(body, 0, 0);
+    let slot = read_i8(body, 1, 0);
+    let level = read_raw_u16(body, 2);
+    if let Some(layer) = b_layer_mut(scene, group, slot) {
+        layer.contrast = level;
+        layer.contrast_enabled = true;
+    }
+    Ok(Decoded::Applied)
+}
+
+fn apply_uvwh(
+    body: &[u8],
+    scene: &mut Scene,
+    profile: &crate::script::profile::ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    let group = read_i8(body, 0, 0);
+    let slot = read_i8(body, 1, 0);
+    if group < 0 || !(0..=9).contains(&slot) {
+        return Ok(Decoded::Applied);
+    }
+    if b_scene_ready(profile) {
+        let uvwh = [
+            read_raw_u16(body, 2),
+            read_raw_u16(body, 4),
+            read_raw_u16(body, 6),
+            read_raw_u16(body, 8),
+        ];
+        if let Some(layer) = b_layer_mut(scene, group, slot) {
+            layer.uvwh = uvwh;
+            layer.uvwh_f32 = None;
+        }
+    } else {
+        let rect = [
+            read_f32(body, 2).unwrap_or(0.0),
+            read_f32(body, 6).unwrap_or(0.0),
+            read_f32(body, 10).unwrap_or(0.0),
+            read_f32(body, 14).unwrap_or(0.0),
+        ];
+        if let Some(layer) = b_layer_mut(scene, group, slot) {
+            layer.uvwh_f32 = Some(rect);
+        }
+    }
+    Ok(Decoded::Applied)
+}
+
+fn apply_colorlevel(
+    body: &[u8],
+    scene: &mut Scene,
+    _profile: &crate::script::profile::ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    let group = read_i8(body, 0, 0);
+    let slot = read_i8(body, 1, 0);
+    let color = [
+        body.get(2).copied().unwrap_or(0),
+        body.get(3).copied().unwrap_or(0),
+        body.get(4).copied().unwrap_or(0),
+        body.get(5).copied().unwrap_or(0),
+    ];
+    if let Some(layer) = b_layer_mut(scene, group, slot) {
+        layer.color_level = color;
+        layer.color_level_enabled = true;
+    }
+    Ok(Decoded::Applied)
+}
+
+fn apply_scissor(
+    body: &[u8],
+    scene: &mut Scene,
+    profile: &crate::script::profile::ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    let group = read_i8(body, 0, 0);
+    let slot = read_i8(body, 1, 0);
+    let rect = [
+        read_raw_u16(body, 2),
+        read_raw_u16(body, 4),
+        read_raw_u16(body, 6),
+        read_raw_u16(body, 8),
+    ];
+    if group < 0 || (!b_scene_ready(profile) && (group > 6 || slot < 0)) {
+        return Ok(Decoded::Applied);
+    }
+    if (0..=9).contains(&slot) {
+        if let Some(layer) = b_layer_mut(scene, group, slot) {
+            layer.scissor = rect;
+        }
+    } else {
+        let ids: Vec<LayerId> = scene.layers().map(|layer| layer.id).collect();
+        for id in ids {
+            if !b_scene_ready(profile) && id.low() != group as u8 {
+                continue;
+            }
+            if let Some(layer) = scene.layer_mut(id) {
+                layer.scissor = rect;
+            }
+        }
+    }
+    Ok(Decoded::Applied)
+}
+
+fn apply_tone(
+    body: &[u8],
+    scene: &mut Scene,
+    _profile: &crate::script::profile::ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    let group = read_i8(body, 0, 0);
+    let slot = read_i8(body, 1, 0);
+    let tone = [
+        read_raw_u16(body, 2),
+        read_raw_u16(body, 4),
+        read_raw_u16(body, 6),
+    ];
+    if let Some(layer) = b_layer_mut(scene, group, slot) {
+        layer.tone = tone;
+        layer.tone_enabled = true;
+    }
+    Ok(Decoded::Applied)
+}
+
+fn apply_tonecurve(
+    body: &[u8],
+    scene: &mut Scene,
+    _profile: &crate::script::profile::ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    let group = read_i8(body, 0, 0);
+    let slot = read_i8(body, 1, 0);
+    let value = body.get(2).copied().unwrap_or(0);
+    if let Some(layer) = b_layer_mut(scene, group, slot) {
+        layer.tone_curve = value;
+    }
+    Ok(Decoded::Applied)
+}
+
+fn apply_raster(
+    body: &[u8],
+    scene: &mut Scene,
+    _profile: &crate::script::profile::ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    let group = read_i8(body, 0, 0);
+    let slot = read_i8(body, 1, 0);
+    let raster = [
+        read_raw_u16(body, 2) as i16,
+        read_raw_u16(body, 4) as i16,
+        read_raw_u16(body, 6) as i16,
+        read_raw_u16(body, 8) as i16,
+    ];
+    if let Some(layer) = b_layer_mut(scene, group, slot) {
+        layer.raster = raster;
+    }
+    Ok(Decoded::Applied)
+}
+
+fn apply_swap(
+    body: &[u8],
+    scene: &mut Scene,
+    _profile: &crate::script::profile::ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    if body.len() < 4 {
+        return Ok(Decoded::Unrecorded("SWAP carries fewer than four bytes"));
+    }
+    let g1 = body[0] as i8;
+    let s1 = body[1] as i8;
+    let g2 = body[2] as i8;
+    let s2 = body[3] as i8;
+    if g1 < 0 || g2 < 0 || !(0..=9).contains(&s1) || !(0..=9).contains(&s2) {
+        return Ok(Decoded::Applied);
+    }
+    let id1 = LayerId::from_bytes(g1 as u8, s1 as u8);
+    let id2 = LayerId::from_bytes(g2 as u8, s2 as u8);
+    if id1 == id2 {
+        return Ok(Decoded::Applied);
+    }
+    let first = scene.remove(id1);
+    let second = scene.remove(id2);
+    if let Some(mut layer) = second {
+        layer.id = id1;
+        scene.insert(layer);
+    }
+    if let Some(mut layer) = first {
+        layer.id = id2;
+        scene.insert(layer);
+    }
+    Ok(Decoded::Applied)
+}
+
+fn apply_color_noop(
+    body: &[u8],
+    _scene: &mut Scene,
+    profile: &crate::script::profile::ScriptProfile,
+) -> Result<Decoded, LucaError> {
+    if !b_scene_ready(profile) {
+        return Ok(Decoded::Unrecorded(
+            "A ADDCOLOR/SUBCOLOR operand semantics are open",
+        ));
+    }
+    if body.len() < 5 {
+        return Ok(Decoded::Unrecorded(
+            "B ADDCOLOR/SUBCOLOR operand body is truncated",
+        ));
+    }
+    Ok(Decoded::Applied)
+}
+
+fn apply_colorbg_set(body: &[u8], scene: &mut Scene) -> Result<Decoded, LucaError> {
+    if body.len() < 10 {
+        return Ok(Decoded::Unrecorded("COLORBG_SET operand layout is open"));
+    }
+    let id = u16::from_le_bytes([body[0], body[1]]);
+    let channels = [body[2], body[3], body[4], body[5]];
+    let x = i16::from_le_bytes([body[6], body[7]]);
+    let y = i16::from_le_bytes([body[8], body[9]]);
+    scene.set_color_bg(ColorBgState { id, channels, x, y });
+    Ok(Decoded::Applied)
+}
+
+fn apply_delay(body: &[u8], scene: &mut Scene) -> Result<Decoded, LucaError> {
+    if body.len() > 4 {
+        return Ok(Decoded::Unrecorded(
+            "DELAY carries bytes past the layer state word",
+        ));
+    }
+    let group = body.first().copied().unwrap_or(0) as i8;
+    let slot = body.get(1).copied().unwrap_or(0) as i8;
+    let value = body
+        .get(2..4)
+        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+        .unwrap_or(0);
+    if group < 0 || slot < 0 {
+        return Ok(Decoded::Applied);
+    }
+    let id = LayerId::from_bytes(group as u8, slot as u8);
+    if let Some(layer) = scene.layer_mut(id) {
+        layer.delay_state = value;
+    } else {
+        let mut layer = Layer::new(id);
+        layer.delay_state = value;
+        scene.insert(layer);
+    }
+    Ok(Decoded::Applied)
 }
 
 fn apply_scale(body: &[u8], scene: &mut Scene, now_micros: u64) -> Result<Decoded, LucaError> {
@@ -1307,20 +1704,40 @@ mod tests {
     }
 
     #[test]
-    fn draw_is_an_explicit_supported_profile_diagnostic() {
-        use crate::fixtures::{Instr, script};
-        let bytes = script(&[Instr::new(74, 0, vec![0, 0])]);
-        let decoded = crate::script::decode(&bytes).expect("fixture decodes");
-        let instruction = &decoded.instructions()[0];
+    fn draw_records_window_grid_request() {
         let mut scene = Scene::new();
-        assert!(matches!(
-            apply_with_profile(
-                instruction,
-                &mut scene,
-                &crate::script::profile::ScriptProfile::default()
+        assert_eq!(
+            apply_draw(
+                &[0x34, 0x12, 0x0a, 0x00, 0x14, 0x00, 0x05, 0x00, 0x06, 0x00, 0x01, 0x00],
+                &mut scene
             ),
-            Ok(Decoded::Unrecorded(reason)) if reason.contains("DRAW")
-        ));
+            Decoded::Applied
+        );
+        let draw = scene.draw().expect("draw state");
+        assert_eq!(draw.handle, 0x1234);
+        assert_eq!((draw.x, draw.y), (10, 20));
+        assert_eq!((draw.z, draw.w, draw.ctrl), (5, 6, 1));
+
+        assert_eq!(
+            apply_draw(&[0xff, 0xff, 0x01, 0x00, 0x02, 0x00, 0x03, 0x04], &mut scene),
+            Decoded::Applied
+        );
+        let draw = scene.draw().expect("draw state");
+        assert_eq!((draw.handle, draw.a, draw.b), (0xffff, 3, 4));
+        assert_eq!((draw.z, draw.w, draw.ctrl), (-1, -1, 1));
+
+        assert_eq!(
+            apply_draw(
+                &[
+                    0xff, 0xff, 0x01, 0x00, 0x02, 0x00, 0x03, 0x04, 0x05, 0x00, 0x06, 0x00,
+                    0x00, 0x00,
+                ],
+                &mut scene
+            ),
+            Decoded::Applied
+        );
+        let draw = scene.draw().expect("draw state");
+        assert_eq!((draw.z, draw.w, draw.ctrl), (5, 6, 0));
     }
 
     #[test]
@@ -1373,6 +1790,120 @@ mod tests {
         assert_eq!(layer.move_flag, 1);
         assert_eq!(layer.move_target, Some([10.0, 20.0]));
         assert_eq!(layer.position, [0.0, 0.0]);
+        assert_eq!(scene.active_tweens(), 0);
+    }
+
+    #[test]
+    fn b_scene_state_ops_update_layer_fields() {
+        let mut names: Vec<String> = crate::script::opcode::DEFAULT
+            .iter()
+            .map(|entry| entry.name.to_owned())
+            .collect();
+        names[44] = "LOG_PAUSE".to_owned();
+        names[51] = "FFSTOP".to_owned();
+        let second = crate::script::profile::ScriptProfile::from_names(
+            &names,
+            crate::script::profile::ScriptLayout::MULTILINGUAL,
+        );
+        let mut scene = Scene::new();
+        for result in [
+            apply_bmode(&[1, 2, 5], &mut scene, &second),
+            apply_mask(&[1, 2, 0x0a, 1], &mut scene, &second),
+            apply_nega(&[1, 2, 1], &mut scene, &second),
+            apply_sepia(&[1, 2, 77], &mut scene, &second),
+            apply_saturation(&[1, 2, 0x00, 0x3c], &mut scene, &second),
+            apply_contrast(&[1, 2, 0x00, 0x40], &mut scene, &second),
+            apply_uvwh(&[1, 2, 1, 0, 2, 0, 3, 0, 4, 0], &mut scene, &second),
+            apply_colorlevel(&[1, 2, 1, 2, 3, 4], &mut scene, &second),
+        ] {
+            assert_applied(result);
+        }
+        let id = LayerId::from_bytes(1, 2);
+        let layer = scene.layer(id).expect("layer");
+        assert_eq!(layer.blend_flags, 0xa0);
+        assert_eq!(layer.mask_id, 0x0a);
+        assert!(layer.mask_enabled);
+        assert_eq!(layer.nega, 1);
+        assert!(layer.nega_enabled);
+        assert_eq!(layer.sepia, 77);
+        assert_eq!(layer.saturation, 0x3c00);
+        assert!(layer.saturation_enabled);
+        assert_eq!(layer.contrast, 0x4000);
+        assert!(layer.contrast_enabled);
+        assert_eq!(layer.uvwh, [1, 2, 3, 4]);
+        assert_eq!(layer.color_level, [1, 2, 3, 4]);
+        assert!(layer.color_level_enabled);
+
+        assert_applied(apply_sepia(&[1, 3, 33], &mut scene, &second));
+        assert_applied(apply_swap(&[1, 2, 1, 3], &mut scene, &second));
+        assert_eq!(scene.layer(LayerId::from_bytes(1, 2)).unwrap().sepia, 33);
+        let moved = scene.layer(LayerId::from_bytes(1, 3)).unwrap();
+        assert_eq!(moved.blend_flags, 0xa0);
+        assert_eq!(moved.color_level, [1, 2, 3, 4]);
+
+        assert_applied(apply_scissor(&[1, 2, 1, 0, 2, 0, 3, 0, 4, 0], &mut scene, &second));
+        assert_applied(apply_tone(&[1, 2, 0x00, 0x3c, 0x00, 0x3c, 0x00, 0x3c], &mut scene, &second));
+        assert_applied(apply_tonecurve(&[1, 2, 9], &mut scene, &second));
+        assert_applied(apply_raster(&[1, 2, 1, 0, 2, 0, 3, 0, 4, 0], &mut scene, &second));
+        let layer = scene.layer(LayerId::from_bytes(1, 2)).unwrap();
+        assert_eq!(layer.scissor, [1, 2, 3, 4]);
+        assert_eq!(layer.tone, [0x3c00, 0x3c00, 0x3c00]);
+        assert_eq!(layer.tone_curve, 9);
+        assert_eq!(layer.raster, [1, 2, 3, 4]);
+
+        assert_applied(apply_nega(&[1, 2, 0xff], &mut scene, &second));
+        assert!(!scene.layer(id).unwrap().nega_enabled);
+
+        assert_applied(apply_colorbg_set(
+            &[0x34, 0x12, 1, 2, 3, 4, 5, 0, 6, 0],
+            &mut scene,
+        ));
+        let color = scene.color_bg().expect("color background");
+        assert_eq!(color.id, 0x1234);
+        assert_eq!(color.channels, [1, 2, 3, 4]);
+        assert_eq!((color.x, color.y), (5, 6));
+
+        let first = crate::script::profile::ScriptProfile::default();
+        assert_applied(apply_color_noop(&[1, 2, 3, 4, 5], &mut scene, &second));
+        assert!(matches!(
+            apply_color_noop(&[1, 2, 3, 4, 5], &mut scene, &first),
+            Ok(Decoded::Unrecorded(_))
+        ));
+        let mut a_scene = Scene::new();
+        assert_applied(apply_bmode(&[1, 2, 3], &mut a_scene, &first));
+        assert_applied(apply_nega(&[1, 2, 0xff], &mut a_scene, &first));
+        let mut uvwh = vec![1, 2];
+        for value in [1.0f32, 2.0, 3.0, 4.0] {
+            uvwh.extend_from_slice(&value.to_le_bytes());
+        }
+        assert_applied(apply_uvwh(&uvwh, &mut a_scene, &first));
+        let a_layer = a_scene.layer(id).unwrap();
+        assert_eq!(a_layer.blend_flags, 0x60);
+        assert_eq!(a_layer.nega, 0xffff);
+        assert!(a_layer.nega_enabled);
+        assert_eq!(a_layer.uvwh_f32, Some([1.0, 2.0, 3.0, 4.0]));
+
+        assert_applied(apply_scissor(
+            &[1, 0xff, 1, 0, 2, 0, 3, 0, 4, 0],
+            &mut a_scene,
+            &first,
+        ));
+        assert_eq!(a_scene.layer(id).unwrap().scissor, [0; 4]);
+
+        assert_applied(apply_bmode(&[1, 2, 0xff], &mut a_scene, &first));
+        assert_eq!(a_scene.layer(id).unwrap().blend_flags, 0x60);
+
+        assert_applied(apply_nega(&[1, 2, 2], &mut a_scene, &first));
+        assert!(!a_scene.layer(id).unwrap().nega_enabled);
+    }
+
+    #[test]
+    fn delay_writes_layer_tween_state_word() {
+        let mut scene = Scene::new();
+        let decoded = apply_delay(&[1, 2, 0x34, 0x12], &mut scene).expect("delay");
+        assert_eq!(decoded, Decoded::Applied);
+        let id = LayerId::from_bytes(1, 2);
+        assert_eq!(scene.layer(id).map(|layer| layer.delay_state), Some(0x1234));
         assert_eq!(scene.active_tweens(), 0);
     }
 }

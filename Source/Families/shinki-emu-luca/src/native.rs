@@ -539,7 +539,6 @@ unsafe extern "C" fn open(
         });
         if let Some(scan) = system_scan.as_ref() {
             let mut native_targets = Vec::new();
-            let mut text_target = None;
             for file in &scan.files {
                 let Some(path) = scan_relative_path(Path::new(game_path), &file.relative) else {
                     continue;
@@ -547,13 +546,9 @@ unsafe extern "C" fn open(
                 let lower = file.name.to_ascii_lowercase();
                 if matches!(lower.as_str(), "config.dat" | "config2.dat") {
                     native_targets.push(path);
-                } else if lower == "system.cnf"
-                    && file.kind == crate::param::SystemFileKind::Text
-                {
-                    text_target = Some(path);
                 }
             }
-            session.set_config_targets(native_targets, text_target);
+            session.set_config_targets(native_targets);
         }
         match (discovery.script, resources) {
             (Some(boot), Some(resources)) => {

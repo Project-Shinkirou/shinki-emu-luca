@@ -134,6 +134,66 @@ pub struct Layer {
     /// mapping is not interpreted).
     #[serde(default)]
     pub move_target: Option<[f32; 2]>,
+    /// `DELAY` layer state word (`+0x48` in the B build, `+0x50` in A).
+    #[serde(default)]
+    pub delay_state: u16,
+    /// `BMODE` high blend bits (`+0x76` upper three bits).
+    #[serde(default)]
+    pub blend_flags: u8,
+    /// `MASK` mask id (`+0x77` low nibble).
+    #[serde(default)]
+    pub mask_id: u8,
+    /// `MASK` bit-3 flag (`+0x78` bit 3).
+    #[serde(default)]
+    pub mask_enabled: bool,
+    /// `NEGA` word (`+0x98`; bit 0 also stored in `+0x78`).
+    #[serde(default)]
+    pub nega: u16,
+    /// Whether NEGA is active for the active variant (`A` v&1, `B` v>0).
+    #[serde(default)]
+    pub nega_enabled: bool,
+    /// `SEPIA` amount (`+0x6D` / `+0x96`).
+    #[serde(default)]
+    pub sepia: u8,
+    /// `SATURATION` raw f16 level (`+0x66`).
+    #[serde(default)]
+    pub saturation: u16,
+    /// Whether a SATURATION instruction configured the layer.
+    #[serde(default)]
+    pub saturation_enabled: bool,
+    /// `CONTRAST` raw f16 level (`+0x68`).
+    #[serde(default)]
+    pub contrast: u16,
+    /// Whether a CONTRAST instruction configured the layer.
+    #[serde(default)]
+    pub contrast_enabled: bool,
+    /// `UVWH` raw [u, v, w, h] words (`+0x52/+0x54` hold w/h).
+    #[serde(default)]
+    pub uvwh: [u16; 4],
+    /// `UVWH` floating-point rectangle used by the first recorded variant.
+    #[serde(default)]
+    pub uvwh_f32: Option<[f32; 4]>,
+    /// `COLORLEVEL` [a, b, c, d] bytes (`+0x40..+0x43`).
+    #[serde(default)]
+    pub color_level: [u8; 4],
+    /// Whether a COLORLEVEL instruction configured the layer.
+    #[serde(default)]
+    pub color_level_enabled: bool,
+    /// `SCISSOR` four words (`+0x6E..+0x74`).
+    #[serde(default)]
+    pub scissor: [u16; 4],
+    /// `TONE` raw f16 RGB levels (`+0x60..+0x64`).
+    #[serde(default)]
+    pub tone: [u16; 3],
+    /// Whether a TONE instruction configured the layer LUT.
+    #[serde(default)]
+    pub tone_enabled: bool,
+    /// `TONECURVE` byte (`+0x79`).
+    #[serde(default)]
+    pub tone_curve: u8,
+    /// `RASTER` four raw signed words.
+    #[serde(default)]
+    pub raster: [i16; 4],
     /// `BASE` operand kept by the working hypothesis; not seen in the
     /// reference scripts.
     pub base: Option<u16>,
@@ -169,6 +229,26 @@ impl Layer {
             move_flag: 0,
             move_flags: 0,
             move_target: None,
+            delay_state: 0,
+            blend_flags: 0,
+            mask_id: 0,
+            mask_enabled: false,
+            nega: 0,
+            nega_enabled: false,
+            sepia: 0,
+            saturation: 0,
+            saturation_enabled: false,
+            contrast: 0,
+            contrast_enabled: false,
+        uvwh: [0; 4],
+        uvwh_f32: None,
+        color_level: [0; 4],
+        color_level_enabled: false,
+        scissor: [0; 4],
+            tone: [0; 3],
+            tone_enabled: false,
+            tone_curve: 0,
+            raster: [0; 4],
             base: None,
             position: [0.0, 0.0],
             scale: [1.0, 1.0],
@@ -211,6 +291,28 @@ fn backdrop_index(id: LayerId) -> Option<usize> {
     None
 }
 
+/// Last `COLORBG_SET` request recorded by the script VM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColorBgState {
+    pub id: u16,
+    pub channels: [u8; 4],
+    pub x: i16,
+    pub y: i16,
+}
+
+/// Last `DRAW` window-grid request recorded by the script VM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawState {
+    pub handle: u16,
+    pub x: i16,
+    pub y: i16,
+    pub a: i8,
+    pub b: i8,
+    pub z: i16,
+    pub w: i16,
+    pub ctrl: i16,
+}
+
 /// Scene layers keyed by handle.
 ///
 /// Layers are stored by identity so lookup and removal never depend on
@@ -221,6 +323,8 @@ pub struct Scene {
     backdrops: [BackdropSlot; BACKDROP_SLOTS],
     tweens: Vec<Tween>,
     transition: Option<Transition>,
+    draw: Option<DrawState>,
+    color_bg: Option<ColorBgState>,
     scroll: f32,
     displacement: [f32; 2],
 }
@@ -260,6 +364,24 @@ impl Scene {
         self.tweens.retain(|tween| tween.layer.is_none());
         self.layers.clear();
         self.backdrops = [BackdropSlot::default(); BACKDROP_SLOTS];
+        self.draw = None;
+        self.color_bg = None;
+    }
+
+    pub fn draw(&self) -> Option<DrawState> {
+        self.draw
+    }
+
+    pub(crate) fn set_draw(&mut self, draw: DrawState) {
+        self.draw = Some(draw);
+    }
+
+    pub fn color_bg(&self) -> Option<ColorBgState> {
+        self.color_bg
+    }
+
+    pub(crate) fn set_color_bg(&mut self, color_bg: ColorBgState) {
+        self.color_bg = Some(color_bg);
     }
 
     /// Whether `id` addresses a signed-negative backdrop slot.
@@ -310,6 +432,8 @@ impl Scene {
             backdrops: [BackdropSlot::default(); BACKDROP_SLOTS],
             tweens: Vec::new(),
             transition: None,
+            draw: None,
+            color_bg: None,
             scroll: snapshot.scroll,
             displacement: snapshot.displacement,
         }

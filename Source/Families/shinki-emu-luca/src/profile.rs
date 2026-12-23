@@ -42,6 +42,22 @@ use crate::pak::format::looks_like_script;
 /// game directory.
 const MAX_DEPTH: usize = 4;
 
+/// Locale patch pack directory kept beside the base `files` tree.
+pub(crate) const LOCALE_PATCH_DIR: &str = "CHSPAK";
+
+/// Whether `path` is a package under the locale patch directory.
+pub(crate) fn is_locale_patch_path(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root)
+        .ok()
+        .and_then(|relative| relative.components().next())
+        .is_some_and(|component| {
+            component
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(LOCALE_PATCH_DIR)
+        })
+}
+
 /// Attributes a source declares for variant selection.
 ///
 /// Tags are opaque to the index: language identifiers and resolution values
@@ -631,7 +647,11 @@ impl ResourceIndex {
 
         let mut files = Vec::new();
         collect_files(root, root, 0, &mut files)?;
-        files.sort();
+        files.sort_by(|left, right| {
+            is_locale_patch_path(root, left)
+                .cmp(&is_locale_patch_path(root, right))
+                .then_with(|| left.cmp(right))
+        });
 
         let mut index = Self {
             sources: Vec::new(),

@@ -431,6 +431,9 @@ pub enum TaskUpdate {
     Running { id: u16 },
     /// The task finished; the result should be written and the VM resumed.
     Completed { id: u16, result: i32 },
+    /// No handler or host task exists for this id; the VM resumes without
+    /// writing a result variable, matching the recorded silent no-op.
+    Ignored,
 }
 
 /// Host task dispatcher bound to a `_task` name table.
@@ -618,6 +621,11 @@ impl TaskRegistry {
         self.unimplemented_total
     }
 
+    /// Currently active host task ids, for the VM wait-scan TASK gate.
+    pub fn active_ids(&self) -> Vec<u16> {
+        self.active.iter().map(|task| task.id).collect()
+    }
+
     /// Compatibility-handled task hits by id.
     pub fn compat(&self) -> &BTreeMap<u16, usize> {
         &self.compat
@@ -706,6 +714,11 @@ impl TaskRegistry {
                 vm.finish_pending_task(Some(result))?;
                 Ok(true)
             }
+            TaskUpdate::Ignored => {
+                self.vm_bound = None;
+                vm.finish_pending_task(None)?;
+                Ok(true)
+            }
         }
     }
 
@@ -756,8 +769,7 @@ impl TaskRegistry {
         } else {
             *self.unimplemented.entry(id).or_insert(0) += 1;
             self.unimplemented_total += 1;
-            self.completed += 1;
-            TaskUpdate::Completed { id, result: 0 }
+            TaskUpdate::Ignored
         }
     }
 
@@ -1416,3 +1428,24 @@ pub fn merge_flow_reports(reports: Vec<TaskFlowReport>) -> TaskFlowReport {
 
 
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_task_id_is_ignored_without_completion() {
+        let table = TaskTable::parse(b"task::Foo\0").expect("task table");
+        let mut registry = TaskRegistry::new(table);
+        let request = TaskRequest {
+            id: 99,
+            has_id: true,
+            result_variable: Some(12),
+            arguments: Vec::new(),
+        };
+        assert!(matches!(registry.start(&request), TaskUpdate::Ignored));
+        assert_eq!(registry.unimplemented_total(), 1);
+        assert_eq!(registry.unimplemented().get(&99), Some(&1));
+        assert_eq!(registry.completed(), 0);
+    }
+}

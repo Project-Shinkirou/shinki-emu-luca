@@ -562,7 +562,14 @@ pub fn resource_root(script_root: &str, game_root: &Path) -> PathBuf {
     } else {
         let files = game_root.join("files");
         if files.is_dir() {
-            files
+            if game_root
+                .join(crate::profile::LOCALE_PATCH_DIR)
+                .is_dir()
+            {
+                game_root.to_path_buf()
+            } else {
+                files
+            }
         } else {
             game_root.to_path_buf()
         }
@@ -2671,8 +2678,9 @@ impl TitleMoviePlayer {
 /// Live title-screen state: clock origin, animation player, transitions and
 /// the last routed menu action.
 struct TitleState {
-    selection: usize,
+    selection: Option<usize>,
     entered_us: Option<u64>,
+    snow: crate::ui::snow::SnowSystem,
     transition_in: bool,
     transition_to_game: Option<u64>,
     movie: Option<TitleMoviePlayer>,
@@ -2681,10 +2689,11 @@ struct TitleState {
 }
 
 impl TitleState {
-    fn new(transition_in: bool) -> Self {
+    fn new(transition_in: bool, selection: Option<usize>) -> Self {
         Self {
-            selection: 0,
+            selection,
             entered_us: None,
+            snow: crate::ui::snow::SnowSystem::new(),
             transition_in,
             transition_to_game: None,
             movie: None,
@@ -3054,7 +3063,7 @@ struct Pump {
     title_movie_requests: usize,
     boot_template: Option<BootScript>,
     native_config_targets: Vec<PathBuf>,
-    text_config_target: Option<PathBuf>,
+    config_save_ticks: u32,
     native_slots: BTreeMap<u32, NativeSlotImport>,
     native_bodies: BTreeMap<u32, NativeBodyState>,
     native_slots_rejected: usize,
@@ -3187,7 +3196,7 @@ impl Pump {
             title_movie_requests: 0,
             boot_template: None,
             native_config_targets: Vec::new(),
-            text_config_target: None,
+            config_save_ticks: 0,
             native_slots: BTreeMap::new(),
             native_bodies: BTreeMap::new(),
             native_slots_rejected: 0,
@@ -3411,7 +3420,12 @@ impl Pump {
             .is_some_and(|title| !title.items.is_empty() || title.background.is_some());
         let ui_diagnostics = ui.diagnostics.clone();
         let boot_timing = ui.boot_logo.timing;
+        let boot_logo_id = ui.boot_logo.entries.first().map(|entry| entry.image_id);
         let title_background_id = ui.title.as_ref().and_then(|title| title.background_id);
+        let title_transition_ticks = ui
+            .title
+            .as_ref()
+            .map_or(0, |title| title.transition_ticks);
         let title_has_logo = ui
             .title
             .as_ref()
@@ -3429,6 +3443,7 @@ impl Pump {
                 None,
                 json!({
                     "boot_logos": ui_diagnostics.boot_logos,
+                    "boot_logo_id": boot_logo_id,
                     "boot_hold_ticks": boot_timing.hold_ticks,
                     "boot_fade_ticks": boot_timing.fade_ticks,
                     "boot_skip_fade_ticks": boot_timing.skip_fade_ticks,
@@ -3437,6 +3452,7 @@ impl Pump {
                     "boot_hold_from_data": boot_hold_from_data,
                     "boot_timing_fallback": boot_timing_fallback,
                     "title_background_id": title_background_id,
+                    "title_transition_ticks": title_transition_ticks,
                     "title_has_logo": title_has_logo,
                     "title_item_count": title_item_count,
                     "title_references": ui_diagnostics.title_references,
@@ -3458,10 +3474,24 @@ impl Pump {
             self.frontend = Some(Frontend::Boot {
                 player: boot_player,
             });
+            if let Some(trace) = self.trace.as_ref() {
+                trace.emit("ui_task_enter", None, None, json!({"task": "boot"}));
+            }
         } else if has_title {
             self.frontend = Some(Frontend::Title {
-                state: Box::new(TitleState::new(false)),
+                state: Box::new(TitleState::new(
+                    false,
+                    self.title_initial_selection(
+                        self.ui
+                            .as_ref()
+                            .and_then(|pack| pack.title.as_ref())
+                            .map_or(0, |title| title.items.len()),
+                    ),
+                )),
             });
+            if let Some(trace) = self.trace.as_ref() {
+                trace.emit("ui_task_enter", None, None, json!({"task": "title"}));
+            }
         } else {
             self.frontend = None;
             self.start_game();
@@ -3596,11 +3626,17 @@ impl Pump {
     fn engine_task_ticks(&self) -> EngineTaskTicks {
         let boot_logo = self.ui.as_ref().map_or(1, |pack| {
             let timing = pack.boot_logo.timing;
-            let logos = u32::try_from(pack.boot_logo.entries.len()).unwrap_or(u32::MAX);
-            logos
-                .max(1)
-                .saturating_mul(timing.hold_ticks.saturating_add(timing.fade_ticks))
-                .max(1)
+            let fade = timing.fade_ticks;
+            let entries = &pack.boot_logo.entries;
+            if entries.is_empty() {
+                timing.hold_ticks.saturating_add(fade).max(1)
+            } else {
+                entries
+                    .iter()
+                    .map(|entry| entry.hold_ticks.unwrap_or(timing.hold_ticks).saturating_add(fade))
+                    .fold(0u32, u32::saturating_add)
+                    .max(1)
+            }
         });
         let title_menu = self
             .ui
@@ -3808,6 +3844,12 @@ impl Pump {
                     .as_ref()
                     .is_some_and(|vm| vm.pending_task().is_none())
                 {
+                    if let (Some(vm), Some(registry)) =
+                        (self.vm.as_mut(), self.task_registry.as_ref())
+                    {
+                        vm.wait_scan_mut().active_tasks =
+                            registry.active_ids().into_iter().collect();
+                    }
                     let result = self
                         .vm
                         .as_mut()
@@ -4381,9 +4423,6 @@ impl Pump {
             };
             let _ = std::fs::write(target, written);
         }
-        if let Some(target) = &self.text_config_target {
-            let _ = std::fs::write(target, self.config.write_text());
-        }
     }
 
     /// Apply a changed configuration to the live session: font, text speed,
@@ -4915,7 +4954,15 @@ impl Pump {
             .is_some_and(|title| !title.items.is_empty() || title.background.is_some());
         if has_title {
             self.frontend = Some(Frontend::Title {
-                state: Box::new(TitleState::new(true)),
+                state: Box::new(TitleState::new(
+                    true,
+                    self.title_initial_selection(
+                        self.ui
+                            .as_ref()
+                            .and_then(|pack| pack.title.as_ref())
+                            .map_or(0, |title| title.items.len()),
+                    ),
+                )),
             });
             self.back_to_title_count = self.back_to_title_count.saturating_add(1);
         } else {
@@ -5048,6 +5095,16 @@ impl Pump {
                 .layout
                 .message_text_top(self.config.screen.base_height);
             font.draw_text(canvas, &label, x, y, color, 1.0);
+        }
+    }
+
+    fn title_initial_selection(&self, item_count: usize) -> Option<usize> {
+        if item_count == 0 || self.native_variant_hint() != Some(NativeVariant::Md5) {
+            None
+        } else if item_count > 1 {
+            Some(1)
+        } else {
+            Some(0)
         }
     }
 
@@ -6529,6 +6586,13 @@ impl Pump {
             self.start_title_movie();
         }
         let boot_at_start = matches!(self.frontend, Some(Frontend::Boot { .. }));
+        let title_selection = self.title_initial_selection(
+            self.ui
+                .as_ref()
+                .and_then(|pack| pack.title.as_ref())
+                .map_or(0, |title| title.items.len()),
+        );
+        let mut entered_title = false;
         if let Some(frontend) = self.frontend.as_mut()
             && let Frontend::Boot { player } = frontend
         {
@@ -6538,12 +6602,17 @@ impl Pump {
                     && (is_confirm_input(input) || is_primary_click(input))
             });
             if matches!(player.advance(now_micros, skip), BootStepOutcome::Finished) {
-                let mut state = TitleState::new(true);
+                let mut state = TitleState::new(true, title_selection);
                 state.entered_us = Some(now_micros);
                 *frontend = Frontend::Title {
                     state: Box::new(state),
                 };
+                entered_title = true;
             }
+        }
+        if entered_title && let Some(trace) = self.trace.as_ref() {
+            trace.emit("ui_task_exit", None, None, json!({"task": "boot"}));
+            trace.emit("ui_task_enter", None, None, json!({"task": "title"}));
         }
         let mut route_event: Option<String> = None;
         let mut pending_task: Option<String> = None;
@@ -6567,6 +6636,14 @@ impl Pump {
                 let Some(Frontend::Title { state }) = self.frontend.as_mut() else {
                     break;
                 };
+                if input.kind == abi::INPUT_POINTER_MOVE {
+                    if let Some(title) = self.ui.as_ref().and_then(|pack| pack.title.as_ref())
+                        && let Some((x, y)) = pointer_to_base(&self.config, input)
+                    {
+                        state.selection = title_hit(title, x, y);
+                    }
+                    continue;
+                }
                 if state.transition_to_game.is_some() || !input.pressed || input.repeat {
                     continue;
                 }
@@ -6585,20 +6662,25 @@ impl Pump {
                         || is_key(input, "ArrowUp")
                         || is_key(input, "KeyW"))
                 {
-                    state.selection = if state.selection == 0 {
-                        count - 1
-                    } else {
-                        state.selection - 1
-                    };
+                    state.selection = Some(match state.selection {
+                        Some(0) => count - 1,
+                        Some(index) => index - 1,
+                        None => count - 1,
+                    });
                 } else if count > 0
                     && (is_key(input, "ArrowRight")
                         || is_key(input, "KeyD")
                         || is_key(input, "ArrowDown")
                         || is_key(input, "KeyS"))
                 {
-                    state.selection = (state.selection + 1) % count;
+                    state.selection = Some(match state.selection {
+                        Some(index) => (index + 1) % count,
+                        None => 0,
+                    });
                 } else if is_confirm_input(input) {
-                    let index = state.selection;
+                    let Some(index) = state.selection else {
+                        continue;
+                    };
                     let action = Self::activate_title(
                         state,
                         &menu_routes,
@@ -6615,7 +6697,7 @@ impl Pump {
                     && let Some((x, y)) = pointer_to_base(&self.config, input)
                     && let Some(index) = title_hit(title, x, y)
                 {
-                    state.selection = index;
+                    state.selection = Some(index);
                     let action = Self::activate_title(
                         state,
                         &menu_routes,
@@ -6772,13 +6854,19 @@ impl Pump {
                             }
                         }
                     }
+                    state.snow.advance_frame();
+                    let snow_image = self
+                        .ui
+                        .as_ref()
+                        .and_then(|pack| pack.snow.as_ref());
                     if let Some(title) = self.ui.as_ref().and_then(|pack| pack.title.as_ref()) {
-                        ui::title::draw_title_animated(
+                        ui::title::draw_title_animated_with_snow(
                             &mut canvas,
                             title,
-                            state.selection,
+                            state.selection.unwrap_or(usize::MAX),
                             frame.as_ref(),
                             blackout,
+                            snow_image.map(|sheet| (&state.snow, sheet)),
                         );
                     }
                 }
@@ -6814,6 +6902,9 @@ impl Pump {
             self.title_movie_frames = self.title_movie_frames.saturating_add(1);
         }
         if begin_game {
+            if let Some(trace) = self.trace.as_ref() {
+                trace.emit("ui_task_exit", None, None, json!({"task": "title"}));
+            }
             self.frontend = None;
             self.title_transition = None;
             self.title_pending_task = None;
@@ -6862,6 +6953,11 @@ impl Pump {
             timestamp_ns: now_micros.saturating_mul(1000),
             pixels: Arc::new(canvas.pixels),
         });
+        self.config_save_ticks = self.config_save_ticks.wrapping_add(1);
+        if self.config_save_ticks >= FRAMES_PER_SECOND as u32 {
+            self.config_save_ticks = 0;
+            self.persist_configuration();
+        }
         self.next_tick = due_tick(now_micros).saturating_add(1);
         Ok(())
     }
@@ -7078,10 +7174,9 @@ impl Session {
     /// Record the native and text configuration files discovered below the
     /// game root; confirmed option changes are written back to these paths
     /// only.
-    pub fn set_config_targets(&self, native: Vec<PathBuf>, text: Option<PathBuf>) {
+    pub fn set_config_targets(&self, native: Vec<PathBuf>) {
         let mut pump = self.lock_pump();
         pump.native_config_targets = native;
-        pump.text_config_target = text;
     }
 
     /// Write a save container, thumbnail included, below the declared save root.
@@ -8113,6 +8208,7 @@ impl Session {
     pub fn close(&self) -> Result<(), NativeFailure> {
         let mut pump = self.lock_pump();
         pump.published = None;
+        pump.persist_configuration();
         pump.audio.close().map_err(|_| {
             NativeFailure::new(
                 abi::CORE_ERROR,
@@ -8373,6 +8469,7 @@ mod tests {
             channel: 0xff,
             level: 0x3c00,
             duration: Some(12),
+            fade2: None,
         };
         assert_eq!(
             AudioIntent::Volume(all.clone()),

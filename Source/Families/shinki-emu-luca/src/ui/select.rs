@@ -101,7 +101,11 @@ impl SelectLayout {
         }
         let x = x.round() as u32;
         let y = y.round() as u32;
-        self.items.iter().position(|item| item.rect.contains(x, y))
+        self.items
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, item)| item.rect.contains(x, y).then_some(index))
     }
 }
 

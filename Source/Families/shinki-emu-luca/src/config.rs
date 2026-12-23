@@ -461,7 +461,12 @@ pub struct UiLayout {
     pub indicator_right_margin: f32,
     pub indicator_bottom_margin: f32,
     pub title_logo_top: f32,
+    pub title_logo_x_offset: f32,
     pub title_menu_band_top: f32,
+    pub title_menu_anchor_x: f32,
+    pub title_menu_normal_x: f32,
+    pub title_menu_first_top: f32,
+    pub title_menu_row_step: f32,
     pub title_bar_alpha: f32,
     pub title_animation_ticks: u32,
     pub title_transition_ticks: u32,
@@ -479,8 +484,13 @@ impl Default for UiLayout {
             message_tab_padding: 0.02,
             indicator_right_margin: 0.012,
             indicator_bottom_margin: 0.016,
-            title_logo_top: 1.0 / 72.0,
+            title_logo_top: 40.0 / 1080.0,
+            title_logo_x_offset: -16.0 / 1920.0,
             title_menu_band_top: 0.304,
+            title_menu_anchor_x: 968.0 / 1920.0,
+            title_menu_normal_x: 780.0 / 1920.0,
+            title_menu_first_top: 645.0 / 1080.0,
+            title_menu_row_step: 125.0 / 1620.0,
             title_bar_alpha: 0.45,
             title_animation_ticks: 60,
             title_transition_ticks: 60,
@@ -1043,8 +1053,23 @@ impl GlobalConfig {
             "layout.title_logo_top" => {
                 self.layout.title_logo_top = parse_fraction(value, key)?;
             }
+            "layout.title_logo_x_offset" => {
+                self.layout.title_logo_x_offset = parse_offset_fraction(value, key)?;
+            }
             "layout.title_menu_band_top" => {
                 self.layout.title_menu_band_top = parse_fraction(value, key)?;
+            }
+            "layout.title_menu_anchor_x" => {
+                self.layout.title_menu_anchor_x = parse_fraction(value, key)?;
+            }
+            "layout.title_menu_normal_x" => {
+                self.layout.title_menu_normal_x = parse_fraction(value, key)?;
+            }
+            "layout.title_menu_first_top" => {
+                self.layout.title_menu_first_top = parse_fraction(value, key)?;
+            }
+            "layout.title_menu_row_step" => {
+                self.layout.title_menu_row_step = parse_fraction(value, key)?;
             }
             "layout.title_bar_alpha" => {
                 self.layout.title_bar_alpha = parse_fraction(value, key)?;
@@ -1252,8 +1277,28 @@ impl GlobalConfig {
         );
         push("layout.title_logo_top", format!("{}", self.layout.title_logo_top));
         push(
+            "layout.title_logo_x_offset",
+            format!("{}", self.layout.title_logo_x_offset),
+        );
+        push(
             "layout.title_menu_band_top",
             format!("{}", self.layout.title_menu_band_top),
+        );
+        push(
+            "layout.title_menu_anchor_x",
+            format!("{}", self.layout.title_menu_anchor_x),
+        );
+        push(
+            "layout.title_menu_normal_x",
+            format!("{}", self.layout.title_menu_normal_x),
+        );
+        push(
+            "layout.title_menu_first_top",
+            format!("{}", self.layout.title_menu_first_top),
+        );
+        push(
+            "layout.title_menu_row_step",
+            format!("{}", self.layout.title_menu_row_step),
         );
         push(
             "layout.title_bar_alpha",
@@ -1438,6 +1483,16 @@ fn parse_fraction(value: &str, key: &str) -> Result<f32, String> {
         .map_err(|_| format!("{key} is not a number"))?;
     if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
         return Err(format!("{key} is outside 0..=1"));
+    }
+    Ok(parsed)
+}
+
+fn parse_offset_fraction(value: &str, key: &str) -> Result<f32, String> {
+    let parsed: f32 = value
+        .parse()
+        .map_err(|_| format!("{key} is not a number"))?;
+    if !parsed.is_finite() || !(-1.0..=1.0).contains(&parsed) {
+        return Err(format!("{key} is outside -1..=1"));
     }
     Ok(parsed)
 }

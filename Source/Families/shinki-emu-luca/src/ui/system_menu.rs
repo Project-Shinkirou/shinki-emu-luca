@@ -774,16 +774,21 @@ pub struct SystemMenuLayout {
 
 impl SystemMenuLayout {
     pub fn hit(&self, x: f64, y: f64) -> Option<usize> {
-        self.items.iter().position(|item| {
-            HitItem::new(HitShape::rect(
-                f64::from(item.rect.x),
-                f64::from(item.rect.y),
-                f64::from(item.rect.width),
-                f64::from(item.rect.height),
-            ))
-            .with_selector_flags(item.selector_flags)
-            .contains(x, y)
-        })
+        self.items
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, item)| {
+                HitItem::new(HitShape::rect(
+                    f64::from(item.rect.x),
+                    f64::from(item.rect.y),
+                    f64::from(item.rect.width),
+                    f64::from(item.rect.height),
+                ))
+                .with_selector_flags(item.selector_flags)
+                .contains(x, y)
+                .then_some(index)
+            })
     }
 }
 

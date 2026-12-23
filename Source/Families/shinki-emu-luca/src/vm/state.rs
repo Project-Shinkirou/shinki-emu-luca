@@ -31,10 +31,6 @@ use crate::script::profile::ScriptProfile;
 /// language, so the slots are not interchangeable.
 pub const TEXT_SLOTS: usize = 3;
 
-/// The operand word that introduces a 16-bit constant instead of an inline
-/// expression (`tasks/LUCA-SPEC.md` §4.7.3).
-const CONSTANT_MARKER: u16 = 0x7ffe;
-
 /// Seed used when the caller does not supply one. A fixed default keeps
 /// replays deterministic.
 const DEFAULT_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -140,6 +136,12 @@ pub struct WaitScanState {
     /// Recorded helper flag used by the BGM wait-scan branch: a zero first
     /// operand with a non-zero second operand arms the later wait condition.
     pub bgm_gap_flag: bool,
+    /// Host task ids that are currently active (used by the TASK scan gate).
+    pub active_tasks: BTreeSet<u16>,
+    /// A `+0x120` / B `+0xdc`: continue marker written by DRAW/WIPE.
+    pub continue_bit: bool,
+    /// Selected character-volume row (`state+0xb58`).
+    pub char_volume: u16,
 }
 
 impl Default for WaitScanState {
@@ -165,6 +167,9 @@ impl Default for WaitScanState {
             auto_active: false,
             skip_active: false,
             bgm_gap_flag: false,
+            active_tasks: BTreeSet::new(),
+            continue_bit: false,
+            char_volume: 0,
         }
     }
 }
@@ -259,7 +264,6 @@ pub enum WaitScanBarrier {
     Wait,
     WaitCount,
     WaitTime,
-    WaitBskip,
     WaitTextfeed,
     CounterWait,
     BgmWaitStart,
@@ -327,6 +331,7 @@ pub fn scan_wait_frame(
     }
 
     let mut index = start;
+    let mut draw_gate = false;
     while let Some(instruction) = instructions.get(index) {
         report.scanned += 1;
         let semantic = profile.semantic(instruction.opcode);
@@ -356,10 +361,17 @@ pub fn scan_wait_frame(
         match semantic {
             Some(Sem::End) => report.barrier = Some(WaitScanBarrier::End),
             Some(Sem::Task) => {
-                report.task_id = body
+                let id = body
                     .get(..2)
                     .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
-                report.barrier = Some(WaitScanBarrier::Task);
+                report.task_id = id;
+                if let Some(id) = id
+                    && state.active_tasks.contains(&id)
+                {
+                    stop = false;
+                } else {
+                    report.barrier = Some(WaitScanBarrier::Task);
+                }
             }
             Some(Sem::Ex) => {
                 let code = body
@@ -421,6 +433,7 @@ pub fn scan_wait_frame(
             }
             Some(Sem::Wait) => {
                 report.local_wait = true;
+                draw_gate = false;
                 state.block_from_advance();
                 report.barrier = Some(WaitScanBarrier::Wait);
             }
@@ -429,11 +442,9 @@ pub fn scan_wait_frame(
                 state.block_from_advance();
                 report.barrier = Some(WaitScanBarrier::WaitTime);
             }
-            Some(Sem::WaitBskip) => {
-                report.local_wait = true;
-                state.block_from_advance();
-                report.barrier = Some(WaitScanBarrier::WaitBskip);
-            }
+            // T29 follow-up: WAIT_BSKIP is transparent in the wait scan;
+            // it bypasses local-wait and waitFlag updates.
+            Some(Sem::WaitBskip) => {}
             Some(Sem::WaitTextfeed) => {
                 report.local_wait = true;
                 state.block_from_advance();
@@ -511,6 +522,13 @@ pub fn scan_wait_frame(
                 if operand == Some(profile.imagedload_skip_word()) {
                     stop = false;
                 } else {
+                    if draw_gate {
+                        if state.wait_state == WAIT_STATE_ADVANCE {
+                            state.wait_state = WAIT_STATE_BLOCKED;
+                        }
+                        state.wait_flag = true;
+                        report.wait_flag = true;
+                    }
                     report.local_wait = true;
                     state.wait_flag = true;
                     state.block();
@@ -523,6 +541,13 @@ pub fn scan_wait_frame(
                 if operand == Some(profile.imagedload_skip_word()) {
                     stop = false;
                 } else {
+                    if draw_gate {
+                        if state.wait_state == WAIT_STATE_ADVANCE {
+                            state.wait_state = WAIT_STATE_BLOCKED;
+                        }
+                        state.wait_flag = true;
+                        report.wait_flag = true;
+                    }
                     report.local_wait = true;
                     state.wait_flag = true;
                     state.block();
@@ -532,14 +557,14 @@ pub fn scan_wait_frame(
             Some(Sem::Init) => report.barrier = Some(WaitScanBarrier::Init),
             Some(Sem::Stop) => report.barrier = Some(WaitScanBarrier::Stop),
             Some(Sem::Draw) | Some(Sem::Wipe) => {
+                report.local_wait = true;
                 report.draw_wipe_pairs += 1;
-                if report.draw_wipe_pairs >= 2 {
-                    report.local_wait = true;
-                    state.block_from_advance();
-                    report.barrier = Some(WaitScanBarrier::DrawWipe);
-                } else {
-                    stop = false;
+                if report.draw_wipe_pairs != 2 {
+                    draw_gate = true;
+                } else if state.wait_state == WAIT_STATE_ADVANCE {
+                    state.wait_state = WAIT_STATE_BLOCKED;
                 }
+                stop = false;
             }
             Some(Sem::SkipScopeBegin) => {
                 state.skip_stack_depth = state.skip_stack_depth.saturating_add(1);
@@ -672,6 +697,8 @@ pub struct State {
     ar_flags: HashMap<u16, Vec<u16>>,
     bgm_flags: HashSet<u32>,
     pairs: BTreeMap<u16, (u16, u16)>,
+    spline_tables: BTreeMap<i16, Vec<u8>>,
+    shakelist_tables: BTreeMap<i16, Vec<u8>>,
     rng: u64,
 }
 
@@ -697,6 +724,8 @@ impl State {
             ar_flags: HashMap::new(),
             bgm_flags: HashSet::new(),
             pairs: BTreeMap::new(),
+            spline_tables: BTreeMap::new(),
+            shakelist_tables: BTreeMap::new(),
             rng: seed | 1,
         }
     }
@@ -753,6 +782,8 @@ impl State {
             ar_flags: snapshot.ar_flags.into_iter().collect(),
             bgm_flags: snapshot.bgm_flags.into_iter().collect(),
             pairs: snapshot.pairs.into_iter().collect(),
+            spline_tables: BTreeMap::new(),
+            shakelist_tables: BTreeMap::new(),
             rng: snapshot.rng,
         }
     }
@@ -788,6 +819,18 @@ impl State {
     pub fn allocate(&mut self, id: u16, capacities: [u16; TEXT_SLOTS]) {
         let var = self.texts.entry(id).or_default();
         var.capacities = capacities.map(Some);
+    }
+
+    /// Allocate capacity for one text slot, leaving the other slots unset.
+    pub fn allocate_text(&mut self, id: u16, slot: usize, capacity: u16) -> Result<(), LucaError> {
+        if slot >= TEXT_SLOTS {
+            return Err(LucaError::Invalid(format!(
+                "text slot {slot} is outside the {TEXT_SLOTS} recorded variants"
+            )));
+        }
+        let var = self.texts.entry(id).or_default();
+        var.capacities[slot] = Some(capacity);
+        Ok(())
     }
 
     /// Replace all three texts of a string variable, honouring its capacities.
@@ -943,7 +986,7 @@ impl State {
             semantic,
             Sem::Eq
                 | Sem::Equn
-                | Sem::Equv
+                | Sem::NoOp
                 | Sem::Add
                 | Sem::Sub
                 | Sem::Mul
@@ -955,6 +998,16 @@ impl State {
                 | Sem::VarStr
                 | Sem::VarStrSet
                 | Sem::VarStrAlloc
+                | Sem::VarStrAdd
+                | Sem::Set
+                | Sem::Flagclr
+                | Sem::Trophy
+                | Sem::VibPlay
+                | Sem::VibStop
+                | Sem::SceneReplayEnd
+                | Sem::SaveThumbnail
+                | Sem::SplineSet
+                | Sem::ShakelistSet
         ) {
             return Ok(Applied::NotHandled);
         }
@@ -975,84 +1028,481 @@ impl State {
         match semantic {
             // EQU and EQUV read the same operand shape; for EQUV the shape is
             // assumed by name, not observed in the reference (§4.7.5).
-            Sem::Eq | Sem::Equv => self.assign(body, Assignment::Set),
-            Sem::Equn => self.equal_number(body),
-            Sem::Add => self.assign(body, Assignment::Add),
-            Sem::Sub => self.assign(body, Assignment::Sub),
-            Sem::Mul => self.assign(body, Assignment::Mul),
-            Sem::Div => self.assign(body, Assignment::Div),
-            Sem::Mod => self.assign(body, Assignment::Mod),
-            Sem::And => self.assign(body, Assignment::And),
-            Sem::Or => self.assign(body, Assignment::Or),
+            Sem::Eq => self.equ_second_variant(body),
+            Sem::NoOp => Ok(Applied::Handled),
+            Sem::Equn => self.equn_second_variant(body),
+            Sem::Add => self.arithmetic_second_variant(body, Assignment::Add),
+            Sem::Sub => self.arithmetic_second_variant(body, Assignment::Sub),
+            Sem::Mul => self.arithmetic_second_variant(body, Assignment::Mul),
+            Sem::Div => self.arithmetic_second_variant(body, Assignment::Div),
+            Sem::Mod => self.arithmetic_second_variant(body, Assignment::Mod),
+            Sem::And => self.arithmetic_second_variant(body, Assignment::And),
+            Sem::Or => self.arithmetic_second_variant(body, Assignment::Or),
             Sem::Random => self.random_instruction(body),
+            Sem::VarStr if profile.is_second_recorded_variant() => self.varstr_second(body),
             Sem::VarStr => self.varstr(body, script_slot),
+            Sem::VarStrSet if profile.is_second_recorded_variant() => {
+                self.varstr_set_second(body)
+            }
             Sem::VarStrSet => self.varstr_set(body),
+            Sem::VarStrAlloc if profile.is_second_recorded_variant() => {
+                self.varstr_alloc_second(body)
+            }
             Sem::VarStrAlloc => self.varstr_alloc(body),
+            Sem::VarStrAdd if profile.is_second_recorded_variant() => {
+                self.varstr_add_second(body)
+            }
+            Sem::VarStrAdd => self.varstr_add_first(body),
+            Sem::Set => self.set_stream(body),
+            Sem::Flagclr => self.flag_clear(body),
+            Sem::Trophy => {
+                if profile.is_second_recorded_variant() {
+                    if body.len() < 2 {
+                        Ok(Applied::Unrecorded("B TROPHY operand body is truncated"))
+                    } else {
+                        Ok(Applied::Handled)
+                    }
+                } else {
+                    Ok(Applied::Unrecorded("A TROPHY callback semantics are open"))
+                }
+            }
+            Sem::VibPlay => {
+                if profile.is_second_recorded_variant() {
+                    Ok(Applied::Handled)
+                } else {
+                    Ok(Applied::Unrecorded("A VIB_PLAY vibration semantics are open"))
+                }
+            }
+            Sem::VibStop => {
+                if profile.is_second_recorded_variant() {
+                    Ok(Applied::Handled)
+                } else {
+                    Ok(Applied::Unrecorded("A VIB_STOP vibration semantics are open"))
+                }
+            }
+            Sem::SceneReplayEnd => {
+                if profile.is_second_recorded_variant() {
+                    Ok(Applied::Unrecorded(
+                        "B SCENE_REPLAY_END manager semantics are open",
+                    ))
+                } else {
+                    Ok(Applied::Handled)
+                }
+            }
+            Sem::SaveThumbnail => {
+                if profile.is_second_recorded_variant() {
+                    Ok(Applied::Unrecorded(
+                        "B SAVE_THUMBNAIL config semantics are open",
+                    ))
+                } else {
+                    Ok(Applied::Handled)
+                }
+            }
+            Sem::SplineSet => self.store_table(body, true),
+            Sem::ShakelistSet => self.store_table(body, false),
             _ => Ok(Applied::NotHandled),
         }
     }
 
-    fn assign(&mut self, body: &[u8], assignment: Assignment) -> Result<Applied, LucaError> {
-        let Some((id, rest)) = split_word(body) else {
-            return Err(LucaError::Invalid(
-                "assignment carries no variable word".to_string(),
-            ));
-        };
-        let Some(operand) = decode_operand(rest)? else {
-            return Ok(Applied::Unrecorded("operand word is neither a length nor the constant marker"));
-        };
-        let Some(value) = self.value(operand)? else {
+    fn store_table(&mut self, body: &[u8], spline: bool) -> Result<Applied, LucaError> {
+        let Some(word) = body.get(..2) else {
             return Ok(Applied::Unrecorded(
-                "expression calls an engine function this layer does not own",
+                "SPLINE_SET/SHAKELIST_SET index is missing",
             ));
         };
-        let current = self.int(id);
-        let next = assignment.combine(current, value)?;
-        self.set_int(id, next);
+        let index = i16::from_le_bytes([word[0], word[1]]);
+        if !(0..1000).contains(&index) {
+            return Ok(Applied::Handled);
+        }
+        let payload = body[2..].to_vec();
+        if spline {
+            self.spline_tables.insert(index, payload);
+        } else {
+            self.shakelist_tables.insert(index, payload);
+        }
         Ok(Applied::Handled)
     }
 
-    /// `EQUN` stores a number. The reference also carries a longer form whose
-    /// first word is neither a variable in `_varname` nor an instruction
-    /// offset; that destination is not recorded (§4.7.4), so it is counted
-    /// rather than written to a guessed variable.
-    fn equal_number(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
-        if body.len() == 4 {
-            let id = u16::from_le_bytes([body[0], body[1]]);
-            let value = u16::from_le_bytes([body[2], body[3]]);
-            self.set_int(id, i32::from(value));
-            return Ok(Applied::Handled);
+    /// `SET`: starting variable index (optionally resolved from an inline
+    /// expression when the signed base is negative), followed by consecutive
+    /// `u8` values written to successive variables.
+    fn set_stream(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
+        let Some((raw_base, rest)) = split_word(body) else {
+            return Err(LucaError::Invalid(
+                "SET carries no starting variable word".to_string(),
+            ));
+        };
+        let signed = raw_base.cast_signed();
+        let (base, values) = if signed >= 0 {
+            (i32::from(raw_base), rest)
+        } else {
+            let Some((expression, tail)) = split_expression(rest)? else {
+                return Ok(Applied::Unrecorded(
+                    "SET negative base has no inline expression",
+                ));
+            };
+            let Some(value) = self.evaluate(expression)? else {
+                return Ok(Applied::Unrecorded(
+                    "SET base expression calls an engine function this layer does not own",
+                ));
+            };
+            let Some(base) = value.checked_sub(i32::from(signed)) else {
+                return Err(LucaError::Invalid(
+                    "SET base expression leaves the 32-bit range".to_string(),
+                ));
+            };
+            (base, tail)
+        };
+        for (offset, byte) in values.iter().enumerate() {
+            let index = i64::from(base) + offset as i64;
+            let Ok(index) = u16::try_from(index) else {
+                return Err(LucaError::Invalid(format!(
+                    "SET variable index {index} is outside the 16-bit range"
+                )));
+            };
+            self.set_int(index, i32::from(*byte));
         }
-        if body.len() >= 6 {
-            // Validate the recorded shape so a truncated record still fails.
-            let _ = decode_operand(&body[2..])?;
+        Ok(Applied::Handled)
+    }
+
+    /// B binary arithmetic: base (optional expression only for ADD/SUB/AND/OR),
+    /// RHS expression, signed offset. Target zero is still written.
+    fn arithmetic_second_variant(
+        &mut self,
+        body: &[u8],
+        assignment: Assignment,
+    ) -> Result<Applied, LucaError> {
+        let Some((raw_base, rest)) = split_word(body) else {
+            return Err(LucaError::Invalid(
+                "arithmetic carries no base word".to_string(),
+            ));
+        };
+        let signed = raw_base.cast_signed();
+        let base_branch = matches!(
+            assignment,
+            Assignment::Add | Assignment::Sub | Assignment::And | Assignment::Or
+        );
+        let (base, rest) = if signed >= 0 || !base_branch {
+            (i32::from(raw_base), rest)
+        } else {
+            let Some((expression, tail)) = split_expression(rest)? else {
+                return Ok(Applied::Unrecorded(
+                    "arithmetic negative base has no inline expression",
+                ));
+            };
+            let Some(value) = self.evaluate(expression)? else {
+                return Ok(Applied::Unrecorded(
+                    "arithmetic base expression calls an engine function this layer does not own",
+                ));
+            };
+            let Some(base) = value.checked_sub(i32::from(signed)) else {
+                return Err(LucaError::Invalid(
+                    "arithmetic base expression leaves the 32-bit range".to_string(),
+                ));
+            };
+            (base, tail)
+        };
+        let Some((rhs, rest)) = split_expression(rest)? else {
             return Ok(Applied::Unrecorded(
-                "EQUN with an inline expression has an unrecorded destination",
+                "arithmetic RHS is not an inline expression",
+            ));
+        };
+        let Some((offset, rest)) = split_word(rest) else {
+            return Err(LucaError::Invalid(
+                "arithmetic carries no offset word".to_string(),
+            ));
+        };
+        if !rest.is_empty() {
+            return Ok(Applied::Unrecorded(
+                "arithmetic carries bytes after the offset word",
             ));
         }
-        Err(LucaError::Invalid(
-            "EQUN record is shorter than two words".to_string(),
-        ))
+        let Some(destination) = base.checked_add(i32::from(offset.cast_signed())) else {
+            return Err(LucaError::Invalid(
+                "arithmetic destination leaves the 32-bit range".to_string(),
+            ));
+        };
+        let Ok(index) = u16::try_from(destination) else {
+            return Err(LucaError::Invalid(format!(
+                "arithmetic destination {destination} is outside the 16-bit range"
+            )));
+        };
+        let Some(value) = self.evaluate(rhs)? else {
+            return Ok(Applied::Unrecorded(
+                "arithmetic RHS calls an engine function this layer does not own",
+            ));
+        };
+        let current = self.int(index);
+        let overflow = || LucaError::Invalid("arithmetic leaves the 32-bit range".to_string());
+        let next = match assignment {
+            Assignment::Add => current.checked_add(value).ok_or_else(overflow)?,
+            Assignment::Sub => current.checked_sub(value).ok_or_else(overflow)?,
+            Assignment::Mul => current.checked_mul(value).ok_or_else(overflow)?,
+            Assignment::Div => {
+                if value == 0 {
+                    0
+                } else {
+                    current.checked_div(value).ok_or_else(overflow)?
+                }
+            }
+            Assignment::Mod => {
+                if value == 0 {
+                    0
+                } else {
+                    current.checked_rem(value).ok_or_else(overflow)?
+                }
+            }
+            Assignment::And => current & value,
+            Assignment::Or => current | value,
+        };
+        self.set_int(index, next);
+        Ok(Applied::Handled)
+    }
+
+    /// B `EQU`: base (`i16`, optionally resolved from an expression when
+    /// negative), RHS expression, signed offset. Target zero is a no-op.
+    fn equ_second_variant(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
+        let Some((raw_base, rest)) = split_word(body) else {
+            return Err(LucaError::Invalid("EQU carries no base word".to_string()));
+        };
+        let signed = raw_base.cast_signed();
+        let (base, rest) = if signed >= 0 {
+            (i32::from(raw_base), rest)
+        } else {
+            let Some((expression, tail)) = split_expression(rest)? else {
+                return Ok(Applied::Unrecorded(
+                    "EQU negative base has no inline expression",
+                ));
+            };
+            let Some(value) = self.evaluate(expression)? else {
+                return Ok(Applied::Unrecorded(
+                    "EQU base expression calls an engine function this layer does not own",
+                ));
+            };
+            let Some(base) = value.checked_sub(i32::from(signed)) else {
+                return Err(LucaError::Invalid(
+                    "EQU base expression leaves the 32-bit range".to_string(),
+                ));
+            };
+            (base, tail)
+        };
+        let Some((rhs, rest)) = split_expression(rest)? else {
+            return Ok(Applied::Unrecorded(
+                "EQU RHS is not an inline expression",
+            ));
+        };
+        let Some((offset, rest)) = split_word(rest) else {
+            return Err(LucaError::Invalid("EQU carries no offset word".to_string()));
+        };
+        if !rest.is_empty() {
+            return Ok(Applied::Unrecorded(
+                "EQU carries bytes after the offset word",
+            ));
+        }
+        let Some(destination) = base.checked_add(i32::from(offset.cast_signed())) else {
+            return Err(LucaError::Invalid(
+                "EQU destination leaves the 32-bit range".to_string(),
+            ));
+        };
+        if destination == 0 {
+            return Ok(Applied::Handled);
+        }
+        let Ok(index) = u16::try_from(destination) else {
+            return Err(LucaError::Invalid(format!(
+                "EQU destination {destination} is outside the 16-bit range"
+            )));
+        };
+        let Some(value) = self.evaluate(rhs)? else {
+            return Ok(Applied::Unrecorded(
+                "EQU RHS calls an engine function this layer does not own",
+            ));
+        };
+        self.set_int(index, value);
+        Ok(Applied::Handled)
+    }
+
+    /// `FLAGCLR`: three signed `i16` operands (start, end inclusive, value).
+    /// The value is written to every variable index in the inclusive range.
+    fn flag_clear(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
+        let Some((start_word, rest)) = split_word(body) else {
+            return Err(LucaError::Invalid(
+                "FLAGCLR carries no start word".to_string(),
+            ));
+        };
+        let Some((end_word, rest)) = split_word(rest) else {
+            return Err(LucaError::Invalid(
+                "FLAGCLR carries no end word".to_string(),
+            ));
+        };
+        let Some((value_word, rest)) = split_word(rest) else {
+            return Err(LucaError::Invalid(
+                "FLAGCLR carries no value word".to_string(),
+            ));
+        };
+        if !rest.is_empty() {
+            return Ok(Applied::Unrecorded(
+                "FLAGCLR carries bytes after the value word",
+            ));
+        }
+        let start = i32::from(start_word.cast_signed());
+        let end = i32::from(end_word.cast_signed());
+        if start > end {
+            return Ok(Applied::Handled);
+        }
+        let value = i32::from(value_word.cast_signed());
+        for index in start..=end {
+            let Ok(index) = u16::try_from(index) else {
+                return Err(LucaError::Invalid(format!(
+                    "FLAGCLR index {index} is outside the 16-bit range"
+                )));
+            };
+            self.set_int(index, value);
+        }
+        Ok(Applied::Handled)
+    }
+
+    /// B `EQUN`: base (`i16`, optionally resolved from an expression when
+    /// negative), immediate value (`i16`) and signed offset (`i16`).
+    fn equn_second_variant(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
+        let Some((raw_base, rest)) = split_word(body) else {
+            return Err(LucaError::Invalid(
+                "EQUN carries no destination base word".to_string(),
+            ));
+        };
+        let signed = raw_base.cast_signed();
+        let (base, rest) = if signed >= 0 {
+            (i32::from(raw_base), rest)
+        } else {
+            let Some((expression, tail)) = split_expression(rest)? else {
+                return Ok(Applied::Unrecorded(
+                    "EQUN negative base has no inline expression",
+                ));
+            };
+            let Some(value) = self.evaluate(expression)? else {
+                return Ok(Applied::Unrecorded(
+                    "EQUN base expression calls an engine function this layer does not own",
+                ));
+            };
+            let Some(base) = value.checked_sub(i32::from(signed)) else {
+                return Err(LucaError::Invalid(
+                    "EQUN base expression leaves the 32-bit range".to_string(),
+                ));
+            };
+            (base, tail)
+        };
+        let Some((value, rest)) = split_word(rest) else {
+            return Err(LucaError::Invalid("EQUN carries no value word".to_string()));
+        };
+        let Some((offset, rest)) = split_word(rest) else {
+            return Err(LucaError::Invalid("EQUN carries no offset word".to_string()));
+        };
+        if !rest.is_empty() {
+            return Ok(Applied::Unrecorded(
+                "EQUN carries bytes after the offset word",
+            ));
+        }
+        let Some(destination) = base.checked_add(i32::from(offset.cast_signed())) else {
+            return Err(LucaError::Invalid(
+                "EQUN destination leaves the 32-bit range".to_string(),
+            ));
+        };
+        let Ok(index) = u16::try_from(destination) else {
+            return Err(LucaError::Invalid(format!(
+                "EQUN destination {destination} is outside the 16-bit range"
+            )));
+        };
+        self.set_int(index, i32::from(value.cast_signed()));
+        Ok(Applied::Handled)
+    }
+
+    /// B `VARSTR_SET`: `i16` string slot (`0xc9..=0x27c0`) followed by one
+    /// length-prefixed UTF-16 message body.
+    fn varstr_set_second(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
+        let Some((slot, rest)) = split_word(body) else {
+            return Err(LucaError::Invalid(
+                "VARSTR_SET carries no slot word".to_string(),
+            ));
+        };
+        if !(0x00c9..0x00c9 + 10_000).contains(&slot) {
+            return Ok(Applied::Unrecorded(
+                "VARSTR_SET slot is outside the recorded range",
+            ));
+        }
+        let Some((text_bytes, rest)) = split_text(rest)? else {
+            return Ok(Applied::Unrecorded(
+                "VARSTR_SET text is not a length-prefixed UTF-16 field",
+            ));
+        };
+        if !rest.is_empty() {
+            return Ok(Applied::Unrecorded(
+                "VARSTR_SET carries bytes after the text field",
+            ));
+        }
+        let text = decode_utf16(text_bytes)?;
+        self.set_text(slot, [text, String::new(), String::new()])?;
+        Ok(Applied::Handled)
     }
 
     fn random_instruction(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
-        let Some((id, rest)) = split_word(body) else {
-            return Err(LucaError::Invalid("RANDOM carries no variable word".to_string()));
+        let Some((raw_base, rest)) = split_word(body) else {
+            return Err(LucaError::Invalid("RANDOM carries no base word".to_string()));
+        };
+        let signed = raw_base.cast_signed();
+        let (base, rest) = if signed >= 0 {
+            (i32::from(raw_base), rest)
+        } else {
+            let Some((expression, tail)) = split_expression(rest)? else {
+                return Ok(Applied::Unrecorded(
+                    "RANDOM negative base has no inline expression",
+                ));
+            };
+            let Some(value) = self.evaluate(expression)? else {
+                return Ok(Applied::Unrecorded(
+                    "RANDOM base expression calls an engine function this layer does not own",
+                ));
+            };
+            let Some(base) = value.checked_sub(i32::from(signed)) else {
+                return Err(LucaError::Invalid(
+                    "RANDOM base expression leaves the 32-bit range".to_string(),
+                ));
+            };
+            (base, tail)
         };
         let Some((lower, rest)) = split_expression(rest)? else {
-            return Ok(Applied::Unrecorded("RANDOM lower bound is not an inline expression"));
+            return Ok(Applied::Unrecorded(
+                "RANDOM lower bound is not an inline expression",
+            ));
         };
         let Some((upper, rest)) = split_expression(rest)? else {
-            return Ok(Applied::Unrecorded("RANDOM upper bound is not an inline expression"));
+            return Ok(Applied::Unrecorded(
+                "RANDOM upper bound is not an inline expression",
+            ));
+        };
+        let Some((offset, rest)) = split_word(rest) else {
+            return Err(LucaError::Invalid("RANDOM carries no offset word".to_string()));
         };
         if !rest.is_empty() {
-            return Ok(Applied::Unrecorded("RANDOM carries bytes past the upper bound"));
+            return Ok(Applied::Unrecorded(
+                "RANDOM carries bytes past the offset word",
+            ));
         }
         let (Some(lower), Some(upper)) = (self.evaluate(lower)?, self.evaluate(upper)?) else {
-            return Ok(Applied::Unrecorded("RANDOM bound is not a closed arithmetic expression"));
+            return Ok(Applied::Unrecorded(
+                "RANDOM bound is not a closed arithmetic expression",
+            ));
+        };
+        let Some(destination) = base.checked_add(i32::from(offset.cast_signed())) else {
+            return Err(LucaError::Invalid(
+                "RANDOM destination leaves the 32-bit range".to_string(),
+            ));
+        };
+        let Ok(index) = u16::try_from(destination) else {
+            return Err(LucaError::Invalid(format!(
+                "RANDOM destination {destination} is outside the 16-bit range"
+            )));
         };
         let value = self.random(lower, upper)?;
-        self.set_int(id, value);
+        self.set_int(index, value);
         Ok(Applied::Handled)
     }
 
@@ -1060,91 +1510,530 @@ impl State {
     /// UTF-16 texts (§4.7.5). The reference only uses `count == 1`; any other
     /// count is reported instead of guessed.
     fn varstr(&mut self, body: &[u8], script_slot: u16) -> Result<Applied, LucaError> {
-        let Some((id, rest)) = split_word(body) else {
-            return Err(LucaError::Invalid("VARSTR carries no variable word".to_string()));
+        let Some((slot, rest)) = split_word(body) else {
+            return Err(LucaError::Invalid("VARSTR carries no slot word".to_string()));
         };
-        let Some((count, mut rest)) = split_word(rest) else {
-            return Err(LucaError::Invalid("VARSTR carries no count word".to_string()));
+        let Some((mode, rest)) = split_word(rest) else {
+            return Err(LucaError::Invalid("VARSTR carries no mode word".to_string()));
         };
-        if count == 0 {
-            let Some((text_id, tail)) = split_word(rest) else {
-                return Ok(Applied::Unrecorded(
-                    "VARSTR reference form is missing its text id",
-                ));
+        if (1..0x0065).contains(&slot) {
+            return match mode {
+                0 => {
+                    let Some((source, tail)) = split_word(rest) else {
+                        return Err(LucaError::Invalid(
+                            "VARSTR pair form carries no source word".to_string(),
+                        ));
+                    };
+                    if !tail.is_empty() {
+                        return Ok(Applied::Unrecorded(
+                            "VARSTR pair form carries bytes past its source word",
+                        ));
+                    }
+                    self.pairs.insert(slot, (script_slot, source));
+                    Ok(Applied::Handled)
+                }
+                2 => {
+                    let Some((source, tail)) = split_word(rest) else {
+                        return Err(LucaError::Invalid(
+                            "VARSTR copy form carries no source slot".to_string(),
+                        ));
+                    };
+                    if !tail.is_empty() {
+                        return Ok(Applied::Unrecorded(
+                            "VARSTR copy form carries bytes past its source slot",
+                        ));
+                    }
+                    if let Some(pair) = self.pairs.get(&source).copied() {
+                        self.pairs.insert(slot, pair);
+                    } else {
+                        self.pairs.remove(&slot);
+                    }
+                    Ok(Applied::Handled)
+                }
+                _ => Ok(Applied::Handled),
             };
-            if !tail.is_empty() {
-                return Ok(Applied::Unrecorded(
-                    "VARSTR reference form carries bytes past its text id",
-                ));
-            }
-            self.pairs.insert(id, (script_slot, text_id));
-            return Ok(Applied::Handled);
         }
-        if count == 2 {
-            let Some((source_id, tail)) = split_word(rest) else {
-                return Ok(Applied::Unrecorded(
-                    "VARSTR copy form is missing its source variable",
-                ));
+        if !(0x0065..0x00c9).contains(&slot) {
+            return Ok(Applied::Unrecorded(
+                "VARSTR slot is outside the recorded domains",
+            ));
+        }
+        match mode {
+            1 => {
+                let mut texts: [String; TEXT_SLOTS] = Default::default();
+                let mut rest = rest;
+                for text in &mut texts {
+                    let Some((bytes, tail)) = split_zero_terminated(rest) else {
+                        return Ok(Applied::Unrecorded(
+                            "VARSTR mode-1 text is not zero terminated",
+                        ));
+                    };
+                    *text = decode_utf16(bytes)?;
+                    rest = tail;
+                }
+                if !rest.is_empty() {
+                    return Ok(Applied::Unrecorded(
+                        "VARSTR carries bytes past the recorded texts",
+                    ));
+                }
+                self.set_text(slot, texts)?;
+                Ok(Applied::Handled)
+            }
+            2 => {
+                let Some((source, tail)) = split_word(rest) else {
+                    return Err(LucaError::Invalid(
+                        "VARSTR mode-2 form carries no source slot".to_string(),
+                    ));
+                };
+                if !tail.is_empty() {
+                    return Ok(Applied::Unrecorded(
+                        "VARSTR mode-2 form carries bytes past its source slot",
+                    ));
+                }
+                let texts = self
+                    .string(source)
+                    .map(|var| [var.text(0).unwrap_or("").to_owned(), var.text(1).unwrap_or("").to_owned(), var.text(2).unwrap_or("").to_owned()])
+                    .unwrap_or_default();
+                self.set_text(slot, texts)?;
+                Ok(Applied::Handled)
+            }
+            0 => {
+                let mut texts: [String; TEXT_SLOTS] = Default::default();
+                let mut rest = rest;
+                for (variant, text) in texts.iter_mut().enumerate() {
+                    let Some((selector, tail)) = split_word(rest) else {
+                        return Err(LucaError::Invalid(
+                            "VARSTR mode-0 form carries no selector".to_string(),
+                        ));
+                    };
+                    rest = tail;
+                    let Some(value) = self.table_text_variant(selector, variant) else {
+                        return Ok(Applied::Unrecorded(
+                            "VARSTR mode-0 selector is not present in the string table",
+                        ));
+                    };
+                    *text = value;
+                }
+                if !rest.is_empty() {
+                    return Ok(Applied::Unrecorded(
+                        "VARSTR mode-0 carries bytes past its selectors",
+                    ));
+                }
+                self.set_text(slot, texts)?;
+                Ok(Applied::Handled)
+            }
+            _ => Ok(Applied::Handled),
+        }
+    }
+
+    fn table_text_variant(&self, selector: u16, variant: usize) -> Option<String> {
+        if !(0x00c9..0x00c9 + 10_000).contains(&selector) {
+            return None;
+        }
+        let var = self.string(selector)?;
+        var.text(variant)
+            .filter(|text| !text.is_empty())
+            .or_else(|| var.text(0))
+            .map(str::to_owned)
+    }
+
+    /// B `VARSTR`: `i16` slot + `i16` mode. Domain 1 (`1..0x65`) stores/copies
+    /// indices; domain 2 (`0x65..`) supports mode 1 constant text and mode 2
+    /// slot copy into the single B text slot.
+    fn varstr_second(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
+        let Some((slot, rest)) = split_word(body) else {
+            return Err(LucaError::Invalid("VARSTR carries no slot word".to_string()));
+        };
+        let Some((mode, rest)) = split_word(rest) else {
+            return Err(LucaError::Invalid("VARSTR carries no mode word".to_string()));
+        };
+        if (1..0x0065).contains(&slot) {
+            return match mode {
+                0 => {
+                    let Some((mut source, tail)) = split_word(rest) else {
+                        return Err(LucaError::Invalid(
+                            "VARSTR pair form carries no source word".to_string(),
+                        ));
+                    };
+                    if !tail.is_empty() {
+                        return Ok(Applied::Unrecorded(
+                            "VARSTR pair form carries bytes past its source word",
+                        ));
+                    }
+                    if source.cast_signed() == -1 {
+                        source = 0;
+                    }
+                    self.pairs.insert(slot, (0, source));
+                    Ok(Applied::Handled)
+                }
+                2 => {
+                    let Some((source, tail)) = split_word(rest) else {
+                        return Err(LucaError::Invalid(
+                            "VARSTR copy form carries no source slot".to_string(),
+                        ));
+                    };
+                    if !tail.is_empty() {
+                        return Ok(Applied::Unrecorded(
+                            "VARSTR copy form carries bytes past its source slot",
+                        ));
+                    }
+                    if let Some(pair) = self.pairs.get(&source).copied() {
+                        self.pairs.insert(slot, pair);
+                    } else {
+                        self.pairs.remove(&slot);
+                    }
+                    Ok(Applied::Handled)
+                }
+                _ => Ok(Applied::Unrecorded(
+                    "VARSTR domain-1 mode is not recorded",
+                )),
             };
-            if !tail.is_empty() {
-                return Ok(Applied::Unrecorded(
-                    "VARSTR copy form carries bytes past its source variable",
-                ));
-            }
-            if let Some(pair) = self.pairs.get(&source_id).copied() {
-                self.pairs.insert(id, pair);
-            } else {
-                self.pairs.remove(&id);
-            }
-            return Ok(Applied::Handled);
         }
-        if count != 1 {
-            return Ok(Applied::Unrecorded("VARSTR count other than zero/one/two is not recorded"));
+        if !(0x0065..0x00c9).contains(&slot) {
+            return Ok(Applied::Unrecorded(
+                "VARSTR slot is outside the recorded domains",
+            ));
+        }
+        match mode {
+            1 => {
+                let Some((text_bytes, tail)) = split_zero_terminated(rest) else {
+                    return Ok(Applied::Unrecorded(
+                        "VARSTR mode-1 text is not zero-terminated UTF-16",
+                    ));
+                };
+                if !tail.is_empty() {
+                    return Ok(Applied::Unrecorded(
+                        "VARSTR carries bytes after the constant string",
+                    ));
+                }
+                let text = decode_utf16(text_bytes)?;
+                self.set_text(slot, [text, String::new(), String::new()])?;
+                Ok(Applied::Handled)
+            }
+            2 => {
+                let Some((source, tail)) = split_word(rest) else {
+                    return Err(LucaError::Invalid(
+                        "VARSTR mode-2 form carries no source slot".to_string(),
+                    ));
+                };
+                if !tail.is_empty() {
+                    return Ok(Applied::Unrecorded(
+                        "VARSTR mode-2 form carries bytes past its source slot",
+                    ));
+                }
+                let Some(text) = self
+                    .string(source)
+                    .and_then(|var| var.text(0))
+                    .map(str::to_owned)
+                else {
+                    return Ok(Applied::Unrecorded(
+                        "VARSTR mode-2 source slot is not present",
+                    ));
+                };
+                self.set_text(slot, [text, String::new(), String::new()])?;
+                Ok(Applied::Handled)
+            }
+            0 => {
+                let Some((source, tail)) = split_word(rest) else {
+                    return Err(LucaError::Invalid(
+                        "VARSTR mode-0 form carries no source slot".to_string(),
+                    ));
+                };
+                if !tail.is_empty() {
+                    return Ok(Applied::Unrecorded(
+                        "VARSTR mode-0 form carries bytes past its source slot",
+                    ));
+                }
+                if !(0x00c9..0x00c9 + 10_000).contains(&source) {
+                    return Ok(Applied::Unrecorded(
+                        "VARSTR mode-0 source slot is outside the recorded range",
+                    ));
+                }
+                let Some(text) = self
+                    .string(source)
+                    .and_then(|var| var.text(0))
+                    .map(str::to_owned)
+                else {
+                    return Ok(Applied::Unrecorded(
+                        "VARSTR mode-0 source slot is not present",
+                    ));
+                };
+                self.set_text(slot, [text, String::new(), String::new()])?;
+                Ok(Applied::Handled)
+            }
+            _ => Ok(Applied::Unrecorded(
+                "VARSTR mode is not recorded",
+            )),
+        }
+    }
+
+    /// A `VARSTR_SET`: signed-i16-count label, `i16` slot (`0xc9..=0x27c0`)
+    /// and three length-prefixed UTF-16 message bodies.
+    fn varstr_set(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
+        let Some((count_bytes, rest)) = body.split_at_checked(2) else {
+            return Err(LucaError::Invalid(
+                "VARSTR_SET carries no label count".to_string(),
+            ));
+        };
+        let count = i16::from_le_bytes([count_bytes[0], count_bytes[1]]);
+        let rest = match count {
+            0 => rest,
+            n if n > 0 => {
+                let bytes_needed = usize::from(n as u16) * 2 + 2;
+                let Some((_, tail)) = rest.split_at_checked(bytes_needed) else {
+                    return Ok(Applied::Unrecorded(
+                        "VARSTR_SET UTF-16 label is truncated",
+                    ));
+                };
+                tail
+            }
+            n => {
+                let Some((_, tail)) = rest.split_at_checked(usize::from(n.unsigned_abs()) + 1) else {
+                    return Ok(Applied::Unrecorded(
+                        "VARSTR_SET narrow label is truncated",
+                    ));
+                };
+                tail
+            }
+        };
+        let Some((id, mut rest)) = split_word(rest) else {
+            return Err(LucaError::Invalid(
+                "VARSTR_SET carries no variable word".to_string(),
+            ));
+        };
+        if !(0x00c9..0x00c9 + 10_000).contains(&id) {
+            return Ok(Applied::Unrecorded(
+                "VARSTR_SET slot is outside the recorded range",
+            ));
         }
         let mut texts: [String; TEXT_SLOTS] = Default::default();
         for text in &mut texts {
-            let Some((bytes, tail)) = split_zero_terminated(rest) else {
-                return Ok(Applied::Unrecorded("VARSTR text is not zero terminated"));
+            let Some((bytes, tail)) = split_text(rest)? else {
+                return Ok(Applied::Unrecorded(
+                    "VARSTR_SET text is not length prefixed",
+                ));
             };
             *text = decode_utf16(bytes)?;
             rest = tail;
         }
         if !rest.is_empty() {
-            return Ok(Applied::Unrecorded("VARSTR carries bytes past the recorded texts"));
+            return Ok(Applied::Unrecorded(
+                "VARSTR_SET carries bytes past the recorded texts",
+            ));
         }
         self.set_text(id, texts)?;
         Ok(Applied::Handled)
     }
 
-    /// `VARSTR_SET` stores a scenario label, a variable id and three
-    /// length-prefixed UTF-16 texts (§4.7.6).
-    fn varstr_set(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
-        let Some((_label, rest)) = split_expression(body)? else {
-            return Ok(Applied::Unrecorded("VARSTR_SET label is not an inline expression"));
+    /// B `VARSTR_ALLOC`: `i16` slot (`0x65..=0x27c0`) and, only when the slot
+    /// is not allocated yet, an `i16` capacity.
+    fn varstr_alloc_second(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
+        let Some((slot, rest)) = split_word(body) else {
+            return Err(LucaError::Invalid(
+                "VARSTR_ALLOC carries no slot word".to_string(),
+            ));
         };
-        let Some((id, mut rest)) = split_word(rest) else {
-            return Err(LucaError::Invalid("VARSTR_SET carries no variable word".to_string()));
-        };
-        let mut texts: [String; TEXT_SLOTS] = Default::default();
-        for text in &mut texts {
-            let Some((bytes, tail)) = split_text(rest)? else {
-                return Ok(Applied::Unrecorded("VARSTR_SET text is not length prefixed"));
+        if !(0x0065..0x00c9).contains(&slot) {
+            return Ok(Applied::Unrecorded(
+                "VARSTR_ALLOC slot is outside the recorded range",
+            ));
+        }
+        let allocated = self
+            .string(slot)
+            .is_some_and(|var| var.capacity(0).is_some());
+        if allocated {
+            return Ok(Applied::Handled);
+        }
+        let length = if rest.is_empty() {
+            0u16
+        } else {
+            let Some((length, tail)) = split_word(rest) else {
+                return Err(LucaError::Invalid(
+                    "VARSTR_ALLOC capacity word is truncated".to_string(),
+                ));
             };
-            *text = decode_utf16(bytes)?;
+            if !tail.is_empty() {
+                return Ok(Applied::Unrecorded(
+                    "VARSTR_ALLOC carries bytes after the capacity word",
+                ));
+            }
+            length.cast_signed().max(0) as u16
+        };
+        self.allocate_text(slot, 0, length)?;
+        Ok(Applied::Handled)
+    }
+
+    /// A `VARSTR_ADD`: `i16 slot`, `i16 mode`; mode 1 appends three
+    /// zero-terminated UTF-16 strings to the three text variants.
+    fn varstr_add_first(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
+        let Some((slot, rest)) = split_word(body) else {
+            return Err(LucaError::Invalid(
+                "VARSTR_ADD carries no slot word".to_string(),
+            ));
+        };
+        if !(0x0065..0x00c9).contains(&slot) {
+            return Ok(Applied::Unrecorded(
+                "VARSTR_ADD slot is outside the recorded range",
+            ));
+        }
+        let Some((mode, mut rest)) = split_word(rest) else {
+            return Err(LucaError::Invalid(
+                "VARSTR_ADD carries no mode word".to_string(),
+            ));
+        };
+        if mode == 0 {
+            let mut texts: [String; TEXT_SLOTS] = Default::default();
+            for (variant, text) in texts.iter_mut().enumerate() {
+                let Some((selector, tail)) = split_word(rest) else {
+                    return Err(LucaError::Invalid(
+                        "VARSTR_ADD mode-0 form carries no selector".to_string(),
+                    ));
+                };
+                rest = tail;
+                let Some(value) = self.table_text_variant(selector, variant) else {
+                    return Ok(Applied::Unrecorded(
+                        "VARSTR_ADD mode-0 selector is not present in the string table",
+                    ));
+                };
+                *text = value;
+            }
+            if !rest.is_empty() {
+                return Ok(Applied::Unrecorded(
+                    "VARSTR_ADD mode-0 carries bytes past its selectors",
+                ));
+            }
+            for (variant, text) in texts.iter().enumerate() {
+                self.append_text(slot, variant, text)?;
+            }
+            return Ok(Applied::Handled);
+        }
+        if mode == 2 {
+            return Ok(Applied::Handled);
+        }
+        if mode != 1 {
+            return Ok(Applied::Unrecorded(
+                "A VARSTR_ADD mode is not the constant string form",
+            ));
+        }
+        for variant in 0..TEXT_SLOTS {
+            let Some((text_bytes, tail)) = split_zero_terminated(rest) else {
+                return Ok(Applied::Unrecorded(
+                    "A VARSTR_ADD constant is not zero-terminated UTF-16",
+                ));
+            };
             rest = tail;
+            let text = decode_utf16(text_bytes)?;
+            self.append_text(slot, variant, &text)?;
         }
         if !rest.is_empty() {
-            return Ok(Applied::Unrecorded("VARSTR_SET carries bytes past the recorded texts"));
+            return Ok(Applied::Unrecorded(
+                "A VARSTR_ADD carries bytes after the constant strings",
+            ));
         }
-        self.set_text(id, texts)?;
+        Ok(Applied::Handled)
+    }
+
+    /// B `VARSTR_ADD`: `i16 slot`, `i16 mode` (1 = constant), then one
+    /// zero-terminated UTF-16 string appended to text slot 0.
+    fn varstr_add_second(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
+        let Some((slot, rest)) = split_word(body) else {
+            return Err(LucaError::Invalid(
+                "VARSTR_ADD carries no slot word".to_string(),
+            ));
+        };
+        if !(0x0065..0x00c9).contains(&slot) {
+            return Ok(Applied::Unrecorded(
+                "VARSTR_ADD slot is outside the recorded range",
+            ));
+        }
+        let Some((mode, rest)) = split_word(rest) else {
+            return Err(LucaError::Invalid(
+                "VARSTR_ADD carries no mode word".to_string(),
+            ));
+        };
+        if mode == 0 {
+            let Some((source, tail)) = split_word(rest) else {
+                return Err(LucaError::Invalid(
+                    "VARSTR_ADD mode-0 form carries no source slot".to_string(),
+                ));
+            };
+            if !tail.is_empty() {
+                return Ok(Applied::Unrecorded(
+                    "VARSTR_ADD mode-0 form carries bytes past its source slot",
+                ));
+            }
+            if !(0x00c9..0x00c9 + 10_000).contains(&source) {
+                return Ok(Applied::Unrecorded(
+                    "VARSTR_ADD mode-0 source slot is outside the recorded range",
+                ));
+            }
+            let Some(text) = self
+                .string(source)
+                .and_then(|var| var.text(0))
+                .map(str::to_owned)
+            else {
+                return Ok(Applied::Unrecorded(
+                    "VARSTR_ADD mode-0 source slot is not present",
+                ));
+            };
+            self.append_text(slot, 0, &text)?;
+            return Ok(Applied::Handled);
+        }
+        if mode == 2 {
+            let Some((source, tail)) = split_word(rest) else {
+                return Err(LucaError::Invalid(
+                    "VARSTR_ADD mode-2 form carries no source slot".to_string(),
+                ));
+            };
+            if !tail.is_empty() {
+                return Ok(Applied::Unrecorded(
+                    "VARSTR_ADD mode-2 form carries bytes past its source slot",
+                ));
+            }
+            let Some(text) = self
+                .string(source)
+                .and_then(|var| var.text(0))
+                .map(str::to_owned)
+            else {
+                return Ok(Applied::Unrecorded(
+                    "VARSTR_ADD mode-2 source slot is not present",
+                ));
+            };
+            self.append_text(slot, 0, &text)?;
+            return Ok(Applied::Handled);
+        }
+        if mode != 1 {
+            return Ok(Applied::Unrecorded(
+                "VARSTR_ADD mode is not the constant string form",
+            ));
+        }
+        let Some((text_bytes, rest)) = split_zero_terminated(rest) else {
+            return Ok(Applied::Unrecorded(
+                "VARSTR_ADD constant is not zero-terminated UTF-16",
+            ));
+        };
+        if !rest.is_empty() {
+            return Ok(Applied::Unrecorded(
+                "VARSTR_ADD carries bytes after the constant string",
+            ));
+        }
+        let text = decode_utf16(text_bytes)?;
+        self.append_text(slot, 0, &text)?;
         Ok(Applied::Handled)
     }
 
     fn varstr_alloc(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
         if body.len() != 8 {
-            return Ok(Applied::Unrecorded("VARSTR_ALLOC carries more than three capacities"));
+            return Ok(Applied::Unrecorded(
+                "VARSTR_ALLOC carries more than three capacities",
+            ));
         }
         let id = u16::from_le_bytes([body[0], body[1]]);
+        if !(0x0065..0x00c9).contains(&id) {
+            return Ok(Applied::Unrecorded(
+                "VARSTR_ALLOC slot is outside the recorded range",
+            ));
+        }
         let capacities = [
             u16::from_le_bytes([body[2], body[3]]),
             u16::from_le_bytes([body[4], body[5]]),
@@ -1152,13 +2041,6 @@ impl State {
         ];
         self.allocate(id, capacities);
         Ok(Applied::Handled)
-    }
-
-    fn value(&self, operand: Operand<'_>) -> Result<Option<i32>, LucaError> {
-        match operand {
-            Operand::Constant(value) => Ok(Some(i32::from(value))),
-            Operand::Expression(text) => self.evaluate(text),
-        }
     }
 
     /// Evaluate an inline expression. `None` means the expression calls into the
@@ -1181,7 +2063,6 @@ impl State {
 /// The arithmetic operations that share the `variable, operand` shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Assignment {
-    Set,
     Add,
     Sub,
     Mul,
@@ -1189,41 +2070,6 @@ enum Assignment {
     Mod,
     And,
     Or,
-}
-
-impl Assignment {
-    fn combine(self, current: i32, value: i32) -> Result<i32, LucaError> {
-        let overflow = || LucaError::Invalid("arithmetic leaves the 32-bit range".to_string());
-        match self {
-            Self::Set => Ok(value),
-            Self::Add => current.checked_add(value).ok_or_else(overflow),
-            Self::Sub => current.checked_sub(value).ok_or_else(overflow),
-            Self::Mul => current.checked_mul(value).ok_or_else(overflow),
-            Self::Div => {
-                if value == 0 {
-                    return Err(LucaError::Invalid("division by zero".to_string()));
-                }
-                current.checked_div(value).ok_or_else(overflow)
-            }
-            Self::Mod => {
-                if value == 0 {
-                    return Err(LucaError::Invalid("modulo by zero".to_string()));
-                }
-                current.checked_rem(value).ok_or_else(overflow)
-            }
-            Self::And => Ok(current & value),
-            Self::Or => Ok(current | value),
-        }
-    }
-}
-
-/// The two recorded operand forms.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Operand<'a> {
-    /// A 16-bit constant introduced by [`CONSTANT_MARKER`].
-    Constant(u16),
-    /// An inline expression string without its terminator.
-    Expression(&'a [u8]),
 }
 
 /// Number of fixed words the compiler wrote for a `flag` value.
@@ -1261,37 +2107,6 @@ pub(crate) fn fixed_body(instruction: &OwnedInstruction) -> Result<&[u8], LucaEr
 fn split_word(bytes: &[u8]) -> Option<(u16, &[u8])> {
     let (head, tail) = bytes.split_at_checked(2)?;
     Some((u16::from_le_bytes([head[0], head[1]]), tail))
-}
-
-/// Decode the recorded operand form (§4.7.3). `None` means the bytes are not a
-/// recorded form; a truncated record is an error instead.
-fn decode_operand(bytes: &[u8]) -> Result<Option<Operand<'_>>, LucaError> {
-    let Some((word, rest)) = split_word(bytes) else {
-        return Err(LucaError::Invalid(
-            "operand is shorter than one word".to_string(),
-        ));
-    };
-    if word == CONSTANT_MARKER {
-        if rest.len() != 2 {
-            return Ok(None);
-        }
-        return Ok(Some(Operand::Constant(u16::from_le_bytes([rest[0], rest[1]]))));
-    }
-    let length = word.cast_signed();
-    if length >= 0 {
-        return Ok(None);
-    }
-    let length = usize::from(length.unsigned_abs());
-    if rest.len() < length + 1 {
-        return Err(LucaError::Invalid(format!(
-            "expression claims {length} bytes but {} follow",
-            rest.len()
-        )));
-    }
-    if rest[length] != 0 || rest.len() != length + 1 {
-        return Ok(None);
-    }
-    Ok(Some(Operand::Expression(&rest[..length])))
 }
 
 /// A field split into its payload and the bytes that follow.
@@ -1707,6 +2522,12 @@ mod tests {
         assert_eq!(report.scanned, 6);
         assert_eq!(report.barrier, Some(WaitScanBarrier::Task));
         assert_eq!(report.task_id, Some(1));
+
+        state.active_tasks.insert(1);
+        let active = scan_wait_frame(&instructions, 0, &profile, &mut state);
+        assert_eq!(active.scanned, 7);
+        assert_eq!(active.barrier, Some(WaitScanBarrier::LogEnd));
+        assert_eq!(active.task_id, Some(1));
     }
 
     #[test]
@@ -1884,8 +2705,9 @@ mod tests {
         };
         let report = scan_wait_frame(&paired, 0, &profile, &mut state);
         assert_eq!(report.draw_wipe_pairs, 2);
-        assert_eq!(report.scanned, 2);
-        assert_eq!(report.barrier, Some(WaitScanBarrier::DrawWipe));
+        assert_eq!(report.scanned, 3);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::LogEnd));
+        assert!(report.local_wait);
         assert_eq!(state.wait_state, WAIT_STATE_BLOCKED);
 
         let single = decode(&[
@@ -1896,6 +2718,20 @@ mod tests {
         let report = scan_wait_frame(&single, 0, &profile, &mut state);
         assert_eq!(report.draw_wipe_pairs, 1);
         assert_eq!(report.barrier, Some(WaitScanBarrier::LogEnd));
+
+        let gated = decode(&[
+            Instr::new(opcode_named("DRAW"), 0, Vec::new()),
+            Instr::new(opcode_named("IMAGELOAD"), 0, vec![0]),
+            Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
+        ]);
+        let mut state = WaitScanState {
+            wait_state: WAIT_STATE_ADVANCE,
+            ..WaitScanState::default()
+        };
+        let report = scan_wait_frame(&gated, 0, &profile, &mut state);
+        assert!(report.wait_flag);
+        assert_eq!(state.wait_state, WAIT_STATE_BLOCKED);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::ImageLoad));
 
         let close = decode(&[Instr::new(opcode_named("CLOSE_WINDOW"), 0, vec![0, 0, 1])]);
         let mut state = WaitScanState::default();
