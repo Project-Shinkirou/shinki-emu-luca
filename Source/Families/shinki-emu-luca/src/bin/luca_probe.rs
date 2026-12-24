@@ -1373,7 +1373,7 @@ fn probe_title(args: &[String]) -> Result<(), LucaError> {
             placed.x,
             placed.y,
             (placed.image.width as f32 * placed.scale).round() as i32,
-            (placed.image.height as f32 * placed.scale).round() as i32,
+            (placed.image.height as f32 * placed.scale_y).round() as i32,
             (placed.scale * 1000.0).round() as i64,
         );
     };

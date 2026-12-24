@@ -96,8 +96,32 @@ def file_manifest(roots: list[str]) -> dict[str, str]:
                 if path.is_symlink():
                     raise RuntimeError("symlink rejected in source manifest")
                 rel = path.relative_to(root).as_posix()
+                lower_rel = rel.lower()
+                lower_name = name.lower()
+                parts = lower_rel.split('/')
+                if (
+                    any(part in {"savedata", "savedata1"} for part in parts)
+                    or lower_name.endswith(".log")
+                    or lower_name in {"config.dat", "config2.dat"}
+                ):
+                    continue
                 result[f"{index}:{rel}"] = sha256_file(path)
     return result
+
+
+def mutable_manifest_key(key: str) -> bool:
+    rel = key.split(":", 1)[-1].lower()
+    name = rel.rsplit("/", 1)[-1]
+    parts = rel.split("/")
+    return (
+        any(part in {"savedata", "savedata1"} for part in parts)
+        or name.endswith(".log")
+        or name in {"config.dat", "config2.dat"}
+    )
+
+
+def filter_manifest_entries(entries: dict[str, str]) -> dict[str, str]:
+    return {key: value for key, value in entries.items() if not mutable_manifest_key(key)}
 
 
 def manifest_digest(manifest: dict[str, str]) -> str:
@@ -125,7 +149,8 @@ def load_or_compute_manifest(root: Path, variant: str, cfg: dict[str, Any]) -> t
         ):
             entries = cached["entries"]
             if isinstance(entries, dict):
-                return entries, str(cached.get("digest", manifest_digest(entries)))
+                entries = filter_manifest_entries(entries)
+                return entries, manifest_digest(entries)
     entries = file_manifest(cfg["source_manifest_roots"])
     digest = manifest_digest(entries)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -146,6 +171,64 @@ def load_or_compute_manifest(root: Path, variant: str, cfg: dict[str, Any]) -> t
     return entries, digest
 
 
+def manifest_stat_entries(
+    roots: list[str],
+    known_entries: dict[str, str],
+    cache_path: Path,
+) -> dict[str, str]:
+    cache: dict[str, dict[str, Any]] = {}
+    if cache_path.is_file():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cache = loaded
+        except json.JSONDecodeError:
+            cache = {}
+    result: dict[str, str] = {}
+    for index, raw_root in enumerate(roots):
+        root = Path(raw_root)
+        if not root.exists():
+            result[f"{index}:!missing"] = "missing"
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort()
+            filenames.sort()
+            base = Path(dirpath)
+            for name in filenames:
+                path = base / name
+                if path.is_symlink():
+                    raise RuntimeError("symlink rejected in source manifest")
+                rel = path.relative_to(root).as_posix()
+                lower_rel = rel.lower()
+                lower_name = name.lower()
+                parts = lower_rel.split("/")
+                if (
+                    any(part in {"savedata", "savedata1"} for part in parts)
+                    or lower_name.endswith(".log")
+                    or lower_name in {"config.dat", "config2.dat"}
+                ):
+                    continue
+                key = f"{index}:{rel}"
+                stat = path.stat()
+                metadata = [stat.st_size, stat.st_mtime_ns]
+                cached = cache.get(key)
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("metadata") == metadata
+                    and isinstance(cached.get("hash"), str)
+                ):
+                    digest = cached["hash"]
+                elif key in known_entries:
+                    digest = known_entries[key]
+                else:
+                    digest = sha256_file(path)
+                cache[key] = {"metadata": metadata, "hash": digest}
+                result[key] = digest
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(json.dumps(cache, ensure_ascii=True, sort_keys=True) + "\n", encoding="utf-8")
+    return result
+
+
 def verify_source_unchanged(root: Path, variant: str, cfg: dict[str, Any]) -> tuple[str, str]:
     before_path = manifest_path(root, variant)
     if not before_path.is_file():
@@ -155,9 +238,12 @@ def verify_source_unchanged(root: Path, variant: str, cfg: dict[str, Any]) -> tu
         if cached.get("roots") != len(cfg["source_manifest_roots"]):
             before_entries, before_digest = load_or_compute_manifest(root, variant, cfg)
         else:
-            before_entries = cached.get("entries", {})
-            before_digest = str(cached.get("digest", manifest_digest(before_entries)))
-    after_entries = file_manifest(cfg["source_manifest_roots"])
+            before_entries = filter_manifest_entries(cached.get("entries", {}))
+            before_digest = manifest_digest(before_entries)
+    cache_path = root / "manifests" / f"{variant}-stats.json"
+    after_entries = manifest_stat_entries(
+        cfg["source_manifest_roots"], before_entries, cache_path
+    )
     after_digest = manifest_digest(after_entries)
     if after_entries != before_entries:
         raise RuntimeError(
@@ -221,9 +307,8 @@ def sync_tree(source: Path, destination: Path, mirror: bool = True) -> None:
 
 def prepare_original_work(root: Path, variant: str, cfg: dict[str, Any]) -> Path:
     work = root / "work" / variant
-    for directory in ["game", "profile", "saves"]:
+    for directory in ["profile", "saves"]:
         (work / directory).mkdir(parents=True, exist_ok=True)
-    sync_tree(Path(cfg["source_game_root"]), work / "game", mirror=True)
     for sub in cfg.get("profile_subdirs", []):
         sync_tree(Path(sub["source"]), work / "profile" / Path(sub["target_rel"]), mirror=True)
     for save_dir in cfg.get("save_dirs", []):
@@ -231,15 +316,31 @@ def prepare_original_work(root: Path, variant: str, cfg: dict[str, Any]) -> Path
     return work
 
 
+def core_seed_rel(target_rel: str) -> Path:
+    parts = Path(target_rel).parts
+    lower = [part.lower() for part in parts]
+    if len(parts) >= 3 and lower[0] == "appdata" and lower[1] == "roaming":
+        return Path("APPDATA", *parts[2:])
+    if len(parts) >= 3 and lower[0] == "appdata" and lower[1] == "local":
+        return Path("LOCALAPPDATA", *parts[2:])
+    return Path(target_rel)
+
+
 def prepare_core_work(root: Path, variant: str, cfg: dict[str, Any]) -> Path:
     work = root / "work" / variant
-    (work / "core-game").mkdir(parents=True, exist_ok=True)
-    sync_tree(Path(cfg["source_game_root"]), work / "core-game", mirror=True)
-    # Seed appdata-only save roots into the isolated game savedata directory so
-    # the headless core sees the same reference slots as the original copy.
+    work.mkdir(parents=True, exist_ok=True)
+    seed = work / "profile-seed"
+    if seed.exists():
+        shutil.rmtree(seed)
+    seed.mkdir(parents=True)
+    for sub in cfg.get("profile_subdirs", []):
+        source = Path(sub["source"])
+        if source.is_dir():
+            sync_tree(source, seed / core_seed_rel(sub["target_rel"]), mirror=True)
     for save_dir in cfg.get("save_dirs", []):
-        if save_dir.get("kind") == "appdata_roaming":
-            sync_tree(Path(save_dir["path"]), work / "core-game" / "savedata", mirror=False)
+        source = Path(save_dir["path"])
+        if source.is_dir():
+            sync_tree(source, seed / core_seed_rel(save_dir["target_rel"]), mirror=True)
     return work
 
 
@@ -791,7 +892,9 @@ def capture_original(args: argparse.Namespace) -> dict[str, Any]:
         seed = Path(args.game_seed).resolve()
         if not seed.is_dir():
             raise RuntimeError(f"game seed directory not found: {seed}")
-        shutil.copytree(seed, root / "work" / args.variant / "game", dirs_exist_ok=True)
+        game_dir = seed
+    else:
+        game_dir = Path(cfg["source_game_root"]).resolve()
     _, before_digest = load_or_compute_manifest(root, args.variant, cfg)
     writer = TraceWriter(output / "original-trace.jsonl")
     started = time.time()
@@ -805,10 +908,8 @@ def capture_original(args: argparse.Namespace) -> dict[str, Any]:
         if args.profile:
             extra = json.loads(Path(args.profile).read_text(encoding="utf-8"))
         payload = build_agent_profile(root, args.variant, cfg, extra)
-        exe = root / "work" / args.variant / "game" / cfg["executable"]
-        application = launch_original(
-            exe, root / "work" / args.variant / "game", payload, writer
-        )
+        exe = game_dir / cfg["executable"]
+        application = launch_original(exe, game_dir, payload, writer)
         hwnd, width, height = find_window(application["pid"], 30000)
         writer.emit(
             "session_start",
@@ -1030,12 +1131,14 @@ def capture_core(args: argparse.Namespace) -> dict[str, Any]:
     output = fresh_output(Path(args.out))
     headless = resolve_headless(args.headless)
     core_dir = resolve_core_dir(args.core_dir)
-    work = prepare_core_work(root, args.variant, cfg)
+    core_work = prepare_core_work(root, args.variant, cfg)
     if getattr(args, "game_seed", None):
         seed = Path(args.game_seed).resolve()
         if not seed.is_dir():
             raise RuntimeError(f"game seed directory not found: {seed}")
-        shutil.copytree(seed, work / "core-game", dirs_exist_ok=True)
+        core_game_dir = seed
+    else:
+        core_game_dir = Path(cfg["source_game_root"]).resolve()
     _, before_digest = load_or_compute_manifest(root, args.variant, cfg)
     messages, total_ticks, capture_ids = scenario_to_core_script(scenario, cfg, args.variant)
     script_path = output / "core-script.json"
@@ -1045,6 +1148,9 @@ def capture_core(args: argparse.Namespace) -> dict[str, Any]:
         trace_path.unlink()
     environment = dict(os.environ)
     environment["SHINKI_LUCA_TRACE_PATH"] = str(trace_path)
+    environment["SHINKI_HEADLESS_DIRECT_GAME"] = "1"
+    environment["SHINKI_LUCA_FRAME_CLOCK"] = "1"
+    environment["SHINKI_HEADLESS_PROFILE_SEED"] = str(core_work / "profile-seed")
     viewport = scenario.get("viewport") or cfg.get("viewport") or [1920, 1080]
     command = [
         str(headless),
@@ -1052,7 +1158,7 @@ def capture_core(args: argparse.Namespace) -> dict[str, Any]:
         "--core",
         str(core_dir),
         "--game-dir",
-        str(work / "core-game"),
+        str(core_game_dir),
         "--frames",
         str(total_ticks),
         "--script",

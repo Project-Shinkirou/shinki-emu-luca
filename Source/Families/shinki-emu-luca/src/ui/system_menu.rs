@@ -21,7 +21,7 @@ use crate::ui::draw_image;
 use crate::ui::input::{HitItem, HitShape};
 
 const ALPHA_THRESHOLD: u8 = 16;
-const MENU_DIM: [u8; 4] = [0, 0, 0, 140];
+const MENU_DIM: [u8; 4] = [0, 48, 94, 185];
 const CONFIRM_DIM: [u8; 4] = [0, 0, 0, 160];
 const PANEL_FILL: [u8; 4] = [18, 28, 46, 235];
 const PANEL_BORDER: [u8; 4] = [120, 170, 220, 255];
@@ -31,6 +31,7 @@ const MUTED_COLOR: [u8; 3] = [170, 184, 200];
 const MANUAL_LIMIT: usize = 64;
 /// Relative margins and row pitch of the engine's 5+4 icon-grid menu.
 const GRID_MARGIN_RATIO: f32 = 215.0 / 292.0;
+const GRID_X_MARGIN_RATIO: f32 = 231.0 / 292.0;
 const GRID_ROW_STEP_RATIO: f32 = 282.0 / 292.0;
 /// Default selector flag word: item exists (low byte 0) and accepts input
 /// (high byte non-zero), matching the engine's `cItemSelect` item flags.
@@ -368,10 +369,11 @@ impl SystemMenuPlan {
                     {
                         let cell = self.grid_cell_size().max(1) as i32;
                         let margin = (cell as f32 * GRID_MARGIN_RATIO).round() as i32;
+                        let margin_x = (cell as f32 * GRID_X_MARGIN_RATIO).round() as i32;
                         let row_step = (cell as f32 * GRID_ROW_STEP_RATIO).round() as i32;
                         let second_row = (base_width as i32 - 4 * cell) / 2;
                         let x = if item.group == 0 {
-                            margin + item.column as i32 * cell
+                            margin_x + item.column as i32 * cell
                         } else {
                             second_row + item.column as i32 * cell
                         };

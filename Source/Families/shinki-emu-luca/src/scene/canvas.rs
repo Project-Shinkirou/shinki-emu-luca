@@ -181,35 +181,58 @@ pub fn scale_canvas(source: &Canvas, width: u32, height: u32) -> Result<Canvas, 
         x_right.push(right * 4);
         x_weight.push(((position - left as f64) * 256.0).round() as u32);
     }
-    for y in 0..height {
-        let position = ((y as f64 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f64);
-        let top = position.floor() as usize;
-        let bottom = (top + 1).min(sh - 1);
-        let wy = ((position - top as f64) * 256.0).round() as u32;
-        let iwy = 256 - wy;
-        let top_row = top * sw * 4;
-        let bottom_row = bottom * sw * 4;
-        let dst_row = y as usize * width as usize * 4;
-        for x in 0..width as usize {
-            let left = x_left[x];
-            let right = x_right[x];
-            let wx = x_weight[x];
-            let iwx = 256 - wx;
-            let tl = top_row + left;
-            let tr = top_row + right;
-            let bl = bottom_row + left;
-            let br = bottom_row + right;
-            let to = dst_row + x * 4;
-            for channel in 0..4 {
-                let top_value = u32::from(src[tl + channel]) * iwx
-                    + u32::from(src[tr + channel]) * wx;
-                let bottom_value = u32::from(src[bl + channel]) * iwx
-                    + u32::from(src[br + channel]) * wx;
-                let value = (top_value * iwy + bottom_value * wy + 32_768) >> 16;
-                dst[to + channel] = value.min(255) as u8;
-            }
+    let width_usize = width as usize;
+    let stride = width_usize * 4;
+    let bands = if dst.len() >= 512 * 1024 {
+        std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+    } else {
+        1
+    };
+    let rows_per_band = (height as usize).div_ceil(bands).max(1);
+    let mut band_start = 0usize;
+    std::thread::scope(|scope| {
+        for band in dst.chunks_mut(stride * rows_per_band) {
+            let y_start = band_start;
+            band_start += band.len().div_ceil(stride);
+            let x_left = &x_left;
+            let x_right = &x_right;
+            let x_weight = &x_weight;
+            scope.spawn(move || {
+                for (row_index, out_row) in band.chunks_mut(stride).enumerate() {
+                    let y = y_start + row_index;
+                    let position = ((y as f64 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f64);
+                    let top = position.floor() as usize;
+                    let bottom = (top + 1).min(sh - 1);
+                    let wy = ((position - top as f64) * 256.0).round() as u32;
+                    let iwy = 256 - wy;
+                    let top_row = top * sw * 4;
+                    let bottom_row = bottom * sw * 4;
+                    for x in 0..width_usize {
+                        let left = x_left[x];
+                        let right = x_right[x];
+                        let wx = x_weight[x];
+                        let iwx = 256 - wx;
+                        let tl = top_row + left;
+                        let tr = top_row + right;
+                        let bl = bottom_row + left;
+                        let br = bottom_row + right;
+                        let to = x * 4;
+                        for channel in 0..4 {
+                            let top_value = u32::from(src[tl + channel]) * iwx
+                                + u32::from(src[tr + channel]) * wx;
+                            let bottom_value = u32::from(src[bl + channel]) * iwx
+                                + u32::from(src[br + channel]) * wx;
+                            let value = (top_value * iwy + bottom_value * wy + 32_768) >> 16;
+                            out_row[to + channel] = value.min(255) as u8;
+                        }
+                    }
+                }
+            });
         }
-    }
+    });
     Ok(canvas)
 }
 
@@ -375,15 +398,16 @@ fn composite_layer(canvas: &mut Canvas, layer: &Layer, image: &Image, displaceme
         return;
     }
     // The image pixel that sits on the layer anchor point.
-    let pivot_x = -(image.anchor[0] as f32);
-    let pivot_y = -(image.anchor[1] as f32);
+    let image_anchor = layer.image_anchor.unwrap_or(image.anchor);
+    let pivot_x = -(image_anchor[0] as f32);
+    let pivot_y = -(image_anchor[1] as f32);
     let width_f = crop_w as f32;
     let height_f = crop_h as f32;
     // SCISSOR stores (x, y, w, h) in signed pixel coordinates; w5 is background
     // tween duration and is not kept on the layer.
     let scissor = {
         let [x, y, w, h] = layer.scissor.map(|word| word as i16);
-        (w >= 0 && h >= 0).then(|| {
+        (w > 0 && h > 0).then(|| {
             (
                 i64::from(x),
                 i64::from(y),

@@ -580,6 +580,28 @@ pub struct GlobalConfig {
     pub diagnostics: ConfigDiagnostics,
 }
 
+/// Host UI language tag used when configuration carries no explicit language.
+fn os_language_tag() -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        let lang = unsafe { GetUserDefaultUILanguage() } & 0x03ff;
+        match lang {
+            0x04 => Some("zc"),
+            0x09 => Some("en"),
+            0x11 => Some("ja"),
+            _ => None,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+
 impl GlobalConfig {
     /// Engine fallback configuration at the given host dimensions.
     pub fn with_frame(width: u32, height: u32) -> Self {
@@ -626,6 +648,13 @@ impl GlobalConfig {
         if language != "default" {
             diagnostics.language_from_profile = true;
         }
+        let language = if diagnostics.language_from_profile {
+            os_language_tag()
+                .map(str::to_owned)
+                .unwrap_or(language)
+        } else {
+            language
+        };
         Self {
             language,
             font_family: None,

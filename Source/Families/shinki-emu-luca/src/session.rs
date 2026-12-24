@@ -15,7 +15,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -33,6 +34,21 @@ use crate::exe::EngineProfile;
 use crate::mvt::{MvtDecoder, MvtFrame, MvtLoop};
 use crate::oracle::behavior_trace::TraceSink;
 use crate::profile::ResourceIndex;
+use crate::ui::{DateEyeCatchState, PrologueDialogState};
+
+/// Placement anchor for an image word when its decoded size matches the
+/// header canvas. Headerless frames return `None` so the layer retains a
+/// previously placed canvas anchor.
+fn resolved_image_anchor(
+    index: &ResourceIndex,
+    image: u16,
+    canvas: Option<[u16; 4]>,
+) -> Option<[i32; 2]> {
+    let [width, height, anchor_x, anchor_y] = canvas?;
+    let resolved = index.image_by_id(image)?;
+    (resolved.width == u32::from(width) && resolved.height == u32::from(height))
+        .then(|| [-i32::from(anchor_x), -i32::from(anchor_y)])
+}
 use crate::save::Directories;
 use crate::save::format::SlotCoreState;
 use crate::save::manager::SaveDataManager;
@@ -504,6 +520,26 @@ pub struct RuntimeDiagnostics {
 }
 
 /// Default host clock: monotonic elapsed time since session creation.
+/// Fixed 60 Hz virtual clock for deterministic headless oracle captures.
+struct FrameClock {
+    now_micros: AtomicU64,
+}
+
+struct FrameClockSource(Arc<FrameClock>);
+
+impl FrameClock {
+    fn tick(&self) {
+        self.now_micros
+            .fetch_add(frame_micros(1), Ordering::Relaxed);
+    }
+}
+
+impl Clock for FrameClockSource {
+    fn now_micros(&self) -> u64 {
+        self.0.now_micros.load(Ordering::Relaxed)
+    }
+}
+
 struct MonotonicClock {
     origin: Instant,
 }
@@ -532,18 +568,22 @@ impl Clock for SharedClock {
     }
 }
 
-/// Texture source that resolves image words against the session resources.
-struct IndexTextures<'a> {
+/// Texture source that resolves scene words through the resource index and
+/// falls back to the active script movie's image surface (65000/65001).
+struct SceneTextures<'a> {
     resources: &'a Mutex<ResourceIndex>,
+    movie: &'a crate::scene::movie::MovieStage,
 }
 
-impl TextureSource for IndexTextures<'_> {
+impl TextureSource for SceneTextures<'_> {
     fn resolve(&self, image: u16) -> Option<Arc<Image>> {
         let index = self
             .resources
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        index.image_by_id(image)
+        index
+            .image_by_id(image)
+            .or_else(|| self.movie.resolve(image))
     }
 }
 
@@ -2589,9 +2629,21 @@ enum Frontend {
     },
 }
 
+/// One decoded frame plus the decoder's completed-loop count at delivery.
+struct PrefetchedTitleFrame {
+    frame: MvtFrame,
+    loops_completed: u32,
+}
+
+type TitleMovieMessage = Result<PrefetchedTitleFrame, String>;
+
 /// Deterministic clock-sampled reader over one looping `MVT` title movie.
+///
+/// Decoding runs on a small prefetch worker so software video decode overlaps
+/// with title compositing instead of blocking every rendered frame.
 struct TitleMoviePlayer {
-    decoder: MvtDecoder,
+    receiver: Option<Receiver<TitleMovieMessage>>,
+    worker: Option<std::thread::JoinHandle<()>>,
     current: Arc<Image>,
     next: Option<MvtFrame>,
     next_pts_abs: u64,
@@ -2609,15 +2661,38 @@ impl TitleMoviePlayer {
                 "title movie stream yielded no frames".to_string(),
             ));
         };
+        let loops_completed = decoder.loops_completed();
         let end = first.pts_us.saturating_add(first.duration_us);
+        let (sender, receiver): (SyncSender<TitleMovieMessage>, Receiver<TitleMovieMessage>) =
+            sync_channel(2);
+        let worker = std::thread::Builder::new()
+            .name("luca-title-movie".to_string())
+            .spawn(move || {
+                loop {
+                    let message = match decoder.next_blocking() {
+                        Ok(Some(frame)) => Ok(PrefetchedTitleFrame {
+                            frame,
+                            loops_completed: decoder.loops_completed(),
+                        }),
+                        Ok(None) => Err("title movie ended without a loop".to_string()),
+                        Err(error) => Err(error.to_string()),
+                    };
+                    let failed = message.is_err();
+                    if sender.send(message).is_err() || failed {
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| LucaError::Invalid("title movie worker could not start".to_string()))?;
         Ok(Self {
-            decoder,
+            receiver: Some(receiver),
+            worker: Some(worker),
             current: first.image,
             next: None,
             next_pts_abs: 0,
             cycle_offset_us: 0,
             cycle_duration_us: end,
-            decoder_loops: 0,
+            decoder_loops: loops_completed,
             frames_shown: 0,
         })
     }
@@ -2626,18 +2701,18 @@ impl TitleMoviePlayer {
         if self.next.is_some() {
             return Ok(());
         }
-        let loops_before = self.decoder.loops_completed();
-        let Some(frame) = self.decoder.next_blocking()? else {
-            return Err(LucaError::Invalid(
-                "title movie ended without a loop".to_string(),
-            ));
-        };
-        let loops_after = self.decoder.loops_completed();
+        let receiver = self
+            .receiver
+            .as_ref()
+            .ok_or_else(|| LucaError::Invalid("title movie worker is closed".to_string()))?;
+        let received = receiver
+            .recv()
+            .map_err(|_| LucaError::Invalid("title movie worker stopped".to_string()))?
+            .map_err(LucaError::Invalid)?;
+        let frame = received.frame;
+        let loops_after = received.loops_completed;
         if loops_after > self.decoder_loops {
-            let mut wrapped = loops_after.saturating_sub(self.decoder_loops);
-            if loops_after > loops_before && wrapped == 0 {
-                wrapped = 1;
-            }
+            let wrapped = loops_after.saturating_sub(self.decoder_loops);
             for _ in 0..wrapped {
                 self.cycle_offset_us = self
                     .cycle_offset_us
@@ -2654,8 +2729,13 @@ impl TitleMoviePlayer {
     }
 
     /// Advance to the frame covering `target_us` on the looped timeline.
+    ///
+    /// Catch up by at most two prefetched frames per rendered frame so a slow
+    /// decoder never makes one title frame chase an unbounded wall clock.
     fn advance_to(&mut self, target_us: u64) -> Result<(), LucaError> {
-        loop {
+        const MAX_FRAMES_PER_CALL: u32 = 2;
+        let mut advanced = 0;
+        while advanced < MAX_FRAMES_PER_CALL {
             if self.next.is_none() {
                 self.fill_next()?;
             }
@@ -2665,6 +2745,7 @@ impl TitleMoviePlayer {
             if let Some(frame) = self.next.take() {
                 self.current = frame.image;
                 self.frames_shown = self.frames_shown.saturating_add(1);
+                advanced += 1;
             }
         }
         Ok(())
@@ -2675,6 +2756,18 @@ impl TitleMoviePlayer {
     }
 }
 
+impl Drop for TitleMoviePlayer {
+    fn drop(&mut self) {
+        self.receiver.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Idle ticks before the title attract movie starts advancing (T30-A 15000).
+const TITLE_ATTRACT_IDLE_TICKS: u64 = 15_000;
+
 /// Live title-screen state: clock origin, animation player, transitions and
 /// the last routed menu action.
 struct TitleState {
@@ -2683,6 +2776,8 @@ struct TitleState {
     snow: crate::ui::snow::SnowSystem,
     transition_in: bool,
     transition_to_game: Option<u64>,
+    idle_ticks: u64,
+    animation_ticks: u64,
     movie: Option<TitleMoviePlayer>,
     movie_attempted: bool,
     audio_attempted: bool,
@@ -2696,6 +2791,8 @@ impl TitleState {
             snow: crate::ui::snow::SnowSystem::new(),
             transition_in,
             transition_to_game: None,
+            idle_ticks: 0,
+            animation_ticks: 0,
             movie: None,
             movie_attempted: false,
             audio_attempted: false,
@@ -3007,6 +3104,8 @@ struct Pump {
     save_load_plan: SaveLoadPlan,
     save_load: Option<SaveLoadState>,
     save_manager: Option<SaveDataManager>,
+    prologue_dialog: Option<PrologueDialogState>,
+    date_eye: Option<DateEyeCatchState>,
     save_trailer_override: Option<[u16; 8]>,
     autosave_indicator: AutosaveIndicator,
     save_ui_saved: usize,
@@ -3140,6 +3239,8 @@ impl Pump {
             save_load_plan: SaveLoadPlan::empty(),
             save_load: None,
             save_manager: None,
+            prologue_dialog: None,
+            date_eye: None,
             save_trailer_override: None,
             autosave_indicator: AutosaveIndicator::default(),
             save_ui_saved: 0,
@@ -3402,6 +3503,8 @@ impl Pump {
         self.title_menu_actions.clear();
         self.title_unrouted = 0;
         self.title_pending_task = None;
+        self.prologue_dialog = None;
+        self.date_eye = None;
         self.title_transition = None;
         self.interface = Interface::new(
             font,
@@ -3537,6 +3640,7 @@ impl Pump {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let class = index.image_class(image);
+            let anchor = resolved_image_anchor(&index, image, class.canvas);
             ImageInfo {
                 role: if class.base.is_some() {
                     ImageRole::Overlay
@@ -3544,6 +3648,7 @@ impl Pump {
                     ImageRole::Base
                 },
                 canvas: class.canvas,
+                anchor,
                 default_base: None,
                 base: class.base,
                 second_base: class.second_base,
@@ -3571,6 +3676,12 @@ impl Pump {
             .ok()
             .and_then(|entry| entry.checked_add(1))
             .unwrap_or(0);
+        if !self.profile.is_second_recorded_variant() {
+            self.ensure_save_manager();
+            if !self.save_occupied().is_empty() {
+                vm.state_mut().set_int(12002, 1);
+            }
+        }
         vm.begin_at(boot_slot, &boot.name, boot.script);
         if let Some(pending) = self.pending_load.take() {
             let state = State::from_snapshot(pending.state.clone());
@@ -3668,6 +3779,51 @@ impl Pump {
 
     /// Advance or start the host task currently suspended in the VM.
     fn poll_host_task(&mut self) {
+        if let Some(request) = self.vm.as_ref().and_then(|vm| vm.pending_task().cloned()) {
+            let task_name = self
+                .task_registry
+                .as_ref()
+                .and_then(|registry| registry.table().name(request.id))
+                .map(str::to_owned);
+            if task_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("DateEyeCatch"))
+            {
+                let date = String::from_utf8_lossy(&request.arguments)
+                    .trim_end_matches('\0')
+                    .to_owned();
+                self.date_eye = Some(DateEyeCatchState::new(date));
+                if let Some(vm) = self.vm.as_mut() {
+                    let _ = vm.finish_pending_task(None);
+                }
+                return;
+            }
+            let is_prologue = task_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("PrologueDialog"));
+            if is_prologue {
+                if self.prologue_dialog.is_none() {
+                    self.prologue_dialog = Some(PrologueDialogState::new());
+                }
+                if let Some(result) = self
+                    .prologue_dialog
+                    .as_ref()
+                    .and_then(|dialog| dialog.confirmed)
+                {
+                    self.prologue_dialog = None;
+                    if let Some(vm) = self.vm.as_mut() {
+                        // The startup script branches on flag 15 after TASK:
+                        // YES sets 1, NO sets 0.
+                        vm.state_mut().set_int(15, result);
+                        if let Err(error) = vm.finish_pending_task(Some(result)) {
+                            self.outcomes.errors += 1;
+                            self.outcomes.last_error = Some(RuntimeFailure::classify(&error));
+                        }
+                    }
+                }
+                return;
+            }
+        }
         let Self {
             vm,
             task_registry,
@@ -3689,6 +3845,30 @@ impl Pump {
             outcomes.last_error = Some(RuntimeFailure::classify(&error));
             outcomes.last_error_opcode = vm.trace().last().map(|step| step.opcode);
             let _ = vm.finish_pending_task(Some(0));
+        }
+    }
+
+    fn handle_prologue_dialog_input(&mut self, input: &QueuedInput) {
+        if !input_active(input) || !input.pressed || input.repeat {
+            return;
+        }
+        let Some(dialog) = self.prologue_dialog.as_mut() else {
+            return;
+        };
+        if input.kind == abi::INPUT_POINTER_BUTTON && input.button == abi::BUTTON_PRIMARY {
+            if let Some((x, y)) = self.interface.base_pointer(input)
+                && let Some(index) = dialog.hit(x, y)
+            {
+                dialog.activate(index);
+            }
+            return;
+        }
+        if is_key(input, "ArrowLeft") || is_key(input, "KeyA") {
+            dialog.select_previous();
+        } else if is_key(input, "ArrowRight") || is_key(input, "KeyD") {
+            dialog.select_next();
+        } else if is_confirm_input(input) {
+            dialog.activate_selected();
         }
     }
 
@@ -3785,6 +3965,10 @@ impl Pump {
                 self.open_system_menu();
                 continue;
             }
+            if self.prologue_dialog.is_some() {
+                self.handle_prologue_dialog_input(input);
+                continue;
+            }
             self.interface
                 .handle_input(self.vm.as_mut(), input, now_micros);
             if self.active_overlay().is_some() {
@@ -3803,7 +3987,8 @@ impl Pump {
                 _ => {}
             }
         }
-        if self.save_load.is_none()
+        if self.prologue_dialog.is_none()
+            && self.save_load.is_none()
             && self.gallery.is_none()
             && self.voice_collection.is_none()
             && self.music_player.is_none()
@@ -3849,6 +4034,8 @@ impl Pump {
                     {
                         vm.wait_scan_mut().active_tasks =
                             registry.active_ids().into_iter().collect();
+                        vm.wait_scan_mut().se_active =
+                            self.se_slots.iter().any(Option::is_some);
                     }
                     let result = self
                         .vm
@@ -3926,6 +4113,7 @@ impl Pump {
                 }
             }
             if let Some(vm) = self.vm.as_mut() {
+                let _ = vm.movie_mut().poll();
                 vm.scene_mut().sample(now_micros);
             }
         } else {
@@ -3935,7 +4123,10 @@ impl Pump {
         let (base_width, base_height) = (self.config.screen.base_width, self.config.screen.base_height);
         let rendered = match (self.vm.as_ref(), self.resources.as_deref()) {
             (Some(vm), Some(resources)) => {
-                let textures = IndexTextures { resources };
+                let textures = SceneTextures {
+                    resources,
+                    movie: vm.movie(),
+                };
                 canvas::render(vm.scene(), base_width, base_height, &textures)
             }
             _ => canvas::render(&self.scene, base_width, base_height, &NoTextures),
@@ -3949,6 +4140,25 @@ impl Pump {
         })?;
         self.render_stats = Some(stats);
         self.interface.render(&mut canvas);
+        if let Some(dialog) = self.prologue_dialog.as_ref()
+            && let Some(resources) = self.resources.as_deref()
+        {
+            let index = resources
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            dialog.draw(&mut canvas, &index, &self.config.language);
+        }
+        if let Some(state) = self.date_eye.as_mut()
+            && let Some(resources) = self.resources.as_deref()
+        {
+            let index = resources
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !state.draw(&mut canvas, &index, now_micros) {
+                self.date_eye = None;
+            }
+        }
+
         if let Some(state) = self.options.as_ref() {
             let layout = self.options_plan.layout(
                 &self.config,
@@ -4502,7 +4712,6 @@ impl Pump {
             || self.system_menu_plan.items.is_empty()
             || self.interface.backlog.open
             || self.interface.pending == PendingWait::Select
-            || !self.interface.window_visible
         {
             return false;
         }
@@ -5495,6 +5704,7 @@ impl Pump {
                             ImageRole::Base
                         },
                         canvas: class.canvas,
+                        anchor: resolved_image_anchor(index, image, class.canvas),
                         default_base: None,
                         base: class.base,
                         second_base: class.second_base,
@@ -6574,7 +6784,10 @@ impl Pump {
                 state.audio_attempted = true;
                 start_audio = true;
             }
-            if !state.movie_attempted && !in_boot_fade {
+            if !state.movie_attempted
+                && !in_boot_fade
+                && state.idle_ticks >= TITLE_ATTRACT_IDLE_TICKS
+            {
                 state.movie_attempted = true;
                 start_movie = true;
             }
@@ -6760,6 +6973,7 @@ impl Pump {
         let mut drawn_frame = false;
         let mut drawn_movie = false;
         let mut transition_label: Option<&'static str> = None;
+        let title_snow_enabled = self.native_variant_hint() == Some(NativeVariant::Md5);
         if let Some(frontend) = self.frontend.as_mut() {
             match frontend {
                 Frontend::Boot { player } => {
@@ -6807,14 +7021,19 @@ impl Pump {
                                     .saturating_sub(entered_us)
                                     .saturating_sub(base),
                             )
-                        } else if was_transition_in {
-                            if elapsed_us < transition_us {
+                        } else if was_transition_in && elapsed_us < transition_us {
+                            None
+                        } else {
+                            state.idle_ticks = state.idle_ticks.saturating_add(1);
+                            if state.idle_ticks <= TITLE_ATTRACT_IDLE_TICKS {
                                 None
                             } else {
-                                Some(elapsed_us.saturating_sub(transition_us))
+                                let elapsed = state
+                                    .animation_ticks
+                                    .saturating_mul(ticks_to_micros(1));
+                                state.animation_ticks = state.animation_ticks.saturating_add(1);
+                                Some(elapsed)
                             }
-                        } else {
-                            Some(elapsed_us)
                         };
                     let mut frame: Option<Arc<Image>> = None;
                     if let Some(animation_elapsed_us) = animation_elapsed_us {
@@ -6855,10 +7074,11 @@ impl Pump {
                         }
                     }
                     state.snow.advance_frame();
-                    let snow_image = self
-                        .ui
-                        .as_ref()
-                        .and_then(|pack| pack.snow.as_ref());
+                    let snow_image = if title_snow_enabled {
+                        self.ui.as_ref().and_then(|pack| pack.snow.as_ref())
+                    } else {
+                        None
+                    };
                     if let Some(title) = self.ui.as_ref().and_then(|pack| pack.title.as_ref()) {
                         ui::title::draw_title_animated_with_snow(
                             &mut canvas,
@@ -7004,6 +7224,7 @@ pub struct Session {
     leases: Arc<AtomicUsize>,
     directories: Option<Directories>,
     trace: Option<TraceSink>,
+    frame_clock: Option<Arc<FrameClock>>,
     pump: Mutex<Pump>,
 }
 
@@ -7026,6 +7247,18 @@ impl Session {
 
     /// Create a session that uses the requested audio device.
     pub fn with_audio_device(session_epoch: u64, device: AudioDevice) -> Self {
+        if std::env::var_os("SHINKI_LUCA_FRAME_CLOCK").is_some() {
+            let clock = Arc::new(FrameClock {
+                now_micros: AtomicU64::new(0),
+            });
+            let mut session = Self::build(
+                session_epoch,
+                Box::new(FrameClockSource(Arc::clone(&clock))),
+                device,
+            );
+            session.frame_clock = Some(clock);
+            return session;
+        }
         let clock = Box::new(MonotonicClock {
             origin: Instant::now(),
         });
@@ -7073,6 +7306,7 @@ impl Session {
             leases: Arc::new(AtomicUsize::new(0)),
             directories: None,
             trace: trace.clone(),
+            frame_clock: None,
             pump: Mutex::new(Pump::new(clock, audio, trace)),
         };
         if let Some(trace) = session.trace.as_ref() {
@@ -8125,6 +8359,9 @@ impl Session {
             return Err(cancelled());
         }
         self.check_identity(previous)?;
+        if let Some(clock) = self.frame_clock.as_ref() {
+            clock.tick();
+        }
         let mut pump = self.lock_pump();
         let now = pump.clock.now_micros();
         pump.advance(now)?;

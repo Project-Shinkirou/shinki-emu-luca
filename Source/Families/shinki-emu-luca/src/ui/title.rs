@@ -579,16 +579,14 @@ pub fn discover_with_names_layout(
     // placement fields and typography layers.
     let background = first(TitleRole::Background).and_then(|candidate| {
         let image = decode(candidate)?;
-        let scale_x = frame_width as f32 / image.width.max(1) as f32;
-        let scale_y = frame_height as f32 / image.height.max(1) as f32;
-        let scale = scale_x.max(scale_y);
-        let dest_w = (image.width as f32 * scale).round() as i32;
+        let scale = frame_width as f32 / image.width.max(1) as f32;
         let dest_h = (image.height as f32 * scale).round() as i32;
         Some(PlacedImage {
             image,
-            x: (frame_width as i32 - dest_w) / 2,
-            y: (frame_height as i32 - dest_h) / 2,
+            x: 0,
+            y: frame_height as i32 - dest_h,
             scale,
+            scale_y: scale,
         })
     });
     let design_scale = background
@@ -611,6 +609,7 @@ pub fn discover_with_names_layout(
                 + (frame_width as f32 * layout.title_logo_x_offset).round() as i32,
             y: (frame_height as f32 * layout.title_logo_top).round() as i32,
             scale: design_scale,
+            scale_y: design_scale,
             image: Arc::clone(image),
         }
     });
@@ -657,6 +656,7 @@ pub fn discover_with_names_layout(
                     x: center_x - width / 2,
                     y: center_y - height / 2,
                     scale: design_scale,
+                    scale_y: design_scale,
                     image,
                 })
             })
@@ -670,6 +670,7 @@ pub fn discover_with_names_layout(
             x: (frame_width as i32 - (image.width as f32 * scale).round() as i32) / 2,
             y: (frame_height as i32 - (image.height as f32 * scale).round() as i32) / 2,
             scale,
+            scale_y: scale,
             image,
         })
     });
@@ -722,15 +723,15 @@ pub fn discover_with_names_layout(
                         .then_with(|| left.0.rva.cmp(&right.0.rva))
                         .then_with(|| left.0.id.cmp(&right.0.id))
                 });
-                let base = ordered[0];
-                let highlight = ordered[ordered.len() - 1];
-                if base.1.width == highlight.1.width
-                    && base.1.height == highlight.1.height
-                    && (visible_luminance(&highlight.1) - visible_luminance(&base.1)).abs() > 0.5
+                let dark = ordered[0];
+                let light = ordered[ordered.len() - 1];
+                if dark.1.width == light.1.width
+                    && dark.1.height == light.1.height
+                    && (visible_luminance(&light.1) - visible_luminance(&dark.1)).abs() > 0.5
                 {
-                    (Some(base.clone()), Some(Arc::clone(&highlight.1)))
+                    (Some(light.clone()), Some(Arc::clone(&dark.1)))
                 } else {
-                    (Some(base.clone()), None)
+                    (Some(light.clone()), None)
                 }
             } else {
                 (menu_variants.first().cloned(), None)
@@ -775,6 +776,7 @@ pub fn discover_with_names_layout(
             x: 0,
             y: band_y,
             scale: design_scale,
+            scale_y: design_scale,
             image,
         })
     });
@@ -790,6 +792,7 @@ pub fn discover_with_names_layout(
                         x: (frame_width as i32 - width) / 2,
                         y: frame_height as i32 - height,
                         scale: design_scale,
+                        scale_y: design_scale,
                         image,
                     })
                 })
@@ -1200,31 +1203,40 @@ fn draw_image_additive(
     if image.pixels.len() < src_width * src_height * 4 {
         return;
     }
+    let mut x_samples = Vec::with_capacity(dest_width as usize);
+    for column in 0..dest_width {
+        x_samples.push(((u64::from(column) * src_width as u64) / u64::from(dest_width)) as usize);
+    }
+    let alpha_fixed = (alpha.clamp(0.0, 1.0) * 256.0).round() as u32;
+    let canvas_width = canvas.width as usize;
+    let canvas_height = canvas.height as usize;
+    let left = dest_x.max(0) as usize;
+    let right = (dest_x.saturating_add(dest_width as i32))
+        .min(canvas_width as i32)
+        .max(0) as usize;
+    if right <= left {
+        return;
+    }
     for row in 0..dest_height {
         let sy = ((u64::from(row) * src_height as u64) / u64::from(dest_height)) as usize;
         let ty = dest_y.saturating_add(row as i32);
-        if ty < 0 || ty >= canvas.height as i32 {
+        if ty < 0 || ty >= canvas_height as i32 {
             continue;
         }
-        for column in 0..dest_width {
-            let sx = ((u64::from(column) * src_width as u64) / u64::from(dest_width)) as usize;
-            let tx = dest_x.saturating_add(column as i32);
-            if tx < 0 || tx >= canvas.width as i32 {
+        let src_row = sy * src_width * 4;
+        let dst_row = ty as usize * canvas_width * 4;
+        for tx in left..right {
+            let sx = x_samples[(tx as i32 - dest_x) as usize];
+            let at = src_row + sx * 4;
+            let source_alpha = (u32::from(image.pixels[at + 3]) * alpha_fixed + 128) >> 8;
+            if source_alpha == 0 {
                 continue;
             }
-            let at = (sy * src_width + sx) * 4;
-            let source_alpha = f32::from(image.pixels[at + 3]) / 255.0 * alpha;
-            if source_alpha <= 0.0 {
-                continue;
-            }
-            let index = ((ty as u32 * canvas.width + tx as u32) * 4) as usize;
-            if index + 3 >= canvas.pixels.len() {
-                continue;
-            }
+            let index = dst_row + tx * 4;
             for channel in 0..3 {
-                let add = f32::from(image.pixels[at + channel]) * source_alpha;
-                let current = f32::from(canvas.pixels[index + channel]);
-                canvas.pixels[index + channel] = (current + add).round().clamp(0.0, 255.0) as u8;
+                let add = (u32::from(image.pixels[at + channel]) * source_alpha * 257 + 32_768) >> 16;
+                let current = u32::from(canvas.pixels[index + channel]);
+                canvas.pixels[index + channel] = (current + add).min(255) as u8;
             }
         }
     }
@@ -1262,7 +1274,7 @@ pub fn draw_title_animated_with_snow(
 
     fn paint_placed(canvas: &mut Canvas, placed: &PlacedImage, alpha: f32) {
         let width = (placed.image.width as f32 * placed.scale).round().max(1.0) as u32;
-        let height = (placed.image.height as f32 * placed.scale).round().max(1.0) as u32;
+        let height = (placed.image.height as f32 * placed.scale_y).round().max(1.0) as u32;
         draw_image(
             canvas,
             &placed.image,
@@ -1279,7 +1291,7 @@ pub fn draw_title_animated_with_snow(
     }
     if let Some(background) = &title.background {
         let width = (background.image.width as f32 * background.scale).round() as u32;
-        let height = (background.image.height as f32 * background.scale).round() as u32;
+        let height = (background.image.height as f32 * background.scale_y).round() as u32;
         draw_image(
             canvas,
             &background.image,
@@ -1418,6 +1430,25 @@ pub fn draw_title_animated_with_snow(
                         1.0,
                     );
                 }
+            } else if selected
+                && let Some(highlight) = &title.menu_selected
+                && highlight.width == menu.image.width
+                && highlight.height == menu.image.height
+            {
+                draw_image(
+                    canvas,
+                    highlight,
+                    item.normal.x,
+                    item.normal.y,
+                    item.normal.width,
+                    item.normal.height,
+                    item.normal_dest.x,
+                    item.normal_dest.y,
+                    item.normal_dest.width,
+                    item.normal_dest.height,
+                    1.0,
+                );
+                continue;
             }
             draw_image(
                 canvas,
@@ -1446,43 +1477,62 @@ pub fn draw_title_animated_with_snow(
                 [255, 255, 255, 38],
             );
         }
-        if let Some(arrow) = &title.arrow
-            && let Some(item) = title.items.get(selection)
-        {
+        if let Some(arrow) = &title.arrow {
             let cell_w = (arrow.image.width / 2).max(1);
             let cell_h = (arrow.image.height / 2).max(1);
             let width = (cell_w as f32 * arrow.scale).round().max(1.0) as u32;
             let height = (cell_h as f32 * arrow.scale).round().max(1.0) as u32;
-            let gap = (width as i32 / 3).max(4);
-            let y = item.y + (item.height - height as i32) / 2;
-            let left_x = (item.x - gap - width as i32).max(0);
-            let right_x = (item.x + item.width + gap).min(canvas.width as i32 - width as i32);
-            draw_image(
-                canvas,
-                &arrow.image,
-                0,
-                cell_h,
-                cell_w,
-                cell_h,
-                left_x,
-                y,
-                width,
-                height,
-                1.0,
-            );
-            draw_image(
-                canvas,
-                &arrow.image,
-                cell_w,
-                cell_h,
-                cell_w,
-                cell_h,
-                right_x,
-                y,
-                width,
-                height,
-                1.0,
-            );
+            let horizontal = menu
+                .items
+                .first()
+                .is_some_and(|first| menu.items.iter().all(|item| item.normal_dest.y == first.normal_dest.y));
+            if horizontal {
+                draw_image(
+                    canvas,
+                    &arrow.image,
+                    cell_w,
+                    0,
+                    cell_w,
+                    cell_h,
+                    (1753.0 * title.design_scale).round() as i32,
+                    (330.0 * title.design_scale).round() as i32,
+                    width,
+                    height,
+                    1.0,
+                );
+            } else if let Some(item) = title.items.get(selection) {
+                let gap = (width as i32 / 3).max(4);
+                let y = item.y + (item.height - height as i32) / 2;
+                let left_x = (item.x - gap - width as i32).max(0);
+                let right_x =
+                    (item.x + item.width + gap).min(canvas.width as i32 - width as i32);
+                draw_image(
+                    canvas,
+                    &arrow.image,
+                    0,
+                    cell_h,
+                    cell_w,
+                    cell_h,
+                    left_x,
+                    y,
+                    width,
+                    height,
+                    1.0,
+                );
+                draw_image(
+                    canvas,
+                    &arrow.image,
+                    cell_w,
+                    cell_h,
+                    cell_w,
+                    cell_h,
+                    right_x,
+                    y,
+                    width,
+                    height,
+                    1.0,
+                );
+            }
         }
     }
     for placed in &title.copyright {

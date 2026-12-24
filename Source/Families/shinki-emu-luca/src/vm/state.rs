@@ -116,6 +116,7 @@ pub struct WaitScanState {
     pub close_window_consumed: usize,
     pub bgm_consumed: usize,
     pub se_consumed: usize,
+    pub se_active: bool,
     pub queue_advances: usize,
     /// `+0x1528`/`+0x2774`: the recorded scan is entered only while this
     /// guard is non-zero. Stored as a boolean, defaulting to true.
@@ -158,6 +159,7 @@ impl Default for WaitScanState {
             close_window_consumed: 0,
             bgm_consumed: 0,
             se_consumed: 0,
+            se_active: false,
             queue_advances: 0,
             scan_ready: true,
             wait_count_enabled: true,
@@ -467,17 +469,23 @@ pub fn scan_wait_frame(
             }
             Some(Sem::SeWait) => {
                 report.local_wait = true;
-                state.block();
+                if state.se_active {
+                    state.block();
+                }
                 report.barrier = Some(WaitScanBarrier::SeWait);
             }
             Some(Sem::SeWaitCount) => {
                 report.local_wait = true;
-                state.block();
+                if state.se_active {
+                    state.block();
+                }
                 report.barrier = Some(WaitScanBarrier::SeWaitCount);
             }
             Some(Sem::SeWaitFade) => {
                 report.local_wait = true;
-                state.block();
+                if state.se_active {
+                    state.block();
+                }
                 report.barrier = Some(WaitScanBarrier::SeWaitFade);
             }
             Some(Sem::Bgm) => {
@@ -1393,15 +1401,20 @@ impl State {
         let Some((value, rest)) = split_word(rest) else {
             return Err(LucaError::Invalid("EQUN carries no value word".to_string()));
         };
-        let Some((offset, rest)) = split_word(rest) else {
-            return Err(LucaError::Invalid("EQUN carries no offset word".to_string()));
+        let (offset, rest) = if rest.is_empty() {
+            (0i32, rest)
+        } else {
+            let Some((offset, rest)) = split_word(rest) else {
+                return Err(LucaError::Invalid("EQUN carries a partial offset".to_string()));
+            };
+            (i32::from(offset.cast_signed()), rest)
         };
         if !rest.is_empty() {
             return Ok(Applied::Unrecorded(
                 "EQUN carries bytes after the offset word",
             ));
         }
-        let Some(destination) = base.checked_add(i32::from(offset.cast_signed())) else {
+        let Some(destination) = base.checked_add(offset) else {
             return Err(LucaError::Invalid(
                 "EQUN destination leaves the 32-bit range".to_string(),
             ));

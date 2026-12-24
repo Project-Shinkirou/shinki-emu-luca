@@ -97,6 +97,10 @@ pub enum ImageRole {
 pub struct ImageInfo {
     pub role: ImageRole,
     pub canvas: Option<[u16; 4]>,
+    /// Anchor offset from the image placement header when its dimensions
+    /// match the decoded image; `None` means keep the layer's previous
+    /// anchor (or fall back to `Image::anchor` on first load).
+    pub anchor: Option<[i32; 2]>,
     pub default_base: Option<u16>,
     pub base: Option<u16>,
     pub second_base: Option<u16>,
@@ -110,6 +114,7 @@ impl ImageInfo {
         Self {
             role,
             canvas: None,
+            anchor: None,
             default_base: None,
             base: None,
             second_base: None,
@@ -126,6 +131,7 @@ impl ImageInfo {
                 ImageRole::Base
             },
             canvas: None,
+            anchor: None,
             default_base: None,
             base,
             second_base,
@@ -379,6 +385,9 @@ fn set_loaded_image(
     allow_base_fill: bool,
 ) {
     let class = info(image);
+    if class.anchor.is_some() {
+        layer.image_anchor = class.anchor;
+    }
     if let Some(count) = class.layers {
         let mut images = Vec::with_capacity(8);
         match (class.base, class.second_base) {
@@ -742,7 +751,13 @@ fn apply_move(
         }
     };
     let from = scene.current_position(id);
-    let to = [x, y.unwrap_or(from[1])];
+    let to = [
+        if x == SENTINEL_COORD { from[0] } else { x },
+        match y {
+            Some(value) if value != SENTINEL_COORD => value,
+            _ => from[1],
+        },
+    ];
     let open_channel = MOVE_SUBTWEEN_CHANNELS.contains(&channel);
     if scene.is_backdrop(id) {
         // Backdrop slots store positions only; sub-tween channel semantics

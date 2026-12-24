@@ -16,12 +16,14 @@ use crate::scene::canvas::Canvas;
 use crate::text::render::FontFace;
 
 pub mod backlog;
+pub mod date_eye_catch;
 pub mod boot_logo;
 pub mod gallery;
 pub mod hud;
 pub mod input;
 pub mod message_win;
 pub mod options;
+pub mod prologue_dialog;
 pub mod save_load;
 pub mod snow;
 pub mod voice_music;
@@ -43,6 +45,8 @@ pub use hud::{
 pub use message_win::{
     MessageWindowDiagnostics, MessageWindowLayout, MessageWindowPlan, WindowRect,
 };
+pub use date_eye_catch::DateEyeCatchState;
+pub use prologue_dialog::PrologueDialogState;
 pub use options::{
     OptionsAction, OptionsControlKind, OptionsDiagnostics, OptionsLayout, OptionsOutcome,
     OptionsPageKind, OptionsPlan, OptionsRect, OptionsSetting, OptionsState,
@@ -77,6 +81,7 @@ pub struct PlacedImage {
     pub x: i32,
     pub y: i32,
     pub scale: f32,
+    pub scale_y: f32,
 }
 
 /// Source rectangle inside an atlas or sprite sheet.
@@ -364,14 +369,34 @@ pub fn blend_pixel(canvas: &mut Canvas, x: i32, y: i32, source: [u8; 4], alpha: 
     canvas.blend_pixel(x, y, [source[0], source[1], source[2], scaled]);
 }
 
-fn sample(image: &Image, x: usize, y: usize) -> [u8; 4] {
-    let at = (y * image.width as usize + x) * 4;
-    [
-        image.pixels[at],
-        image.pixels[at + 1],
-        image.pixels[at + 2],
-        image.pixels[at + 3],
-    ]
+fn blend_pixel_over(destination: &mut [u8], pixel: &[u8], alpha: f32) {
+    if pixel[3] == 0 || alpha <= 0.0 {
+        return;
+    }
+    if pixel[3] == 255 && alpha >= 0.999 {
+        destination.copy_from_slice(&pixel[..4]);
+        return;
+    }
+    let scaled_alpha = (f32::from(pixel[3]) * alpha).round().clamp(0.0, 255.0) as u8;
+    if scaled_alpha == 0 {
+        return;
+    }
+    let source_alpha = f32::from(scaled_alpha) / 255.0;
+    let destination_alpha = f32::from(destination[3]) / 255.0;
+    let out_alpha = source_alpha + destination_alpha * (1.0 - source_alpha);
+    if out_alpha <= 0.0 {
+        destination.fill(0);
+        return;
+    }
+    for channel in 0..3 {
+        let source_value = f32::from(pixel[channel]) / 255.0;
+        let destination_value = f32::from(destination[channel]) / 255.0;
+        let out = (source_value * source_alpha
+            + destination_value * destination_alpha * (1.0 - source_alpha))
+            / out_alpha;
+        destination[channel] = (out.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    }
+    destination[3] = (out_alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
 }
 
 /// Blit an image scaled to a destination rectangle.
@@ -397,26 +422,123 @@ pub fn draw_image(
     if src_width == 0 || src_height == 0 || dest_width == 0 || dest_height == 0 {
         return;
     }
+    if alpha >= 0.999
+        && src_width == dest_width
+        && src_height == dest_height
+        && src_x.saturating_add(src_width) <= image.width
+        && src_y.saturating_add(src_height) <= image.height
+    {
+        let src_stride = width * 4;
+        let dst_stride = canvas.width as usize * 4;
+        for row in 0..dest_height {
+            let ty = dest_y + row as i32;
+            if ty < 0 || ty >= canvas.height as i32 {
+                continue;
+            }
+            let sy = (src_y + row) as usize;
+            let src_start = sy * src_stride + src_x as usize * 4;
+            let src_end = src_start + src_width as usize * 4;
+            let Some(src_row) = image.pixels.get(src_start..src_end) else {
+                continue;
+            };
+            let dst_start = ty as usize * dst_stride;
+            let dest_x0 = dest_x.max(0) as usize;
+            let dest_x1 = (dest_x + dest_width as i32).min(canvas.width as i32).max(0) as usize;
+            if dest_x1 <= dest_x0 {
+                continue;
+            }
+            let opaque = src_row.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255);
+            let start_column = dest_x0 as i32 - dest_x;
+            let start = start_column as usize * 4;
+            let length = (dest_x1 - dest_x0) * 4;
+            if opaque {
+                let dst_start = dst_start + dest_x0 * 4;
+                if let Some(dst_row) =
+                    canvas.pixels.get_mut(dst_start..dst_start + length)
+                {
+                    dst_row.copy_from_slice(&src_row[start..start + length]);
+                }
+            } else {
+                let destination_start = dst_start + dest_x0 * 4;
+                let destination_row =
+                    &mut canvas.pixels[destination_start..destination_start + length];
+                for column in dest_x0..dest_x1 {
+                    let column_index = column - dest_x0;
+                    let source_at = start + column_index * 4;
+                    let destination_at = column_index * 4;
+                    blend_pixel_over(
+                        &mut destination_row[destination_at..destination_at + 4],
+                        &src_row[source_at..source_at + 4],
+                        1.0,
+                    );
+                }
+            }
+        }
+        return;
+    }
+    if alpha <= 0.0 {
+        return;
+    }
+    let identity_x = src_x == 0 && src_width == dest_width;
+    let source_offsets: Vec<usize> = (0..dest_width)
+        .map(|column| {
+            let sx = src_x
+                + ((u64::from(column) * u64::from(src_width)) / u64::from(dest_width)) as u32;
+            if sx < image.width {
+                sx as usize * 4
+            } else {
+                usize::MAX
+            }
+        })
+        .collect();
+    let column_start = (-dest_x).max(0).min(dest_width as i32) as usize;
+    let column_end = ((canvas.width as i32 - dest_x).max(0).min(dest_width as i32)) as usize;
+    if column_start >= column_end {
+        return;
+    }
+    let canvas_width = canvas.width as usize;
+    let canvas_height = canvas.height as usize;
+    let src_stride = width * 4;
     for row in 0..dest_height {
         let sy = src_y + ((u64::from(row) * u64::from(src_height)) / u64::from(dest_height)) as u32;
         if sy as usize >= height {
             continue;
         }
         let ty = dest_y + row as i32;
-        if ty < 0 || ty >= canvas.height as i32 {
+        if ty < 0 || ty >= canvas_height as i32 {
             continue;
         }
-        for column in 0..dest_width {
-            let sx = src_x
-                + ((u64::from(column) * u64::from(src_width)) / u64::from(dest_width)) as u32;
-            if sx as usize >= width {
+        let source_row = sy as usize * src_stride;
+        let destination_row = ty as usize * canvas_width * 4;
+        if identity_x && alpha >= 0.999 && column_start == 0 && column_end == dest_width as usize {
+            let row_bytes = src_stride;
+            let source_slice = &image.pixels[source_row..source_row + row_bytes];
+            if source_slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 255)
+            {
+                canvas.pixels[destination_row..destination_row + row_bytes]
+                    .copy_from_slice(source_slice);
                 continue;
             }
-            let tx = dest_x + column as i32;
-            if tx < 0 || tx >= canvas.width as i32 {
+        }
+        for (column, &source_offset) in source_offsets
+            .iter()
+            .enumerate()
+            .take(column_end)
+            .skip(column_start)
+        {
+            if source_offset == usize::MAX {
                 continue;
             }
-            blend_pixel(canvas, tx, ty, sample(image, sx as usize, sy as usize), alpha);
+            let source = source_row + source_offset;
+            let pixel = &image.pixels[source..source + 4];
+            let tx = (dest_x + column as i32) as usize;
+            let destination = destination_row + tx * 4;
+            let destination_pixel = &mut canvas.pixels[destination..destination + 4];
+            blend_pixel_over(destination_pixel, pixel, alpha);
         }
     }
 }
@@ -458,3 +580,26 @@ pub fn draw_boot_logo(
 
 
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cz::Image;
+
+    #[test]
+    fn nonopaque_unscaled_blit_honours_destination_x() {
+        let mut canvas = Canvas::new(8, 4).expect("canvas");
+        let image = Image {
+            width: 1,
+            height: 1,
+            pixels: vec![255, 0, 0, 128],
+            anchor: [0, 0],
+            canvas: None,
+        };
+        draw_image(&mut canvas, &image, 0, 0, 1, 1, 5, 1, 1, 1, 1.0);
+        assert_eq!(canvas.pixels[0..4], [0, 0, 0, 0]);
+        let at = (8 + 5) * 4;
+        assert!(canvas.pixels[at + 3] > 0);
+        assert_eq!(canvas.pixels[at..at + 3], [255, 0, 0]);
+    }
+}

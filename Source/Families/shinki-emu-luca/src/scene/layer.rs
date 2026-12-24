@@ -90,6 +90,10 @@ pub struct Layer {
     pub priority: u16,
     /// Base image reference word from `IMAGELOAD` or a full-body `IMAGEUPDATE`.
     pub image: Option<u16>,
+    /// Anchor offset retained from the last image that carried a placement
+    /// header, so a later headerless frame keeps the same canvas anchor.
+    #[serde(default)]
+    pub image_anchor: Option<[i32; 2]>,
     /// Expression/overlay image drawn over the base image (face patches and
     /// other partial-canvas parts).
     #[serde(default)]
@@ -216,6 +220,7 @@ impl Layer {
             visible: true,
             priority: 0,
             image: None,
+            image_anchor: None,
             update_image: None,
             sub_images: Vec::new(),
             image_tag: None,
