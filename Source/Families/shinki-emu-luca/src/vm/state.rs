@@ -527,7 +527,7 @@ pub fn scan_wait_frame(
             Some(Sem::ImageLoad) => {
                 let operand = body.first().copied();
                 report.image_operand = operand;
-                if operand == Some(profile.imagedload_skip_word()) {
+                if operand.is_some() && operand == profile.imagedload_skip_word() {
                     stop = false;
                 } else {
                     if draw_gate {
@@ -546,7 +546,7 @@ pub fn scan_wait_frame(
             Some(Sem::ImageUpdate) => {
                 let operand = body.first().copied();
                 report.image_operand = operand;
-                if operand == Some(profile.imagedload_skip_word()) {
+                if operand.is_some() && operand == profile.imagedload_skip_word() {
                     stop = false;
                 } else {
                     if draw_gate {
@@ -583,8 +583,10 @@ pub fn scan_wait_frame(
                 stop = false;
             }
             _ => {
-                let (low, high) = profile.wait_scan_low_range();
-                if (low..=high).contains(&instruction.opcode) {
+                if profile
+                    .wait_scan_low_range()
+                    .is_some_and(|(low, high)| (low..=high).contains(&instruction.opcode))
+                {
                     report.local_wait = true;
                     state.block_from_advance();
                     report.barrier = Some(WaitScanBarrier::LocalWait);
@@ -2516,6 +2518,12 @@ mod tests {
         names[44] = "LOG_PAUSE".to_owned();
         names[51] = "FFSTOP".to_owned();
         ScriptProfile::from_names(&names, crate::script::profile::ScriptLayout::MULTILINGUAL)
+            .with_behavior(crate::script::profile::ScriptBehavior {
+                imagedload_skip: Some(8),
+                wait_scan_low: Some((0x34, 0x6a)),
+                wait_scan_extra_transparent: Vec::new(),
+                extended_operands: true,
+            })
     }
 
     #[test]
@@ -2639,8 +2647,19 @@ mod tests {
             Instr::new(opcode_named("IMAGELOAD"), 0, vec![7]),
             Instr::new(opcode_named("LOG_END"), 0, Vec::new()),
         ]);
-        let mut first = WaitScanState::default();
-        let report = scan_wait_frame(&instructions, 0, &ScriptProfile::default(), &mut first);
+        let no_skip = ScriptProfile::default();
+        let mut generic = WaitScanState::default();
+        let report = scan_wait_frame(&instructions, 0, &no_skip, &mut generic);
+        assert_eq!(report.scanned, 1);
+        assert_eq!(report.barrier, Some(WaitScanBarrier::ImageLoad));
+        assert!(report.local_wait);
+
+        let first = ScriptProfile::default().with_behavior(crate::script::profile::ScriptBehavior {
+            imagedload_skip: Some(7),
+            ..Default::default()
+        });
+        let mut first_state = WaitScanState::default();
+        let report = scan_wait_frame(&instructions, 0, &first, &mut first_state);
         assert_eq!(report.scanned, 2);
         assert_eq!(report.barrier, Some(WaitScanBarrier::LogEnd));
 
@@ -2706,7 +2725,10 @@ mod tests {
 
     #[test]
     fn wait_scan_draw_wipe_pair_and_close_window() {
-        let profile = ScriptProfile::default();
+        let profile = ScriptProfile::default().with_behavior(crate::script::profile::ScriptBehavior {
+            wait_scan_low: Some((0x35, 0x6a)),
+            ..Default::default()
+        });
         let paired = decode(&[
             Instr::new(opcode_named("DRAW"), 0, Vec::new()),
             Instr::new(opcode_named("WIPE"), 0, Vec::new()),

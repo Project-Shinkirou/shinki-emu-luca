@@ -17,9 +17,6 @@ use serde::Deserialize;
 
 use crate::error::LucaError;
 use crate::exe::EngineProfile;
-use crate::exe::profile::{
-    IMAGELOAD_SKIP_A, IMAGELOAD_SKIP_B, WIPE_DURATIONS_A, WIPE_STYLES_A,
-};
 use crate::script::opcode::{self, Sem, Table};
 
 /// Environment variable naming an external profile JSON file.
@@ -61,18 +58,22 @@ impl Default for ScriptLayout {
     }
 }
 
+/// Optional wait-scan exceptions carried by an executable-keyed profile.
+/// An absent field means no exception is applied.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScriptBehavior {
+    pub imagedload_skip: Option<u8>,
+    pub wait_scan_low: Option<(u8, u8)>,
+    pub wait_scan_extra_transparent: Vec<u8>,
+    pub extended_operands: bool,
+}
+
 /// Engine table plus operand layout used by every script decoder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptProfile {
     table: Table,
     layout: ScriptLayout,
-}
-
-/// Observed `WIPE` operand words for a recorded engine variant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WipeObservations {
-    pub styles: &'static [u16],
-    pub durations: &'static [u16],
+    behavior: ScriptBehavior,
 }
 
 impl Default for ScriptProfile {
@@ -80,20 +81,51 @@ impl Default for ScriptProfile {
         Self {
             table: Table::default(),
             layout: ScriptLayout::MULTILINGUAL,
+            behavior: ScriptBehavior::default(),
         }
     }
 }
 
 impl ScriptProfile {
     pub fn new(table: Table, layout: ScriptLayout) -> Self {
-        Self { table, layout }
+        Self {
+            table,
+            layout,
+            behavior: ScriptBehavior::default(),
+        }
     }
 
     pub fn from_names(names: &[String], layout: ScriptLayout) -> Self {
         Self {
             table: Table::from_names(names),
             layout,
+            behavior: ScriptBehavior::default(),
         }
+    }
+
+    pub fn with_behavior(mut self, behavior: ScriptBehavior) -> Self {
+        self.behavior = behavior;
+        self
+    }
+
+    pub fn set_behavior(&mut self, behavior: ScriptBehavior) {
+        self.behavior = behavior;
+    }
+
+    pub fn behavior(&self) -> &ScriptBehavior {
+        &self.behavior
+    }
+
+    pub fn imagedload_skip_word(&self) -> Option<u8> {
+        self.behavior.imagedload_skip
+    }
+
+    pub fn wait_scan_low_range(&self) -> Option<(u8, u8)> {
+        self.behavior.wait_scan_low
+    }
+
+    pub fn wait_scan_extra_transparent(&self) -> &[u8] {
+        &self.behavior.wait_scan_extra_transparent
     }
 
     pub fn table(&self) -> &Table {
@@ -104,59 +136,10 @@ impl ScriptProfile {
         self.layout
     }
 
-    /// Whether the active mnemonic table is the second recorded variant
-    /// (B table: `LOG_PAUSE` at 44 and `FFSTOP` at 51 instead of A's
-    /// `LOG_BREAK` and `COUNTER_WAIT`).
+    /// Whether the executable keyed profile selects the extended operand
+    /// layout for the active instruction table.
     pub fn is_second_recorded_variant(&self) -> bool {
-        self.table.name(44) == Some("LOG_PAUSE")
-            || self.table.name(51) == Some("FFSTOP")
-    }
-
-    /// First `IMAGELOAD`/`IMAGEUPDATE` operand byte that lets the recorded
-    /// wait scan skip the instruction without waiting (A=7, B=8).
-    pub fn imagedload_skip_word(&self) -> u8 {
-        if self.is_second_recorded_variant() {
-            IMAGELOAD_SKIP_B
-        } else {
-            IMAGELOAD_SKIP_A
-        }
-    }
-
-    /// Recorded opcode range whose remaining scene instructions set the wait
-    /// scan's local wait: A `0x35..=0x6a`, B `0x34..=0x6a`.
-    pub fn wait_scan_low_range(&self) -> (u8, u8) {
-        if self.is_second_recorded_variant() {
-            (0x34, 0x6a)
-        } else {
-            (0x35, 0x6a)
-        }
-    }
-
-    /// Extra opcodes the first recorded variant skips transparently during
-    /// wait scanning (A `0x40` and `0x41`; B has none).
-    pub fn wait_scan_extra_transparent(&self) -> &'static [u8] {
-        if self.is_second_recorded_variant() {
-            &[]
-        } else {
-            &[0x40, 0x41]
-        }
-    }
-
-    /// Observed `WIPE` style/duration words for this profile.
-    ///
-    /// Only the first recorded reference work has a complete observed set;
-    /// `None` means the scenario has no recorded set and must not inherit the
-    /// first work's constants. A `[open]` note is tracked for the second
-    /// variant's complete set.
-    pub fn wipe_observations(&self) -> Option<WipeObservations> {
-        if self.is_second_recorded_variant() {
-            None
-        } else {
-            Some(WipeObservations {
-                styles: &WIPE_STYLES_A,
-                durations: &WIPE_DURATIONS_A,
-            })
-        }
+        self.behavior.extended_operands
     }
 
     /// Semantic slot of an opcode under the active engine table.
@@ -177,6 +160,14 @@ impl ScriptProfile {
             opcodes: Vec<String>,
             #[serde(default)]
             text_slots: Option<u8>,
+            #[serde(default)]
+            imagedload_skip: Option<u8>,
+            #[serde(default)]
+            wait_scan_low: Option<[u8; 2]>,
+            #[serde(default)]
+            wait_scan_extra_transparent: Option<Vec<u8>>,
+            #[serde(default)]
+            extended_operands: Option<bool>,
         }
 
         let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
@@ -197,7 +188,22 @@ impl ScriptProfile {
             Some(slots) => ScriptLayout::new(slots)?,
             None => ScriptLayout::MULTILINGUAL,
         };
-        Ok(Self::from_names(&file.opcodes, layout))
+        let wait_scan_low = match file.wait_scan_low {
+            Some([low, high]) if low > high => {
+                return Err(LucaError::Invalid(
+                    "profile wait_scan_low must be low <= high".to_owned(),
+                ));
+            }
+            Some([low, high]) => Some((low, high)),
+            None => None,
+        };
+        let behavior = ScriptBehavior {
+            imagedload_skip: file.imagedload_skip,
+            wait_scan_low,
+            wait_scan_extra_transparent: file.wait_scan_extra_transparent.unwrap_or_default(),
+            extended_operands: file.extended_operands.unwrap_or(false),
+        };
+        Ok(Self::from_names(&file.opcodes, layout).with_behavior(behavior))
     }
 
     /// Profile named by [`PROFILE_ENV`] when the variable is set.
@@ -214,8 +220,8 @@ impl ScriptProfile {
     }
 
     /// Profile built from the executable's own mnemonic table and the given
-    /// operand layout. Falls back to the recorded default table when the
-    /// executable carries no table.
+    /// operand layout. An executable without a table leaves the profile
+    /// empty rather than assuming another build's instruction set.
     pub fn from_engine_profile(profile: &EngineProfile, layout: ScriptLayout) -> Self {
         match profile.opcode_table() {
             Some(table) => Self::new(table, layout),
@@ -273,41 +279,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn wait_scan_profile_constants_follow_the_mnemonic_table() {
-        let first = ScriptProfile::default();
-        assert_eq!(first.imagedload_skip_word(), IMAGELOAD_SKIP_A);
-        assert_eq!(first.imagedload_skip_word(), 7);
-        assert_eq!(first.wait_scan_low_range(), (0x35, 0x6a));
-        assert_eq!(first.wait_scan_extra_transparent(), &[0x40, 0x41]);
-
-        let mut names: Vec<String> = opcode::DEFAULT
-            .iter()
-            .map(|entry| entry.name.to_owned())
-            .collect();
-        names[44] = "LOG_PAUSE".to_owned();
-        names[51] = "FFSTOP".to_owned();
-        let second = ScriptProfile::from_names(&names, ScriptLayout::MULTILINGUAL);
-        assert_eq!(second.imagedload_skip_word(), IMAGELOAD_SKIP_B);
-        assert_eq!(second.imagedload_skip_word(), 8);
-        assert_eq!(second.wait_scan_low_range(), (0x34, 0x6a));
-        assert!(second.wait_scan_extra_transparent().is_empty());
-    }
-
-    #[test]
-    fn wipe_observed_sets_remain_first_variant_only() {
-        let first = ScriptProfile::default();
-        let observed = first.wipe_observations().expect("A observed set");
-        assert_eq!(observed.styles, &WIPE_STYLES_A);
-        assert_eq!(observed.durations, &WIPE_DURATIONS_A);
-
-        let mut names: Vec<String> = opcode::DEFAULT
-            .iter()
-            .map(|entry| entry.name.to_owned())
-            .collect();
-        names[44] = "LOG_PAUSE".to_owned();
-        names[51] = "FFSTOP".to_owned();
-        let second = ScriptProfile::from_names(&names, ScriptLayout::MULTILINGUAL);
-        assert!(second.wipe_observations().is_none());
-    }
 }

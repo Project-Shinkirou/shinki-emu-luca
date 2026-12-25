@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use crate::audio::{self, Track};
 use crate::cz::cache::{CacheStats, DEFAULT_CAPACITY_BYTES, ImageCache, ImageKey};
@@ -42,11 +42,37 @@ use crate::pak::format::looks_like_script;
 /// game directory.
 const MAX_DEPTH: usize = 4;
 
-/// Locale patch pack directory kept beside the base `files` tree.
-pub(crate) const LOCALE_PATCH_DIR: &str = "CHSPAK";
+fn runtime_resource_component(
+    from_model: impl Fn(&crate::profile_model::RuntimeModel) -> Option<&str>,
+    fallback: &str,
+) -> String {
+    crate::profile_model::BehaviorProfile::from_env()
+        .ok()
+        .flatten()
+        .and_then(|profile| profile.runtime_model)
+        .and_then(|model| from_model(&model).map(str::to_owned))
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// Locale patch pack directory kept beside the base resource tree.
+pub(crate) fn locale_patch_dir() -> &'static str {
+    static VALUE: LazyLock<String> = LazyLock::new(|| {
+        runtime_resource_component(|model| model.locale_patch_subdir(), "CHSPAK")
+    });
+    VALUE.as_str()
+}
+
+/// Default resource subdirectory below the game root, when present.
+pub(crate) fn default_resource_subdir() -> &'static str {
+    static VALUE: LazyLock<String> = LazyLock::new(|| {
+        runtime_resource_component(|model| model.default_resource_subdir(), "files")
+    });
+    VALUE.as_str()
+}
 
 /// Whether `path` is a package under the locale patch directory.
 pub(crate) fn is_locale_patch_path(root: &Path, path: &Path) -> bool {
+    let patch = locale_patch_dir();
     path.strip_prefix(root)
         .ok()
         .and_then(|relative| relative.components().next())
@@ -54,7 +80,7 @@ pub(crate) fn is_locale_patch_path(root: &Path, path: &Path) -> bool {
             component
                 .as_os_str()
                 .to_string_lossy()
-                .eq_ignore_ascii_case(LOCALE_PATCH_DIR)
+                .eq_ignore_ascii_case(patch)
         })
 }
 

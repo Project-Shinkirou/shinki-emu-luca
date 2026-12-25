@@ -20,6 +20,7 @@ pub mod oracle;
 pub mod pak;
 pub mod param;
 pub mod profile;
+pub mod profile_model;
 pub mod save;
 pub mod scene;
 pub mod script;
@@ -200,6 +201,20 @@ mod tests {
             ["TITLE", "BAR", "ALPHA"].join("_"),
             ["DEFAULT", "ANIMATION", "TICKS"].join("_"),
             ["DEFAULT", "TRANSITION", "TICKS"].join("_"),
+            ["B", "BG006A"].join("_"),
+            ["__sys", "day", "filter02"].join("_"),
+            ["072", "9"].join(""),
+            ["251", "08"].join(""),
+            ["250", "01"].join(""),
+            ["251", "11"].join(""),
+            ["252", "14"].join(""),
+            ["252", "26"].join(""),
+            ["252", "27"].join(""),
+            ["120", "02"].join(""),
+            ["Summer", " ", "Pockets"].join(""),
+            ["S", "P", "R", "B"].join(""),
+            ["恋", "狱"].join(""),
+            ["月", "狂", "病"].join(""),
         ];
 
         let mut scanned = 0usize;

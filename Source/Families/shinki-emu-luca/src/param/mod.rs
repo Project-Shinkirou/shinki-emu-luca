@@ -768,9 +768,15 @@ pub fn scan_system_files(root: &Path) -> Result<SystemScan, LucaError> {
             root.display()
         )));
     }
+    let configured_names: Vec<String> = crate::profile_model::BehaviorProfile::from_env()
+        .ok()
+        .flatten()
+        .and_then(|profile| profile.runtime_model)
+        .map(|model| model.config_file_names().to_vec())
+        .unwrap_or_default();
     let mut scan = SystemScan::default();
     let mut budget = SYSTEM_SCAN_BUDGET;
-    scan_system_dir(root, "", 0, &mut budget, &mut scan)?;
+    scan_system_dir(root, "", 0, &mut budget, &mut scan, &configured_names)?;
     scan.files.sort_by(|left, right| left.relative.cmp(&right.relative));
     scan.skipped.sort();
     Ok(scan)
@@ -782,6 +788,7 @@ fn scan_system_dir(
     depth: usize,
     budget: &mut usize,
     scan: &mut SystemScan,
+    configured_names: &[String],
 ) -> Result<(), LucaError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -822,12 +829,22 @@ fn scan_system_dir(
         };
         if is_dir {
             if depth < SYSTEM_SCAN_DEPTH {
-                scan_system_dir(&path, &relative, depth + 1, budget, scan)?;
+                scan_system_dir(
+                    &path,
+                    &relative,
+                    depth + 1,
+                    budget,
+                    scan,
+                    configured_names,
+                )?;
             }
             continue;
         }
         let lower = name.to_ascii_lowercase();
-        if !SYSTEM_FILE_NAMES.contains(&lower.as_str()) {
+        let configured = configured_names
+            .iter()
+            .any(|configured| configured.eq_ignore_ascii_case(&name));
+        if !SYSTEM_FILE_NAMES.contains(&lower.as_str()) && !configured {
             continue;
         }
         let size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);

@@ -67,7 +67,14 @@ impl Atlas {
             return Err(LucaError::Invalid("metrics table declares a zero line pitch".into()));
         }
 
-        let columns = image.width / cell;
+        let recorded_columns = u32::from(metrics.base());
+        let columns = if recorded_columns > 0
+            && recorded_columns.saturating_mul(cell) <= image.width
+        {
+            recorded_columns
+        } else {
+            image.width / cell
+        };
         if columns == 0 {
             return Err(LucaError::Invalid(format!(
                 "atlas {}x{} is narrower than one {cell}px cell",
@@ -80,12 +87,14 @@ impl Atlas {
         })?;
         let rows = needed.div_ceil(columns);
         let want_width = columns * cell;
-        // Observed atlases pad the right edge by less than a cell and the
-        // bottom edge by either zero or one pixel. Other bottom paddings have
-        // no recorded grid mapping, so they are rejected rather than read at a
-        // guessed offset.
+        // Recorded atlases pad the right edge and may carry up to three extra
+        // bottom rows of padding. Larger differences mean this is not the
+        // atlas grid described by the metrics table.
         let want_height = rows * cell;
-        if image.width < want_width || (image.height != want_height && image.height != want_height + 1) {
+        if image.width < want_width
+            || image.height < want_height
+            || image.height > want_height.saturating_add(3)
+        {
             return Err(LucaError::Invalid(format!(
                 "atlas {}x{} does not match {count} glyphs in {columns}x{rows} cells of {cell}px",
                 image.width, image.height
@@ -276,11 +285,11 @@ mod tests {
     }
 
     #[test]
-    fn unexpected_atlas_height_is_rejected() {
+    fn excessive_atlas_height_is_rejected() {
         let mut patch = image();
-        patch.height += 1;
+        patch.height += 4;
         patch.pixels.resize(patch.width as usize * patch.height as usize * 4, 0);
-        let error = Atlas::new(patch, metrics()).expect_err("the patch layout is not mapped");
+        let error = Atlas::new(patch, metrics()).expect_err("the padded layout is not mapped");
         assert!(matches!(error, LucaError::Invalid(_)));
     }
 

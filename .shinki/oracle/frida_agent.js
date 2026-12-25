@@ -6,7 +6,22 @@
 
 let profile = null;
 let mainModule = null;
+const hookGateCounts = new Map();
+const agentStartMs = Date.now();
 let callSequence = 0;
+const threadDepth = new Map();
+
+function enterCallDepth(tid) {
+  const next = (threadDepth.get(tid) || 0) + 1;
+  threadDepth.set(tid, next);
+  return next;
+}
+
+function leaveCallDepth(tid) {
+  const next = (threadDepth.get(tid) || 1) - 1;
+  if (next <= 0) threadDepth.delete(tid);
+  else threadDepth.set(tid, next);
+}
 
 function safeString(ptr) {
   try {
@@ -424,6 +439,8 @@ function installApiHooks() {
         const every = Number(spec.sample_every || 1);
         this.sampled = every <= 1 || sampleCount % every === 1;
         this.callId = ++callSequence;
+        this.traceTid = Process.getCurrentThreadId();
+        this.traceDepth = enterCallDepth(this.traceTid);
         this.path = null;
         this.memoryBases = {};
         if (!this.sampled) return;
@@ -458,10 +475,18 @@ function installApiHooks() {
         }
         send({
           type: 'trace',
-          payload: { kind: 'call', hook: spec.id || spec.export, call_id: this.callId, fields }
+          payload: {
+            kind: 'call',
+            hook: spec.id || spec.export,
+            call_id: this.callId,
+            thread_id: this.traceTid,
+            call_depth: this.traceDepth,
+            fields
+          }
         });
       },
       onLeave(retval) {
+        if (typeof this.traceTid === 'number') leaveCallDepth(this.traceTid);
         if (!this.sampled) return;
         const fields = {
           phase: 'leave',
@@ -476,7 +501,14 @@ function installApiHooks() {
         }
         send({
           type: 'trace',
-          payload: { kind: 'call', hook: spec.id || spec.export, call_id: this.callId, fields }
+          payload: {
+            kind: 'call',
+            hook: spec.id || spec.export,
+            call_id: this.callId,
+            thread_id: this.traceTid,
+            call_depth: this.traceDepth,
+            fields
+          }
         });
         if (this.blocked) this.returnValue = ptr('-1');
       }
@@ -501,18 +533,32 @@ function installProfileHooks() {
     if (!spec || typeof spec.rva === 'undefined') continue;
     const address = base.add(Number(spec.rva));
     let hookCallCount = 0;
+    let hookEmitted = 0;
     try {
       Interceptor.attach(address, {
         onEnter(args) {
           hookCallCount += 1;
           callSequence += 1;
+          this.traceTid = Process.getCurrentThreadId();
+          this.traceDepth = enterCallDepth(this.traceTid);
+          if (spec.is_gate) {
+            hookGateCounts.set(hookId, (hookGateCounts.get(hookId) || 0) + 1);
+          }
           const every = Number(spec.sample_every || 1);
           this.sampled = every <= 1 || hookCallCount % every === 1;
+          if (spec.gate_hook && !(hookGateCounts.get(String(spec.gate_hook)) > 0)) this.sampled = false;
+          if (spec.min_ms && Date.now() - agentStartMs < Number(spec.min_ms)) this.sampled = false;
+          if (this.sampled && spec.max_calls) {
+            hookEmitted += 1;
+            if (hookEmitted > Number(spec.max_calls)) this.sampled = false;
+          }
           if (!this.sampled) return;
           const entry = {
             kind: 'call',
             hook: hookId,
             call_id: callSequence,
+            thread_id: this.traceTid,
+            call_depth: this.traceDepth,
             fields: { phase: 'enter' }
           };
           const argNames = spec.args || [];
@@ -535,11 +581,17 @@ function installProfileHooks() {
           send({ type: 'trace', payload: entry });
         },
         onLeave(retval) {
+          if (typeof this.traceTid === 'number') leaveCallDepth(this.traceTid);
+          if (spec.is_gate) {
+            hookGateCounts.set(hookId, Math.max(0, (hookGateCounts.get(hookId) || 1) - 1));
+          }
           if (!this.sampled) return;
           const entry = {
             kind: 'call',
             hook: hookId,
             call_id: callSequence,
+            thread_id: this.traceTid,
+            call_depth: this.traceDepth,
             fields: { phase: 'leave', return_value: retval && retval.toString ? retval.toString() : null }
           };
           if (spec.this && this.thisPtr && !this.thisPtr.isNull()) {
@@ -569,6 +621,8 @@ rpc.exports = {
       payload: {
         kind: 'session_start',
         hook: 'frida_agent',
+        thread_id: Process.getCurrentThreadId(),
+        call_depth: 0,
         fields: {
           pid: Process.id,
           arch: Process.arch,

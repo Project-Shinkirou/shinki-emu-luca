@@ -15,7 +15,6 @@ use crate::config::UiLayout;
 use crate::cz::Image;
 use crate::exe::{EngineProfile, TitleTaskClassFacts};
 use crate::profile::{AudioWord, AudioWordKind, ResourceIndex};
-use crate::save::native::NativeVariant;
 
 use super::{DestRect, MenuItem, MenuStrip, PlacedImage, SourceRect, TitleScreen};
 
@@ -396,19 +395,6 @@ pub fn discover_with_names_layout(
     profile: Option<&EngineProfile>,
     layout: &UiLayout,
 ) -> Discovery {
-    let mut effective_layout = *layout;
-    let variant = profile.and_then(EngineProfile::native_save_variant);
-    if variant == Some(NativeVariant::Xxh64) {
-        effective_layout.title_logo_top = 15.0 / 1080.0;
-        effective_layout.title_logo_x_offset = 0.0;
-    }
-    if variant == Some(NativeVariant::Md5)
-        && effective_layout.title_transition_ticks == UiLayout::default().title_transition_ticks
-    {
-        // T30-B variant 0: 900 ms fade at 60 Hz.
-        effective_layout.title_transition_ticks = 54;
-    }
-    let layout = &effective_layout;
     let mut diagnostics = TitleDiagnostics::default();
     let facts = profile.map(EngineProfile::title_facts);
 

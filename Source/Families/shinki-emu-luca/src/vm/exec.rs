@@ -2129,6 +2129,10 @@ mod tests {
             &names,
             crate::script::profile::ScriptLayout::MULTILINGUAL,
         )
+        .with_behavior(crate::script::profile::ScriptBehavior {
+            extended_operands: true,
+            ..Default::default()
+        })
     }
 
     #[test]

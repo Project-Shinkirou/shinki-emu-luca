@@ -17,18 +17,6 @@ use crate::exe::pe::{DEFAULT_STRING_BUDGET, DEFAULT_STRING_MAX, DEFAULT_STRING_M
 use crate::save::native::NativeVariant;
 use crate::script::opcode::{self, Table};
 
-/// `IMAGELOAD`/`IMAGEUPDATE` first-operand byte that makes the recorded wait
-/// scan skip the instruction instead of waiting; A uses 7, B uses 8.
-pub const IMAGELOAD_SKIP_A: u8 = 7;
-pub const IMAGELOAD_SKIP_B: u8 = 8;
-/// `WIPE` style words observed in the first recorded reference work. The
-/// second variant's observed word set is not recorded; callers must not
-/// apply this A-only set to a profile whose table is the second variant.
-pub const WIPE_STYLES_A: [u16; 4] = [11, 12, 14, 15];
-/// `WIPE` duration words observed in the first recorded reference work, in
-/// 60 Hz ticks. Kept beside the style set so scene handling can use the
-/// profile/observed-set boundary instead of a universal constant.
-pub const WIPE_DURATIONS_A: [u16; 5] = [15, 30, 60, 90, 120];
 /// Sections searched for engine strings and the opcode pointer table.
 const PROFILE_SECTIONS: [&str; 2] = [".rdata", ".data"];
 /// Shortest and longest engine inventory name accepted from strings.
@@ -387,11 +375,7 @@ impl EngineProfile {
         let menu_facts = menu_facts(image, &tasks, &classes);
         let save_facts = save_facts(&strings, &tasks, &classes);
         let native_save_variant = native_save_variant(&strings, image);
-        let native_save_title = match native_save_variant {
-            Some(NativeVariant::Xxh64) => image.ascii_c_string(0x755870, 64).map(str::to_owned),
-            Some(NativeVariant::Md5) => product_name.clone(),
-            None => None,
-        };
+        let native_save_title = native_save_variant.and_then(|_| product_name.clone());
 
         let mut diagnostics = ProfileDiagnostics {
             strings_scanned: strings.len(),

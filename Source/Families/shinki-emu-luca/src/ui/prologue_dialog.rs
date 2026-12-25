@@ -1,33 +1,43 @@
-//! Native `PrologueDialog` host task first screen.
+//! Native `PrologueDialog` host task overlay.
 //!
-//! The A reference shows a modal prompt after START when old save data is
-//! present: a full-screen localized background (`__SYS_TM_SETBTN_BG00a`,
-//! image word 25214) with YES/NO text sprites (`__SYS_TM_SETBTN01/02`,
-//! 25226/25227) at base coordinates measured from the original run.
+//! The task asks a yes/no question when an old save triggers the skip-prologue
+//! prompt. Asset words, hit rectangles, result values and reference geometry
+//! come from the executable-keyed behavior profile; the core only implements
+//! the generic two-stage selection/confirm drawing and input logic.
+
+use std::sync::Arc;
 
 use crate::profile::ResourceIndex;
+use crate::profile_model::{PrologueDialogModel, PrologueOptionModel};
 use crate::scene::canvas::Canvas;
 use crate::ui::draw_image;
 
-pub const PROLOGUE_BACKGROUND: u16 = 25214;
-pub const PROLOGUE_YES: u16 = 25226;
-pub const PROLOGUE_NO: u16 = 25227;
-pub const YES_RECT: (i32, i32, u32, u32) = (720, 460, 192, 96);
-pub const NO_RECT: (i32, i32, u32, u32) = (1008, 460, 192, 96);
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PrologueDialogState {
     pub selection: Option<usize>,
     pub confirmed: Option<i32>,
+    model: Option<Arc<PrologueDialogModel>>,
 }
 
 impl PrologueDialogState {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(model: Option<Arc<PrologueDialogModel>>) -> Self {
+        Self {
+            selection: None,
+            confirmed: None,
+            model,
+        }
+    }
+
+    fn options(&self) -> &[PrologueOptionModel] {
+        self.model
+            .as_deref()
+            .map(|model| model.options.as_slice())
+            .unwrap_or(&[])
     }
 
     pub fn hit(&self, x: f64, y: f64) -> Option<usize> {
-        for (index, (rx, ry, rw, rh)) in [YES_RECT, NO_RECT].into_iter().enumerate() {
+        for (index, option) in self.options().iter().enumerate() {
+            let [rx, ry, rw, rh] = option.rect;
             let x0 = f64::from(rx);
             let y0 = f64::from(ry);
             let x1 = x0 + f64::from(rw);
@@ -40,24 +50,34 @@ impl PrologueDialogState {
     }
 
     pub fn select_previous(&mut self) {
+        let count = self.options().len();
+        if count == 0 {
+            return;
+        }
         self.selection = Some(match self.selection {
-            Some(0) | None => 1,
-            Some(_) => 0,
+            Some(0) | None => count - 1,
+            Some(index) => index.saturating_sub(1),
         });
     }
 
     pub fn select_next(&mut self) {
+        let count = self.options().len();
+        if count == 0 {
+            return;
+        }
         self.selection = Some(match self.selection {
-            Some(1) | None => 0,
-            Some(_) => 1,
+            Some(index) => (index + 1) % count,
+            None => 0,
         });
     }
 
     pub fn activate(&mut self, index: usize) {
-        let index = index.min(1);
+        let Some(option) = self.options().get(index) else {
+            return;
+        };
+        let result = option.result;
         self.selection = Some(index);
-        // YES skips the prologue, NO keeps it.
-        self.confirmed = Some(if index == 0 { 1 } else { 0 });
+        self.confirmed = Some(result);
     }
 
     pub fn activate_selected(&mut self) {
@@ -67,7 +87,10 @@ impl PrologueDialogState {
     }
 
     pub fn draw(&self, canvas: &mut Canvas, index: &ResourceIndex, language: &str) {
-        let background_word = localized_word(index, PROLOGUE_BACKGROUND, language);
+        let Some(model) = self.model.as_deref() else {
+            return;
+        };
+        let background_word = localized_word(index, model.background_word, language);
         if let Some(background) = index.image_by_id(background_word) {
             draw_image(
                 canvas,
@@ -83,18 +106,16 @@ impl PrologueDialogState {
                 1.0,
             );
         }
-        let sx = canvas.width as f32 / 1920.0;
-        let sy = canvas.height as f32 / 1080.0;
-        for (slot, image_word, (rx, ry, rw, rh)) in [
-            (0usize, PROLOGUE_YES, YES_RECT),
-            (1usize, PROLOGUE_NO, NO_RECT),
-        ] {
-            let Some(image) = index.image_by_id(image_word) else {
+        let sx = canvas.width as f32 / model.reference_width.max(1) as f32;
+        let sy = canvas.height as f32 / model.reference_height.max(1) as f32;
+        for (slot, option) in model.options.iter().enumerate() {
+            let Some(image) = index.image_by_id(option.word) else {
                 continue;
             };
             let half = image.height / 2;
             let selected = self.selection == Some(slot);
-            let src_y = if selected && slot == 0 { 0 } else { half };
+            let src_y = if selected { 0 } else { half };
+            let [rx, ry, rw, rh] = option.rect;
             draw_image(
                 canvas,
                 &image,
@@ -134,11 +155,41 @@ fn localized_word(index: &ResourceIndex, base: u16, language: &str) -> u16 {
 mod tests {
     use super::*;
 
+    fn fixture_model() -> PrologueDialogModel {
+        PrologueDialogModel {
+            reference_width: 1920,
+            reference_height: 1080,
+            background_word: 1,
+            options: vec![
+                PrologueOptionModel {
+                    word: 2,
+                    rect: [720, 460, 192, 96],
+                    result: 1,
+                },
+                PrologueOptionModel {
+                    word: 3,
+                    rect: [1008, 460, 192, 96],
+                    result: 0,
+                },
+            ],
+        }
+    }
+
     #[test]
-    fn pointer_hits_yes_and_no_rectangles() {
-        let state = PrologueDialogState::new();
+    fn pointer_hits_profile_options() {
+        let state = PrologueDialogState::new(Some(Arc::new(fixture_model())));
         assert_eq!(state.hit(800.0, 480.0), Some(0));
         assert_eq!(state.hit(1100.0, 480.0), Some(1));
         assert_eq!(state.hit(10.0, 10.0), None);
+    }
+
+    #[test]
+    fn absent_profile_model_is_inert() {
+        let mut state = PrologueDialogState::new(None);
+        assert_eq!(state.hit(800.0, 480.0), None);
+        state.select_next();
+        state.activate(0);
+        assert_eq!(state.selection, None);
+        assert_eq!(state.confirmed, None);
     }
 }

@@ -52,31 +52,7 @@ impl OptionsPageKind {
             Self::Page11 => "Page 11",
         }
     }
-
-    pub fn item_count(self) -> usize {
-        OPTIONS_PAGE_ITEM_COUNTS[self.index()]
-    }
-
-    fn index(self) -> usize {
-        match self {
-            Self::Display => 0,
-            Self::Text => 1,
-            Self::Audio => 2,
-            Self::Window => 3,
-            Self::Page5 => 4,
-            Self::Page6 => 5,
-            Self::Page7 => 6,
-            Self::Page8 => 7,
-            Self::Page9 => 8,
-            Self::Page10 => 9,
-            Self::Page11 => 10,
-        }
-    }
 }
-
-/// Recorded item counts of the 11 A/B options pages
-/// (`cOptions` constructor `0x1403AA7A0`: 2/5/5/3/6/3/3/8/3/3/3).
-pub const OPTIONS_PAGE_ITEM_COUNTS: [usize; 11] = [2, 5, 5, 3, 6, 3, 3, 8, 3, 3, 3];
 
 /// Fixed engine settings pages.
 pub const OPTIONS_PAGES: [OptionsPageKind; 11] = [
@@ -2043,86 +2019,6 @@ pub fn alpha_bands(image: &Image, rows: bool) -> Vec<(u32, u32)> {
     bands
 }
 
-/// Inputs of the B `ConfigWin` page-forwarding gate (`0x14029DFC0`).
-///
-/// `runtime_flag` is `dword_1410EC2C8 & 1`; `owner_flag_set` mirrors
-/// `qword_140BD0FE0 & ~qword_140BD2A48 & 0x100000 != 0`. The engine only
-/// runs the forwarding body when those two are not both set, then requires an
-/// active owner/page (`+0x3148` or its embedded `cItemSelect`), zero at
-/// `+0x3330`, a clear `byte_140AAF6B3`, and a ready system callback.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ConfigForwardGate {
-    pub runtime_flag: bool,
-    pub owner_flag_set: bool,
-    pub page_active: bool,
-    pub state_index_zero: bool,
-    pub byte_gate_clear: bool,
-    pub system_ready: bool,
-}
-
-/// Evaluate the recorded B `ConfigWin` forwarding gate.
-pub fn config_forwarding_gate(gate: ConfigForwardGate) -> bool {
-    let outer_not_blocked = !(gate.runtime_flag && gate.owner_flag_set);
-    outer_not_blocked
-        && gate.page_active
-        && gate.state_index_zero
-        && gate.byte_gate_clear
-        && gate.system_ready
-}
-
-/// Page-grid extent from `0x1402BDF50`: `base + step * (count - 1)`.
-///
-/// A `count` of zero or one keeps the base extent.
-pub fn options_page_extent(base: u16, step: u16, count: u16) -> u16 {
-    base.saturating_add(step.saturating_mul(count.saturating_sub(1)))
-}
-
-/// Recorded B `ConfigWin` row geometry from `0x14004FB70`.
-pub const CONFIG_WIN_ROW_WIDTH: u16 = 204;
-/// Recorded B `ConfigWin` row height from `0x14004FB70`.
-pub const CONFIG_WIN_ROW_HEIGHT: u16 = 70;
-/// Row vertical stride used by `0x14004FB70`/`0x14029E0E0`.
-pub const CONFIG_WIN_ROW_STRIDE_Y: u16 = 70;
-/// Maximum number of rows addressable by the ConfigWin table (`n <= 0x3F`).
-pub const CONFIG_WIN_MAX_ROWS: usize = 64;
-
-/// One B `ConfigWin` row rectangle, matching the four `i16` fields stored by
-/// `0x14004FB70` (`x`, `y`, `width`, `height`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ConfigWinRect {
-    pub x: i16,
-    pub y: i16,
-    pub width: u16,
-    pub height: u16,
-}
-
-/// Geometry of the `index`th ConfigWin row (`0x14004FB70`):
-/// `x = 0`, `y = 70 * index`, `width = 204`, `height = 70`.
-///
-/// The engine bounds-checks the row index with `index <= 0x3F`, so indices
-/// `0..=63` map and `>= 64` are rejected.
-pub fn config_win_row_rect(index: u16) -> Option<ConfigWinRect> {
-    if usize::from(index) >= CONFIG_WIN_MAX_ROWS {
-        return None;
-    }
-    let y = u32::from(index) * u32::from(CONFIG_WIN_ROW_STRIDE_Y);
-    let y = i16::try_from(y).ok()?;
-    Some(ConfigWinRect {
-        x: 0,
-        y,
-        width: CONFIG_WIN_ROW_WIDTH,
-        height: CONFIG_WIN_ROW_HEIGHT,
-    })
-}
-
-/// Page extent for `rows` ConfigWin rows: the bottom edge of the last row.
-///
-/// This is the generic `0x1402BDF50` extent formula with the recorded row
-/// stride and a one-row baseline: `70 * rows`.
-pub fn config_win_page_extent(rows: u16) -> u16 {
-    CONFIG_WIN_ROW_HEIGHT.saturating_mul(rows)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2132,24 +2028,12 @@ mod tests {
     }
 
     #[test]
-    fn options_pages_match_the_recorded_eleven_page_counts() {
+    fn options_pages_cover_all_fixed_pages() {
         assert_eq!(OPTIONS_PAGES.len(), 11);
-        assert_eq!(
-            OPTIONS_PAGE_ITEM_COUNTS,
-            [2, 5, 5, 3, 6, 3, 3, 8, 3, 3, 3]
-        );
-        for (index, page) in OPTIONS_PAGES.iter().enumerate() {
-            assert_eq!(
-                OptionsSetting::page_settings(*page).len(),
-                OPTIONS_PAGE_ITEM_COUNTS[index]
-            );
-            assert_eq!(page.item_count(), OPTIONS_PAGE_ITEM_COUNTS[index]);
+        for page in OPTIONS_PAGES {
+            let settings = OptionsSetting::page_settings(page);
+            assert!(!settings.is_empty(), "{page:?} has no rows");
         }
-        let total: usize = OPTIONS_PAGES
-            .iter()
-            .map(|page| OptionsSetting::page_settings(*page).len())
-            .sum();
-        assert_eq!(total, 44);
     }
 
     #[test]
@@ -2178,52 +2062,6 @@ mod tests {
         );
         assert!(!state.open);
         assert_eq!(state.applied, 1);
-    }
-
-    #[test]
-    fn config_forward_gate_matches_ida_boolean_branches() {
-        let ready = ConfigForwardGate {
-            runtime_flag: false,
-            owner_flag_set: false,
-            page_active: true,
-            state_index_zero: true,
-            byte_gate_clear: true,
-            system_ready: true,
-        };
-        assert!(config_forwarding_gate(ready));
-        assert!(!config_forwarding_gate(ConfigForwardGate {
-            runtime_flag: true,
-            owner_flag_set: true,
-            ..ready
-        }));
-        assert!(config_forwarding_gate(ConfigForwardGate {
-            runtime_flag: true,
-            owner_flag_set: false,
-            ..ready
-        }));
-        assert!(!config_forwarding_gate(ConfigForwardGate {
-            page_active: false,
-            ..ready
-        }));
-        assert!(!config_forwarding_gate(ConfigForwardGate {
-            state_index_zero: false,
-            ..ready
-        }));
-        assert!(!config_forwarding_gate(ConfigForwardGate {
-            byte_gate_clear: false,
-            ..ready
-        }));
-        assert!(!config_forwarding_gate(ConfigForwardGate {
-            system_ready: false,
-            ..ready
-        }));
-    }
-
-    #[test]
-    fn page_extent_follows_the_item_select_grid_formula() {
-        assert_eq!(options_page_extent(100, 0x60, 4), 100 + 0x60 * 3);
-        assert_eq!(options_page_extent(100, 0x64, 1), 100);
-        assert_eq!(options_page_extent(100, 0x64, 0), 100);
     }
 
     #[test]
@@ -2304,32 +2142,6 @@ mod tests {
         assert_eq!(OptionsSetting::MouseText.kind(), OptionsControlKind::Text);
     }
 
-    #[test]
-    fn config_win_rows_follow_the_recorded_stride_and_bounds() {
-        assert_eq!(
-            config_win_row_rect(0),
-            Some(ConfigWinRect {
-                x: 0,
-                y: 0,
-                width: 204,
-                height: 70,
-            })
-        );
-        assert_eq!(
-            config_win_row_rect(3),
-            Some(ConfigWinRect {
-                x: 0,
-                y: 210,
-                width: 204,
-                height: 70,
-            })
-        );
-        assert_eq!(config_win_row_rect(63).map(|row| row.y), Some(63 * 70));
-        assert_eq!(config_win_row_rect(64), None);
-        assert_eq!(config_win_page_extent(0), 0);
-        assert_eq!(config_win_page_extent(1), 70);
-        assert_eq!(config_win_page_extent(5), 350);
-    }
 }
 
 

@@ -28,6 +28,7 @@ use crate::pak::Pak;
 use crate::pak::format::EntryFormat;
 use crate::profile::{VariantCatalog, is_locale_patch_path};
 use crate::script::opcode::{Sem, Table};
+use crate::script::profile::ScriptBehavior;
 use crate::script::profile::{ScriptLayout, ScriptProfile};
 use crate::script::{self, Script};
 use crate::vm::message::{Decoded as MessageDecoded, EventKind as MessageEvent, decode_with};
@@ -277,11 +278,24 @@ pub fn resolve_script_profile(engine: Option<&EngineProfile>, root: &Path) -> Sc
     if let Ok(Some(profile)) = ScriptProfile::try_from_env() {
         return profile;
     }
-    let Some(table) = engine.and_then(|profile| profile.opcode_table()) else {
-        return ScriptProfile::default();
+    let mut profile = match engine.and_then(|profile| profile.opcode_table()) {
+        Some(table) => {
+            let layout = infer_text_layout(&table, root);
+            ScriptProfile::new(table, layout)
+        }
+        None => ScriptProfile::default(),
     };
-    let layout = infer_text_layout(&table, root);
-    ScriptProfile::new(table, layout)
+    if let Ok(Some(behavior)) = crate::profile_model::BehaviorProfile::from_env()
+        && let Some(model) = behavior.script_model
+    {
+        profile.set_behavior(ScriptBehavior {
+            imagedload_skip: model.imagedload_skip,
+            wait_scan_low: model.wait_scan_low.map(|[low, high]| (low, high)),
+            wait_scan_extra_transparent: model.wait_scan_extra_transparent,
+            extended_operands: model.extended_operands.unwrap_or(false),
+        });
+    }
+    profile
 }
 
 fn infer_text_layout(table: &Table, root: &Path) -> ScriptLayout {

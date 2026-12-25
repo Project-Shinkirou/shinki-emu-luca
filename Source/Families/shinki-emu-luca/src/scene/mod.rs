@@ -269,14 +269,14 @@ pub fn apply_at_with_info_and_profile(
         Sem::ImageUpdate => apply_imageupdate(body, scene, info),
         Sem::Move => apply_move(body, scene, now_micros, false),
         Sem::MoveSkip => apply_move(body, scene, now_micros, true),
-        Sem::Rot => apply_rot(body, scene, now_micros),
+        Sem::Rot => apply_rot(body, scene, now_micros, profile),
         Sem::Fade => apply_fade(body, scene, now_micros),
         Sem::Scale => apply_scale(body, scene, now_micros),
         Sem::Shake => apply_shake(body, scene, now_micros),
         Sem::Base => apply_base(body, scene),
         Sem::Disp => apply_disp(body, scene),
         Sem::CustomMove => apply_custommove(body, scene, now_micros),
-        Sem::Wipe => apply_wipe(body, scene, now_micros, profile),
+        Sem::Wipe => apply_wipe(body, scene, now_micros),
         Sem::Delay => apply_delay(body, scene),
         Sem::Priority => apply_priority(body, scene),
         Sem::Bmode => apply_bmode(body, scene, profile),
@@ -798,7 +798,12 @@ fn apply_move(
     Ok(Decoded::Applied)
 }
 
-fn apply_rot(body: &[u8], scene: &mut Scene, now_micros: u64) -> Result<Decoded, LucaError> {
+fn apply_rot(
+    body: &[u8],
+    scene: &mut Scene,
+    now_micros: u64,
+    profile: &crate::script::profile::ScriptProfile,
+) -> Result<Decoded, LucaError> {
     let Some(id) = take_id(body) else {
         return Ok(Decoded::Unrecorded(
             "ROT body is shorter than the two-byte handle",
@@ -819,12 +824,17 @@ fn apply_rot(body: &[u8], scene: &mut Scene, now_micros: u64) -> Result<Decoded,
         return Ok(Decoded::Unrecorded("ROT duration word is missing"));
     };
     let from = scene.entry(id).rotation;
+    // The second recorded variant commits rotation normalized into [0, 360);
+    // the first variant's normalization is still open, so its value is kept
+    // verbatim.
+    let (from, to) = if profile.is_second_recorded_variant() {
+        (from.rem_euclid(360.0), angle.rem_euclid(360.0))
+    } else {
+        (from, angle)
+    };
     scene.start_tween(Tween::new(
         Some(id),
-        TweenKind::Rotate {
-            from,
-            to: angle,
-        },
+        TweenKind::Rotate { from, to },
         now_micros,
         Tween::ticks_to_micros(ticks),
         Easing::Linear,
@@ -872,18 +882,10 @@ fn apply_fade(body: &[u8], scene: &mut Scene, now_micros: u64) -> Result<Decoded
     Ok(Decoded::Applied)
 }
 
-/// `WIPE` (75): the reference work has 147 records, all with a six-byte body
-/// read as three little-endian words: style, pattern, duration in 60 Hz ticks.
-/// Where the active profile has a recorded observed set, style and duration
-/// must belong to it; anything outside degrades to an immediate switch with a
-/// diagnostic. A profile without a recorded set (the second variant) accepts
-/// the recorded six-byte form without applying the first variant's set.
-fn apply_wipe(
-    body: &[u8],
-    scene: &mut Scene,
-    now_micros: u64,
-    profile: &crate::script::profile::ScriptProfile,
-) -> Result<Decoded, LucaError> {
+/// `WIPE`: six-byte body read as three little-endian words: style, pattern and
+/// duration in 60 Hz ticks. Unknown or shorter bodies switch immediately and
+/// report a degradation instead of guessing operand fields.
+fn apply_wipe(body: &[u8], scene: &mut Scene, now_micros: u64) -> Result<Decoded, LucaError> {
     if body.len() >= 6
         && let (Some(style), Some(pattern), Some(ticks)) = (
             read_u16(body, 0),
@@ -891,36 +893,19 @@ fn apply_wipe(
             read_u16(body, 4),
         )
     {
-        let kind = TransitionKind::Wipe { style, pattern };
-        let observed = match profile.wipe_observations() {
-            Some(observations) => {
-                observations.styles.contains(&style)
-                    && observations.durations.contains(&ticks)
-            }
-            // No A-only observed set is inherited when the active profile is
-            // the second recorded variant; the six-byte form remains recorded.
-            None => true,
-        };
-        if observed {
-            scene.start_transition(Transition::new(
-                kind,
-                now_micros,
-                Transition::ticks_to_micros(ticks),
-                false,
-            ));
-            scene.sample(now_micros);
-            return Ok(Decoded::Applied);
-        }
-        scene.start_transition(Transition::new(kind, now_micros, 0, true));
-        scene.sample(now_micros);
-        return Ok(Decoded::Degraded(
-            "WIPE style or duration is outside the recorded common values",
+        scene.start_transition(Transition::new(
+            TransitionKind::Wipe { style, pattern },
+            now_micros,
+            Transition::ticks_to_micros(ticks),
+            false,
         ));
+        scene.sample(now_micros);
+        return Ok(Decoded::Applied);
     }
     scene.start_transition(Transition::new(TransitionKind::Instant, now_micros, 0, true));
     scene.sample(now_micros);
     Ok(Decoded::Degraded(
-        "WIPE operand body is not the recorded six-byte form",
+        "WIPE operand body is shorter than style/pattern/duration",
     ))
 }
 
@@ -1756,39 +1741,13 @@ mod tests {
     }
 
     #[test]
-    fn wipe_observed_set_is_profile_scoped() {
+    fn wipe_accepts_six_byte_body_and_degrades_short_body() {
         let mut scene = Scene::new();
-        let observed = [11, 0, 0, 0, 60, 0];
-        assert_applied(apply_wipe(
-            &observed,
-            &mut scene,
-            0,
-            &crate::script::profile::ScriptProfile::default(),
-        ));
-
-        let outside_a = [10, 0, 0, 0, 60, 0];
+        assert_applied(apply_wipe(&[11, 0, 0, 0, 60, 0], &mut scene, 0));
         assert!(matches!(
-            apply_wipe(
-                &outside_a,
-                &mut scene,
-                0,
-                &crate::script::profile::ScriptProfile::default()
-            ),
+            apply_wipe(&[1, 2, 3], &mut scene, 0),
             Ok(Decoded::Degraded(_))
         ));
-
-        let mut names: Vec<String> = crate::script::opcode::DEFAULT
-            .iter()
-            .map(|entry| entry.name.to_owned())
-            .collect();
-        names[44] = "LOG_PAUSE".to_owned();
-        names[51] = "FFSTOP".to_owned();
-        let second = crate::script::profile::ScriptProfile::from_names(
-            &names,
-            crate::script::profile::ScriptLayout::MULTILINGUAL,
-        );
-        assert!(second.wipe_observations().is_none());
-        assert_applied(apply_wipe(&outside_a, &mut scene, 0, &second));
     }
 
     #[test]
@@ -1819,7 +1778,11 @@ mod tests {
         let second = crate::script::profile::ScriptProfile::from_names(
             &names,
             crate::script::profile::ScriptLayout::MULTILINGUAL,
-        );
+        )
+        .with_behavior(crate::script::profile::ScriptBehavior {
+            extended_operands: true,
+            ..Default::default()
+        });
         let mut scene = Scene::new();
         for result in [
             apply_bmode(&[1, 2, 5], &mut scene, &second),
@@ -1910,6 +1873,42 @@ mod tests {
 
         assert_applied(apply_nega(&[1, 2, 2], &mut a_scene, &first));
         assert!(!a_scene.layer(id).unwrap().nega_enabled);
+    }
+
+    #[test]
+    fn second_variant_rot_commits_angles_modulo_360() {
+        let mut names: Vec<String> = crate::script::opcode::DEFAULT
+            .iter()
+            .map(|entry| entry.name.to_owned())
+            .collect();
+        names[44] = "LOG_PAUSE".to_owned();
+        names[51] = "FFSTOP".to_owned();
+        let second = crate::script::profile::ScriptProfile::from_names(
+            &names,
+            crate::script::profile::ScriptLayout::MULTILINGUAL,
+        )
+        .with_behavior(crate::script::profile::ScriptBehavior {
+            extended_operands: true,
+            ..Default::default()
+        });
+        let mut scene = Scene::new();
+        let id = LayerId::from_bytes(0x01, 0x02);
+        let mut body = vec![id.low(), id.high(), 0, 0];
+        body.extend_from_slice(&725.0f32.to_le_bytes());
+        body.extend_from_slice(&60u16.to_le_bytes());
+        assert_applied(apply_rot(&body, &mut scene, 1_000, &second));
+        scene.sample(1_000_000_000);
+        assert_eq!(scene.layer(id).unwrap().rotation, 5.0);
+        // The first variant keeps the recorded operand verbatim.
+        let mut a_scene = Scene::new();
+        assert_applied(apply_rot(
+            &body,
+            &mut a_scene,
+            1_000,
+            &crate::script::profile::ScriptProfile::default(),
+        ));
+        a_scene.sample(1_000_000_000);
+        assert_eq!(a_scene.layer(id).unwrap().rotation, 725.0);
     }
 
     #[test]

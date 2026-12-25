@@ -360,6 +360,8 @@ class TraceWriter:
         checkpoint: str | None = None,
         fields: dict[str, Any] | None = None,
         call_id: int | None = None,
+        thread_id: int | None = None,
+        call_depth: int | None = None,
     ) -> dict[str, Any]:
         with self.lock:
             self.sequence += 1
@@ -373,6 +375,10 @@ class TraceWriter:
                 "fields": fields if isinstance(fields, dict) else {},
                 "data_ref": None,
             }
+            if thread_id is not None:
+                record["thread_id"] = int(thread_id)
+            if call_depth is not None:
+                record["call_depth"] = int(call_depth)
             self.handle.write(json.dumps(record, ensure_ascii=True, sort_keys=True) + "\n")
             self.handle.flush()
             return record
@@ -499,6 +505,8 @@ def format_trace_message(message: dict[str, Any], writer: TraceWriter) -> None:
                 checkpoint=inner.get("checkpoint"),
                 fields=inner.get("fields"),
                 call_id=inner.get("call_id"),
+                thread_id=inner.get("thread_id"),
+                call_depth=inner.get("call_depth"),
             )
         else:
             writer.emit(
@@ -507,6 +515,8 @@ def format_trace_message(message: dict[str, Any], writer: TraceWriter) -> None:
                 checkpoint=payload.get("checkpoint"),
                 fields=payload.get("fields"),
                 call_id=payload.get("call_id"),
+                thread_id=payload.get("thread_id"),
+                call_depth=payload.get("call_depth"),
             )
     else:
         writer.emit(
@@ -1151,6 +1161,9 @@ def capture_core(args: argparse.Namespace) -> dict[str, Any]:
     environment["SHINKI_HEADLESS_DIRECT_GAME"] = "1"
     environment["SHINKI_LUCA_FRAME_CLOCK"] = "1"
     environment["SHINKI_HEADLESS_PROFILE_SEED"] = str(core_work / "profile-seed")
+    model_profile = root / "profiles" / f"{cfg['exe_sha256']}.json"
+    if model_profile.is_file():
+        environment["SHINKI_LUCA_MODEL_PROFILE"] = str(model_profile)
     viewport = scenario.get("viewport") or cfg.get("viewport") or [1920, 1080]
     command = [
         str(headless),

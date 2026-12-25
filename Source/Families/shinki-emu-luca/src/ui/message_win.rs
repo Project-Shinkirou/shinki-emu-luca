@@ -237,6 +237,7 @@ pub struct CursorSprite {
     pub frame_width: u32,
     pub frame_height: u32,
     pub frames: u32,
+    pub frame_interval_ms: u32,
 }
 
 /// Discovered speaker/voice icon strip.
@@ -323,22 +324,39 @@ impl MessageWindowPlan {
         let (scale, image_rect, visible_rect, luminance) = match frame {
             Some(frame) => {
                 let image = &frame.image;
-                let width_scale = base_width as f32 / image.width.max(1) as f32;
-                let height_scale = base_height as f32 / image.height.max(1) as f32;
-                let scale = width_scale.min(height_scale).max(0.0001);
-                let dest_width = (image.width as f32 * scale).round().max(1.0) as u32;
-                let dest_height = (image.height as f32 * scale).round().max(1.0) as u32;
-                let dest_x = (base_width.saturating_sub(dest_width) / 2) as i32;
-                let dest_y = (base_height.saturating_sub(dest_height)) as i32;
+                let (dest_x, dest_y, dest_width, dest_height, scale_x, scale_y) =
+                    if let Some(rect) = layout.message_frame {
+                        let dest_x = (base_width as f32 * rect[0]).round() as i32;
+                        let dest_y = (base_height as f32 * rect[1]).round() as i32;
+                        let dest_width = (base_width as f32 * rect[2]).round().max(1.0) as u32;
+                        let dest_height = (base_height as f32 * rect[3]).round().max(1.0) as u32;
+                        (
+                            dest_x,
+                            dest_y,
+                            dest_width,
+                            dest_height,
+                            dest_width as f32 / image.width.max(1) as f32,
+                            dest_height as f32 / image.height.max(1) as f32,
+                        )
+                    } else {
+                        let width_scale = base_width as f32 / image.width.max(1) as f32;
+                        let height_scale = base_height as f32 / image.height.max(1) as f32;
+                        let scale = width_scale.min(height_scale).max(0.0001);
+                        let dest_width = (image.width as f32 * scale).round().max(1.0) as u32;
+                        let dest_height = (image.height as f32 * scale).round().max(1.0) as u32;
+                        let dest_x = (base_width.saturating_sub(dest_width) / 2) as i32;
+                        let dest_y = (base_height.saturating_sub(dest_height)) as i32;
+                        (dest_x, dest_y, dest_width, dest_height, scale, scale)
+                    };
                 let bbox = frame.shape.bbox;
                 let visible = WindowRect {
-                    x: dest_x + (bbox.x as f32 * scale).round() as i32,
-                    y: dest_y + (bbox.y as f32 * scale).round() as i32,
-                    width: (bbox.width as f32 * scale).round().max(1.0) as u32,
-                    height: (bbox.height as f32 * scale).round().max(1.0) as u32,
+                    x: dest_x + (bbox.x as f32 * scale_x).round() as i32,
+                    y: dest_y + (bbox.y as f32 * scale_y).round() as i32,
+                    width: (bbox.width as f32 * scale_x).round().max(1.0) as u32,
+                    height: (bbox.height as f32 * scale_y).round().max(1.0) as u32,
                 };
                 (
-                    scale,
+                    scale_y,
                     WindowRect {
                         x: dest_x,
                         y: dest_y,
@@ -412,24 +430,35 @@ impl MessageWindowPlan {
             }
         });
         let speaker_color = config.message.speaker_color.unwrap_or(text_color);
-        let cursor_size = self.cursor.as_ref().map(|cursor| {
-            (
-                (cursor.frame_width as f32 * scale).round().max(1.0) as i32,
-                (cursor.frame_height as f32 * scale).round().max(1.0) as i32,
-            )
-        });
-        let (cursor_x, cursor_y) = match cursor_size {
-            Some((width, height)) => (
-                visible_rect
-                    .right()
-                    .saturating_sub(width)
-                    .saturating_sub(layout.indicator_right_margin(base_width)),
-                visible_rect
-                    .bottom()
-                    .saturating_sub(height)
-                    .saturating_sub(layout.indicator_bottom_margin(base_height)),
-            ),
-            None => (visible_rect.right(), visible_rect.bottom()),
+        let (cursor_scale, cursor_x, cursor_y) = if let Some(indicator) = config.message.indicator {
+            let x = (base_width as f32 * indicator.x).round() as i32;
+            let y = (base_height as f32 * indicator.y).round() as i32;
+            let width = (base_width as f32 * indicator.width).round().max(1.0);
+            let cursor_scale = self.cursor.as_ref().map_or(scale, |cursor| {
+                width / cursor.frame_width.max(1) as f32
+            });
+            (cursor_scale, x, y)
+        } else {
+            let cursor_size = self.cursor.as_ref().map(|cursor| {
+                (
+                    (cursor.frame_width as f32 * scale).round().max(1.0) as i32,
+                    (cursor.frame_height as f32 * scale).round().max(1.0) as i32,
+                )
+            });
+            let (cursor_x, cursor_y) = match cursor_size {
+                Some((width, height)) => (
+                    visible_rect
+                        .right()
+                        .saturating_sub(width)
+                        .saturating_sub(layout.indicator_right_margin(base_width)),
+                    visible_rect
+                        .bottom()
+                        .saturating_sub(height)
+                        .saturating_sub(layout.indicator_bottom_margin(base_height)),
+                ),
+                None => (visible_rect.right(), visible_rect.bottom()),
+            };
+            (scale, cursor_x, cursor_y)
         };
         let voice_size = self.voice.as_ref().map(|voice| {
             (
@@ -467,6 +496,7 @@ impl MessageWindowPlan {
             speaker_y,
             cursor_x,
             cursor_y,
+            cursor_scale,
             voice_x,
             voice_y,
             scale,
@@ -569,51 +599,37 @@ impl MessageWindowPlan {
         if width == 0 || height == 0 || image.pixels.len() < width * height * 4 {
             return;
         }
-        let base_width = canvas.width.max(1);
-        let base_height = canvas.height.max(1);
         let dest = layout.image_rect;
         if dest.width == 0 || dest.height == 0 {
             return;
         }
+        let scale_x = image.width as f32 / dest.width as f32;
+        let scale_y = image.height as f32 / dest.height as f32;
         for row in 0..dest.height {
-            let sy = ((u64::from(row) * u64::from(image.height)) / u64::from(dest.height)) as usize;
-            if sy >= height {
-                continue;
-            }
+            let fy = (row as f32 * scale_y).clamp(0.0, (height - 1) as f32);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(height - 1);
+            let wy = fy - y0 as f32;
             let ty = dest.y.saturating_add(row as i32);
             for column in 0..dest.width {
-                let sx = ((u64::from(column) * u64::from(image.width)) / u64::from(dest.width))
-                    as usize;
-                if sx >= width {
-                    continue;
+                let fx = (column as f32 * scale_x).clamp(0.0, (width - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(width - 1);
+                let wx = fx - x0 as f32;
+                let at00 = (y0 * width + x0) * 4;
+                let at10 = (y0 * width + x1) * 4;
+                let at01 = (y1 * width + x0) * 4;
+                let at11 = (y1 * width + x1) * 4;
+                let mut sample = [0.0f32; 4];
+                for channel in 0..4 {
+                    let top = f32::from(image.pixels[at00 + channel]) * (1.0 - wx)
+                        + f32::from(image.pixels[at10 + channel]) * wx;
+                    let bottom = f32::from(image.pixels[at01 + channel]) * (1.0 - wx)
+                        + f32::from(image.pixels[at11 + channel]) * wx;
+                    sample[channel] = top * (1.0 - wy) + bottom * wy;
                 }
-                let tx = dest.x.saturating_add(column as i32);
-                let at = (sy * width + sx) * 4;
-                let mut color = [
-                    f32::from(image.pixels[at]),
-                    f32::from(image.pixels[at + 1]),
-                    f32::from(image.pixels[at + 2]),
-                ];
-                let mut pixel_alpha = f32::from(image.pixels[at + 3]) / 255.0;
-                if self.masked
-                    && let Some(texture) = &self.texture
-                    && texture.width > 0
-                    && texture.height > 0
-                    && texture.pixels.len()
-                        >= texture.width as usize * texture.height as usize * 4
-                {
-                    let base_x = tx.clamp(0, base_width as i32 - 1) as u64;
-                    let base_y = ty.clamp(0, base_height as i32 - 1) as u64;
-                    let tex_x = (base_x * u64::from(texture.width) / u64::from(base_width))
-                        as usize;
-                    let tex_y = (base_y * u64::from(texture.height) / u64::from(base_height))
-                        as usize;
-                    let tex_at = (tex_y * texture.width as usize + tex_x) * 4;
-                    for channel in 0..3 {
-                        color[channel] *= f32::from(texture.pixels[tex_at + channel]) / 255.0;
-                    }
-                    pixel_alpha *= f32::from(texture.pixels[tex_at + 3]) / 255.0;
-                }
+                let mut color = [sample[0], sample[1], sample[2]];
+                let pixel_alpha = sample[3] / 255.0;
                 for (channel, tint) in layout.tint.iter().enumerate() {
                     color[channel] *= f32::from(*tint) / 255.0;
                 }
@@ -621,6 +637,7 @@ impl MessageWindowPlan {
                 if scaled == 0 {
                     continue;
                 }
+                let tx = dest.x.saturating_add(column as i32);
                 canvas.blend_pixel(
                     tx,
                     ty,
@@ -650,7 +667,11 @@ impl MessageWindowPlan {
             return;
         }
         let frame = if cursor.frames > 1 {
-            let period = crate::scene::capture::frame_micros(CURSOR_TICKS_PER_FRAME);
+            let period = if cursor.frame_interval_ms > 0 {
+                u64::from(cursor.frame_interval_ms).saturating_mul(1_000)
+            } else {
+                crate::scene::capture::frame_micros(CURSOR_TICKS_PER_FRAME)
+            };
             now_micros
                 .checked_div(period)
                 .map_or(0, |ticks| (ticks % u64::from(cursor.frames)) as u32)
@@ -665,7 +686,7 @@ impl MessageWindowPlan {
             cursor.frame_height,
             layout.cursor_x,
             layout.cursor_y,
-            layout.scale,
+            layout.cursor_scale,
             alpha,
         );
     }
@@ -749,6 +770,7 @@ pub struct MessageWindowLayout {
     pub speaker_y: i32,
     pub cursor_x: i32,
     pub cursor_y: i32,
+    pub cursor_scale: f32,
     pub voice_x: i32,
     pub voice_y: i32,
     pub scale: f32,
@@ -956,6 +978,10 @@ pub fn discover_with_names(
         masked = false;
         base_frames.sort_by(|left, right| left.1.name.cmp(&right.1.name));
         base_frames.into_iter().map(|(_, frame)| frame).collect()
+    } else if !variant_frames.is_empty() {
+        masked = true;
+        variant_frames.sort_by_key(|(index, frame)| (*index, frame.name.clone()));
+        variant_frames.into_iter().map(|(_, frame)| frame).collect()
     } else if matching_resolution {
         masked = false;
         let mut active: Vec<(usize, WindowFrame)> = resolution_frames
@@ -968,10 +994,6 @@ pub fn discover_with_names(
         });
         pair_frames = active.len() == 2;
         active.into_iter().map(|(_, frame)| frame).collect()
-    } else if !variant_frames.is_empty() {
-        masked = true;
-        variant_frames.sort_by_key(|(index, frame)| (*index, frame.name.clone()));
-        variant_frames.into_iter().map(|(_, frame)| frame).collect()
     } else if !resolution_frames.is_empty() {
         masked = true;
         resolution_frames.sort_by(|left, right| {
@@ -1001,7 +1023,27 @@ pub fn discover_with_names(
         plan.texture = Some(image);
     }
     cursor_names.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-    if let Some((_, name)) = cursor_names.first()
+    if let Some(indicator) = config.message.indicator {
+        if let Some(image) = index.image_by_id(indicator.word) {
+            let fits = indicator.frame_width > 0
+                && indicator.frame_height > 0
+                && image.width >= indicator.frame_width
+                && image.height >= indicator.frame_height
+                && u64::from(indicator.frames)
+                    .saturating_mul(u64::from(indicator.frame_width))
+                    <= u64::from(image.width);
+            if fits {
+                plan.cursor = Some(CursorSprite {
+                    name: format!("word:{}", indicator.word),
+                    image,
+                    frame_width: indicator.frame_width,
+                    frame_height: indicator.frame_height,
+                    frames: indicator.frames,
+                    frame_interval_ms: indicator.frame_interval_ms,
+                });
+            }
+        }
+    } else if let Some((_, name)) = cursor_names.first()
         && let Ok(image) = index.image(name)
     {
         let (frames, frame_width, frame_height) = sprite_grid(&image);
@@ -1011,6 +1053,7 @@ pub fn discover_with_names(
             frame_width,
             frame_height,
             frames,
+            frame_interval_ms: 0,
         });
     }
     voice_names.sort_by(|left, right| {

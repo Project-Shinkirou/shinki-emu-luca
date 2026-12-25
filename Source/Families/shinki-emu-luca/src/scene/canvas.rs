@@ -342,8 +342,10 @@ fn composite_layer(canvas: &mut Canvas, layer: &Layer, image: &Image, displaceme
     if opacity <= 0.0 || !opacity.is_finite() {
         return;
     }
-    let scale_x = layer.scale[0];
-    let scale_y = layer.scale[1];
+    // The engine stores 0x7FC00000 (quiet NaN) as its "unset scale" sentinel;
+    // NaN components fall back to 1.0, while zero/non-finite remain rejected.
+    let scale_x = if layer.scale[0].is_nan() { 1.0 } else { layer.scale[0] };
+    let scale_y = if layer.scale[1].is_nan() { 1.0 } else { layer.scale[1] };
     if !scale_x.is_finite()
         || !scale_y.is_finite()
         || scale_x == 0.0
@@ -588,5 +590,30 @@ fn blend_source_over(destination: &mut [u8], source: &[u8], source_alpha: f32) {
     destination[3] = (out_alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::layer::{Layer, LayerId, Scene};
 
-
+    #[test]
+    fn nan_scale_sentinel_renders_at_unit_scale() {
+        let image = Arc::new(Image {
+            width: 1,
+            height: 1,
+            pixels: vec![255, 0, 0, 255],
+            anchor: [0, 0],
+            canvas: None,
+        });
+        let textures = std::collections::HashMap::from([(7u16, image)]);
+        let mut scene = Scene::new();
+        let id = LayerId::from_bytes(0, 1);
+        let mut layer = Layer::new(id);
+        layer.image = Some(7);
+        layer.position = [1.0, 1.0];
+        layer.scale = [f32::NAN, f32::NAN];
+        scene.insert(layer);
+        let (canvas, stats) = render(&scene, 4, 4, &textures).expect("render");
+        assert_eq!(stats.drawn, 1);
+        assert_eq!(canvas.pixel(1, 1), Some([255, 0, 0, 255]));
+    }
+}

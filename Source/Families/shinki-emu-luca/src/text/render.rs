@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::config::TextConfig;
+use crate::config::{TextConfig, TextShadowConfig};
 use crate::cz::Image;
 use crate::error::LucaError;
 use crate::font::atlas::{Atlas, Glyph};
@@ -27,18 +27,32 @@ pub struct FontFace {
     ruby: Option<Box<FontFace>>,
 }
 
+/// One metric table found for an em size.
+struct MetricRecord {
+    /// Package directory/group owning this metric table.
+    group: String,
+    glyph_count: usize,
+    bytes: Vec<u8>,
+}
+
 /// Font metric tables and entry inventory discovered from resource contents.
 struct FontCatalog {
     entries: Vec<(String, String)>,
-    /// `size -> (glyph record count, metric table bytes)`; the fullest table
-    /// wins so patch tables with the same size cannot shadow the main table.
-    metrics: BTreeMap<u16, (usize, Vec<u8>)>,
+    /// `size -> metric tables`; selection prefers the group matching the atlas
+    /// package so same-size language faces keep their own codepoint maps.
+    metrics: BTreeMap<u16, Vec<MetricRecord>>,
+}
+
+fn package_group(package: &str) -> &str {
+    package
+        .rsplit_once('/')
+        .map_or(package, |(directory, _)| directory)
 }
 
 impl FontCatalog {
     fn discover(resources: &ResourceIndex) -> Self {
         let entries = resources.package_entries();
-        let mut metrics = BTreeMap::new();
+        let mut metrics: BTreeMap<u16, Vec<MetricRecord>> = BTreeMap::new();
         for (package, entry) in &entries {
             let Some(size) = metric_entry_size(entry) else {
                 continue;
@@ -53,13 +67,11 @@ impl FontCatalog {
             if table.size() != size {
                 continue;
             }
-            let count = table.glyph_count();
-            let replace = metrics
-                .get(&size)
-                .is_none_or(|(current, _)| count > *current);
-            if replace {
-                metrics.insert(size, (count, bytes));
-            }
+            metrics.entry(size).or_default().push(MetricRecord {
+                group: package_group(package).to_string(),
+                glyph_count: table.glyph_count(),
+                bytes,
+            });
         }
         Self { entries, metrics }
     }
@@ -75,7 +87,7 @@ impl FontCatalog {
         family: Option<&str>,
         _language: Option<&str>,
     ) -> Option<FontFace> {
-        let (_, bytes) = self.metrics.get(&size)?;
+        let records = self.metrics.get(&size)?;
         let hint = family.map(str::to_ascii_lowercase);
         let mut hinted = Vec::new();
         let mut rest = Vec::new();
@@ -86,28 +98,46 @@ impl FontCatalog {
                 continue;
             }
             let qualified = format!("{package}/{entry}");
+            let group = package_group(package).to_string();
             let is_hint = hint.as_ref().is_some_and(|family| {
                 package.to_ascii_lowercase().contains(family)
                     || entry.to_ascii_lowercase().contains(family)
             });
             if is_hint {
-                hinted.push(qualified);
+                hinted.push((qualified, group));
             } else {
-                rest.push(qualified);
+                rest.push((qualified, group));
             }
         }
-        let candidates: Vec<String> = if hinted.is_empty() { rest } else { hinted };
-        for name in candidates {
-            let Ok(image) = resources.image(&name) else {
-                continue;
-            };
-            let Ok(metrics) = MetricsTable::parse(bytes) else {
-                continue;
-            };
-            if let Ok(atlas) = Atlas::new(image.as_ref().clone(), metrics)
-                && atlas.size() == size
-            {
-                return Some(FontFace { atlas, ruby: None });
+        let candidates = if hinted.is_empty() { rest } else { hinted };
+        let mut ordered: Vec<&MetricRecord> = records
+            .iter()
+            .filter(|record| {
+                candidates
+                    .iter()
+                    .any(|(_, group)| group == &record.group)
+            })
+            .collect();
+        if ordered.is_empty() {
+            ordered.extend(records.iter());
+        }
+        ordered.sort_by_key(|record| std::cmp::Reverse(record.glyph_count));
+        for record in ordered {
+            for (name, group) in &candidates {
+                if group != &record.group {
+                    continue;
+                }
+                let Ok(image) = resources.image(name) else {
+                    continue;
+                };
+                let Ok(metrics) = MetricsTable::parse(&record.bytes) else {
+                    continue;
+                };
+                if let Ok(atlas) = Atlas::new(image.as_ref().clone(), metrics)
+                    && atlas.size() == size
+                {
+                    return Some(FontFace { atlas, ruby: None });
+                }
             }
         }
         None
@@ -155,7 +185,14 @@ fn select_font_size(sizes: &[u16], target: f32) -> Option<u16> {
 }
 
 fn metric_entry_size(name: &str) -> Option<u16> {
-    let digits = name.strip_prefix("info")?;
+    let (prefix, digits) = name.rsplit_once("info")?;
+    if !(prefix.is_empty()
+        || prefix.ends_with('_')
+        || prefix.ends_with('-')
+        || prefix.ends_with('.'))
+    {
+        return None;
+    }
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -275,10 +312,61 @@ impl FontFace {
         alpha: f32,
         default_color: [u8; 3],
     ) {
+        self.draw_layout_with_color_and_shadow(
+            canvas,
+            layout,
+            x,
+            y,
+            revealed,
+            alpha,
+            default_color,
+            None,
+        );
+    }
+
+    /// Draw a wrapped layout with an optional pixel-stamped shadow pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_layout_with_color_and_shadow(
+        &self,
+        canvas: &mut Canvas,
+        layout: &Layout,
+        x: i32,
+        y: i32,
+        revealed: usize,
+        alpha: f32,
+        default_color: [u8; 3],
+        shadow: Option<&TextShadowConfig>,
+    ) {
         let pitch = i32::from(layout.line_height.max(1));
+        if let Some(shadow) = shadow.filter(|shadow| shadow.passes.iter().any(|pass| pass.alpha != 0)) {
+            for (line_index, line) in layout.lines.iter().enumerate() {
+                let line_y = y + line_index as i32 * pitch;
+                for (glyph_index, glyph) in line.glyphs.iter().enumerate() {
+                    if glyph.index >= revealed {
+                        continue;
+                    }
+                    let half_em = i32::from(self.size() / 2);
+                    let opening_shift = if glyph_index == 0
+                        && crate::font::metrics::punctuation_class(glyph.ch as u32) == 6
+                    {
+                        half_em
+                    } else {
+                        0
+                    };
+                    self.draw_glyph_shadow(
+                        canvas,
+                        glyph.ch,
+                        x + i32::from(glyph.x) - opening_shift,
+                        line_y,
+                        alpha,
+                        shadow,
+                    );
+                }
+            }
+        }
         for (line_index, line) in layout.lines.iter().enumerate() {
             let line_y = y + line_index as i32 * pitch;
-            for glyph in &line.glyphs {
+            for (glyph_index, glyph) in line.glyphs.iter().enumerate() {
                 if glyph.index >= revealed {
                     continue;
                 }
@@ -287,10 +375,18 @@ impl FontFace {
                     .color
                     .map(|rgb| [rgb.red, rgb.green, rgb.blue])
                     .unwrap_or(default_color);
+                let half_em = i32::from(self.size() / 2);
+                let opening_shift = if glyph_index == 0
+                    && crate::font::metrics::punctuation_class(glyph.ch as u32) == 6
+                {
+                    half_em
+                } else {
+                    0
+                };
                 self.draw_glyph(
                     canvas,
                     glyph.ch,
-                    x + i32::from(glyph.x),
+                    x + i32::from(glyph.x) - opening_shift,
                     line_y,
                     color,
                     alpha,
@@ -326,14 +422,61 @@ impl FontFace {
         color: [u8; 3],
         alpha: f32,
     ) -> i32 {
+        self.draw_text_with_shadow(canvas, text, x, y, color, alpha, None)
+    }
+
+    /// Draw one line of text with an optional pixel-stamped shadow pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_with_shadow(
+        &self,
+        canvas: &mut Canvas,
+        text: &str,
+        x: i32,
+        y: i32,
+        color: [u8; 3],
+        alpha: f32,
+        shadow: Option<&TextShadowConfig>,
+    ) -> i32 {
         let chars: Vec<char> = text.chars().collect();
         let last = chars.len().saturating_sub(1);
+        if let Some(shadow) = shadow.filter(|shadow| shadow.passes.iter().any(|pass| pass.alpha != 0)) {
+            let mut pen = x;
+            for (index, ch) in chars.iter().enumerate() {
+                self.draw_glyph_shadow(canvas, *ch, pen, y, alpha, shadow);
+                pen += self.run_glyph_advance(*ch, index == 0, index == last);
+            }
+        }
         let mut pen = x;
         for (index, ch) in chars.iter().enumerate() {
             self.draw_glyph(canvas, *ch, pen, y, color, alpha);
             pen += self.run_glyph_advance(*ch, index == 0, index == last);
         }
         pen - x
+    }
+
+    fn draw_glyph_shadow(
+        &self,
+        canvas: &mut Canvas,
+        ch: char,
+        x: i32,
+        y: i32,
+        alpha: f32,
+        shadow: &TextShadowConfig,
+    ) {
+        for pass in &shadow.passes {
+            let shadow_alpha = alpha * f32::from(pass.alpha) / 255.0;
+            if shadow_alpha <= 0.0 {
+                continue;
+            }
+            self.draw_glyph(
+                canvas,
+                ch,
+                x + i32::from(pass.offset[0]),
+                y + i32::from(pass.offset[1]),
+                pass.color,
+                shadow_alpha,
+            );
+        }
     }
 
     /// Advance of one character in pixels, using the metrics table.
@@ -503,6 +646,14 @@ pub fn load_image(resources: &ResourceIndex, name: &str) -> Result<Image, LucaEr
 mod tests {
     use super::*;
     use crate::fixtures::metrics_table;
+
+    #[test]
+    fn metric_entry_size_accepts_language_suffix_tables() {
+        assert_eq!(metric_entry_size("info30"), Some(30));
+        assert_eq!(metric_entry_size("zc_info30"), Some(30));
+        assert_eq!(metric_entry_size("zcpatch_info35"), Some(35));
+        assert_eq!(metric_entry_size("infosys41"), None);
+    }
 
     #[test]
     fn font_size_selection_uses_registry_floor_and_first_fallback() {

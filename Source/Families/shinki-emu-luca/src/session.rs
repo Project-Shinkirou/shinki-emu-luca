@@ -34,6 +34,7 @@ use crate::exe::EngineProfile;
 use crate::mvt::{MvtDecoder, MvtFrame, MvtLoop};
 use crate::oracle::behavior_trace::TraceSink;
 use crate::profile::ResourceIndex;
+use crate::profile_model::{BehaviorProfile, DateCardModel, PrologueDialogModel};
 use crate::ui::{DateEyeCatchState, PrologueDialogState};
 
 /// Placement anchor for an image word when its decoded size matches the
@@ -600,10 +601,10 @@ pub fn resource_root(script_root: &str, game_root: &Path) -> PathBuf {
             game_root.join(path)
         }
     } else {
-        let files = game_root.join("files");
+        let files = game_root.join(crate::profile::default_resource_subdir());
         if files.is_dir() {
             if game_root
-                .join(crate::profile::LOCALE_PATCH_DIR)
+                .join(crate::profile::locale_patch_dir())
                 .is_dir()
             {
                 game_root.to_path_buf()
@@ -711,6 +712,7 @@ struct MessageView {
     window: MessageWindowLayout,
     voice_id: u16,
     texts: [String; 3],
+    shown_micros: u64,
 }
 
 /// Manual viewer navigation state; images load from the resource index.
@@ -1408,6 +1410,8 @@ impl Interface {
         self.window_visible
             && self.pending != PendingWait::Select
             && self.hud.has_surface()
+            && (self.config.options.jump_forward != "disable"
+                || self.config.options.jump_backward != "disable")
     }
 
     fn refresh_select_layout(&mut self) {
@@ -1637,6 +1641,7 @@ impl Interface {
                             window: window_layout,
                             voice_id,
                             texts: message.texts.clone(),
+                            shown_micros: now_micros,
                         });
                         self.push_backlog_entry(
                             BacklogKind::Message,
@@ -1824,6 +1829,7 @@ impl Interface {
                                 window: window_layout,
                                 voice_id: 0,
                                 texts: log.texts.clone(),
+                                shown_micros: now_micros,
                             });
                         } else {
                             self.message = None;
@@ -2443,17 +2449,19 @@ impl Interface {
                 self.message_window
                     .draw_window(canvas, &view.window, self.window_alpha);
                 if let Some(font) = &self.font {
+                    let shadow = self.config.message.text_shadow.as_ref();
                     if let Some(speaker) = &view.speaker {
-                        font.draw_text(
+                        font.draw_text_with_shadow(
                             canvas,
                             speaker,
                             view.window.speaker_x,
                             view.window.speaker_y,
                             view.window.speaker_color,
                             self.window_alpha,
+                            shadow,
                         );
                     }
-                    font.draw_layout_with_color(
+                    font.draw_layout_with_color_and_shadow(
                         canvas,
                         &view.layout,
                         view.window.text_x,
@@ -2461,13 +2469,14 @@ impl Interface {
                         view.feed.revealed(),
                         self.window_alpha,
                         view.window.text_color,
+                        shadow,
                     );
                     if view.feed.finished() {
                         self.message_window.draw_cursor(
                             canvas,
                             &view.window,
                             self.window_alpha,
-                            self.now_micros,
+                            self.now_micros.saturating_sub(view.shown_micros),
                         );
                     }
                     if view.voice_id != 0 {
@@ -3105,6 +3114,9 @@ struct Pump {
     save_load: Option<SaveLoadState>,
     save_manager: Option<SaveDataManager>,
     prologue_dialog: Option<PrologueDialogState>,
+    prologue_model: Option<Arc<PrologueDialogModel>>,
+    date_card_model: Option<Arc<DateCardModel>>,
+    startup_model: Option<crate::profile_model::StartupModel>,
     date_eye: Option<DateEyeCatchState>,
     save_trailer_override: Option<[u16; 8]>,
     autosave_indicator: AutosaveIndicator,
@@ -3240,6 +3252,9 @@ impl Pump {
             save_load: None,
             save_manager: None,
             prologue_dialog: None,
+            prologue_model: None,
+            date_card_model: None,
+            startup_model: None,
             date_eye: None,
             save_trailer_override: None,
             autosave_indicator: AutosaveIndicator::default(),
@@ -3504,6 +3519,22 @@ impl Pump {
         self.title_unrouted = 0;
         self.title_pending_task = None;
         self.prologue_dialog = None;
+        let behavior = match BehaviorProfile::from_env() {
+            Ok(profile) => profile,
+            Err(error) => {
+                eprintln!("shinki-emu-luca: ignoring invalid behavior profile: {error}");
+                None
+            }
+        };
+        self.date_card_model = behavior
+            .as_ref()
+            .and_then(|profile| profile.date_card_model.clone())
+            .map(Arc::new);
+        self.prologue_model = behavior
+            .as_ref()
+            .and_then(|profile| profile.prologue_dialog_model.clone())
+            .map(Arc::new);
+        self.startup_model = behavior.and_then(|profile| profile.startup_model);
         self.date_eye = None;
         self.title_transition = None;
         self.interface = Interface::new(
@@ -3676,10 +3707,14 @@ impl Pump {
             .ok()
             .and_then(|entry| entry.checked_add(1))
             .unwrap_or(0);
-        if !self.profile.is_second_recorded_variant() {
+        if let Some((var, value)) = self.startup_model.as_ref().and_then(|startup| {
+            startup
+                .save_present_flag_var
+                .map(|var| (var, startup.save_present_flag_value))
+        }) {
             self.ensure_save_manager();
             if !self.save_occupied().is_empty() {
-                vm.state_mut().set_int(12002, 1);
+                vm.state_mut().set_int(var, value);
             }
         }
         vm.begin_at(boot_slot, &boot.name, boot.script);
@@ -3789,10 +3824,16 @@ impl Pump {
                 .as_deref()
                 .is_some_and(|name| name.eq_ignore_ascii_case("DateEyeCatch"))
             {
-                let date = String::from_utf8_lossy(&request.arguments)
-                    .trim_end_matches('\0')
-                    .to_owned();
-                self.date_eye = Some(DateEyeCatchState::new(date));
+                let raw = &request.arguments;
+                let date_bytes = raw
+                    .split(|byte| *byte == 0)
+                    .next()
+                    .unwrap_or(raw);
+                let date = String::from_utf8_lossy(date_bytes).into_owned();
+                self.date_eye = Some(DateEyeCatchState::new(date, self.date_card_model.clone()));
+                // Original TASK is asynchronous: the card owns its opaque
+                // background while the script continues to its short WAIT and
+                // loads the following room underneath.
                 if let Some(vm) = self.vm.as_mut() {
                     let _ = vm.finish_pending_task(None);
                 }
@@ -3803,7 +3844,9 @@ impl Pump {
                 .is_some_and(|name| name.eq_ignore_ascii_case("PrologueDialog"));
             if is_prologue {
                 if self.prologue_dialog.is_none() {
-                    self.prologue_dialog = Some(PrologueDialogState::new());
+                    self.prologue_dialog = Some(PrologueDialogState::new(
+                        self.prologue_model.clone(),
+                    ));
                 }
                 if let Some(result) = self
                     .prologue_dialog
@@ -3812,9 +3855,15 @@ impl Pump {
                 {
                     self.prologue_dialog = None;
                     if let Some(vm) = self.vm.as_mut() {
-                        // The startup script branches on flag 15 after TASK:
-                        // YES sets 1, NO sets 0.
-                        vm.state_mut().set_int(15, result);
+                        // The profile maps the prompt result variable; the
+                        // script branches on the returned result afterwards.
+                        if let Some(var) = self
+                            .startup_model
+                            .as_ref()
+                            .and_then(|startup| startup.prologue_result_var)
+                        {
+                            vm.state_mut().set_int(var, result);
+                        }
                         if let Err(error) = vm.finish_pending_task(Some(result)) {
                             self.outcomes.errors += 1;
                             self.outcomes.last_error = Some(RuntimeFailure::classify(&error));
@@ -5308,13 +5357,8 @@ impl Pump {
     }
 
     fn title_initial_selection(&self, item_count: usize) -> Option<usize> {
-        if item_count == 0 || self.native_variant_hint() != Some(NativeVariant::Md5) {
-            None
-        } else if item_count > 1 {
-            Some(1)
-        } else {
-            Some(0)
-        }
+        let preferred = self.config.layout.title_initial_selection?;
+        (item_count > 0).then(|| preferred.min(item_count - 1))
     }
 
     fn native_variant_hint(&self) -> Option<NativeVariant> {
@@ -6973,7 +7017,7 @@ impl Pump {
         let mut drawn_frame = false;
         let mut drawn_movie = false;
         let mut transition_label: Option<&'static str> = None;
-        let title_snow_enabled = self.native_variant_hint() == Some(NativeVariant::Md5);
+        let title_snow_enabled = self.config.layout.title_snow;
         if let Some(frontend) = self.frontend.as_mut() {
             match frontend {
                 Frontend::Boot { player } => {

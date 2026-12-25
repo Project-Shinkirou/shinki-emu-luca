@@ -19,6 +19,7 @@ use crate::error::LucaError;
 use crate::exe::EngineProfile;
 use crate::param::{SystemFileKind, SystemScan};
 use crate::profile::{ResourceIndex, VariantCatalog, VariantRequest};
+use crate::profile_model::{BehaviorProfile, RuntimeModel, UiLayoutModel};
 use crate::text::render::FontFace;
 
 /// Engine fallback base width when no resolution-tagged asset is available.
@@ -103,32 +104,6 @@ fn canonical_variant_tag(tag: &str) -> String {
         "cn" | "zh" | "sc" | "chinese" | "schinese" => "zc".to_string(),
         other => other.to_string(),
     }
-}
-
-/// Split a trailing language variant token from an entry name.
-///
-/// Both separated (`name_en`) and directly appended (`nameen`) variants are
-/// recognized when the stripped base is itself a known entry name.
-fn split_entry_language<'a>(
-    name: &'a str,
-    known: &BTreeSet<String>,
-) -> (&'a str, Option<String>) {
-    if let Some((base, suffix)) = name.rsplit_once('_') {
-        let lower = suffix.to_ascii_lowercase();
-        if !base.is_empty() && LANGUAGE_VARIANT_TOKENS.contains(&lower.as_str()) {
-            return (base, Some(canonical_variant_tag(&lower)));
-        }
-    }
-    let lower = name.to_ascii_lowercase();
-    for code in LANGUAGE_VARIANT_TOKENS {
-        if lower.ends_with(code) && name.len() > code.len() {
-            let prefix = &name[..name.len() - code.len()];
-            if prefix.ends_with(|ch: char| ch.is_ascii_alphabetic()) && known.contains(prefix) {
-                return (prefix, Some(canonical_variant_tag(code)));
-            }
-        }
-    }
-    (name, None)
 }
 
 /// Display size and scale configuration.
@@ -417,8 +392,36 @@ impl Default for OptionsConfig {
     }
 }
 
-/// Message-window colour, opacity and transition settings.
+/// Profile-driven animated message indicator geometry and cadence.
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MessageIndicatorConfig {
+    pub word: u16,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub frames: u32,
+    pub frame_interval_ms: u32,
+}
+
+/// One profile-driven pixel-stamped text shadow pass.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextShadowPass {
+    pub color: [u8; 3],
+    pub alpha: u8,
+    pub offset: [i8; 2],
+}
+
+/// Profile-driven ordered pixel-stamped text shadow passes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextShadowConfig {
+    pub passes: Vec<TextShadowPass>,
+}
+
+/// Message-window colour, opacity and transition settings.
+#[derive(Clone, Debug, PartialEq)]
 pub struct MessageConfig {
     /// Opacity multiplier applied to the window frame.
     pub window_alpha: f32,
@@ -432,6 +435,10 @@ pub struct MessageConfig {
     pub cursor_alpha: f32,
     /// Microseconds used by `FADE_WINDOW` when no explicit duration is given.
     pub fade_micros: u64,
+    /// Optional profile-driven message indicator sprite and placement.
+    pub indicator: Option<MessageIndicatorConfig>,
+    /// Optional profile-driven pixel-offset shadow for message text.
+    pub text_shadow: Option<TextShadowConfig>,
 }
 
 impl Default for MessageConfig {
@@ -443,6 +450,8 @@ impl Default for MessageConfig {
             speaker_color: None,
             cursor_alpha: 1.0,
             fade_micros: DEFAULT_WINDOW_FADE_MICROS,
+            indicator: None,
+            text_shadow: None,
         }
     }
 }
@@ -458,6 +467,10 @@ pub struct UiLayout {
     pub message_speaker_left: f32,
     pub message_speaker_top: f32,
     pub message_tab_padding: f32,
+    /// Optional target rectangle as fractions `[x, y, width, height]` of the
+    /// base frame. When absent the frame keeps its aspect and sits bottom
+    /// aligned.
+    pub message_frame: Option<[f32; 4]>,
     pub indicator_right_margin: f32,
     pub indicator_bottom_margin: f32,
     pub title_logo_top: f32,
@@ -470,35 +483,112 @@ pub struct UiLayout {
     pub title_bar_alpha: f32,
     pub title_animation_ticks: u32,
     pub title_transition_ticks: u32,
+    /// Whether the title screen carries an animated snow layer.
+    pub title_snow: bool,
+    /// Zero-based initial title-menu selection, when the game preselects one.
+    pub title_initial_selection: Option<usize>,
 }
 
 impl Default for UiLayout {
+    /// Neutral layout: all geometry is supplied by the executable-keyed
+    /// behavior profile (`ui_layout_model`). Without a profile a UI subsystem
+    /// has no assumed coordinates, selection or decoration of any work.
     fn default() -> Self {
         Self {
-            message_band_top: 0.739,
-            message_text_left: 0.208,
-            message_text_top: 0.0667,
-            message_right_panel: 0.11,
-            message_speaker_left: 0.096,
-            message_speaker_top: 0.02,
-            message_tab_padding: 0.02,
-            indicator_right_margin: 0.012,
-            indicator_bottom_margin: 0.016,
-            title_logo_top: 40.0 / 1080.0,
-            title_logo_x_offset: -16.0 / 1920.0,
-            title_menu_band_top: 0.304,
-            title_menu_anchor_x: 968.0 / 1920.0,
-            title_menu_normal_x: 780.0 / 1920.0,
-            title_menu_first_top: 645.0 / 1080.0,
-            title_menu_row_step: 125.0 / 1620.0,
-            title_bar_alpha: 0.45,
-            title_animation_ticks: 60,
-            title_transition_ticks: 60,
+            message_band_top: 0.0,
+            message_text_left: 0.0,
+            message_text_top: 0.0,
+            message_right_panel: 0.0,
+            message_speaker_left: 0.0,
+            message_speaker_top: 0.0,
+            message_tab_padding: 0.0,
+            message_frame: None,
+            indicator_right_margin: 0.0,
+            indicator_bottom_margin: 0.0,
+            title_logo_top: 0.0,
+            title_logo_x_offset: 0.0,
+            title_menu_band_top: 0.0,
+            title_menu_anchor_x: 0.0,
+            title_menu_normal_x: 0.0,
+            title_menu_first_top: 0.0,
+            title_menu_row_step: 0.0,
+            title_bar_alpha: 0.0,
+            title_animation_ticks: 1,
+            title_transition_ticks: 1,
+            title_snow: false,
+            title_initial_selection: None,
         }
     }
 }
 
 impl UiLayout {
+    /// Apply geometry and title behavior from a behavior profile.
+    pub fn apply_model(&mut self, model: &UiLayoutModel) {
+        if let Some(value) = model.message_band_top {
+            self.message_band_top = value;
+        }
+        if let Some(value) = model.message_text_left {
+            self.message_text_left = value;
+        }
+        if let Some(value) = model.message_text_top {
+            self.message_text_top = value;
+        }
+        if let Some(value) = model.message_right_panel {
+            self.message_right_panel = value;
+        }
+        if let Some(value) = model.message_speaker_left {
+            self.message_speaker_left = value;
+        }
+        if let Some(value) = model.message_speaker_top {
+            self.message_speaker_top = value;
+        }
+        if let Some(value) = model.message_tab_padding {
+            self.message_tab_padding = value;
+        }
+        if let Some(value) = model.message_frame {
+            self.message_frame = Some(value);
+        }
+        if let Some(value) = model.indicator_right_margin {
+            self.indicator_right_margin = value;
+        }
+        if let Some(value) = model.indicator_bottom_margin {
+            self.indicator_bottom_margin = value;
+        }
+        if let Some(value) = model.title_logo_top {
+            self.title_logo_top = value;
+        }
+        if let Some(value) = model.title_logo_x_offset {
+            self.title_logo_x_offset = value;
+        }
+        if let Some(value) = model.title_menu_band_top {
+            self.title_menu_band_top = value;
+        }
+        if let Some(value) = model.title_menu_anchor_x {
+            self.title_menu_anchor_x = value;
+        }
+        if let Some(value) = model.title_menu_normal_x {
+            self.title_menu_normal_x = value;
+        }
+        if let Some(value) = model.title_menu_first_top {
+            self.title_menu_first_top = value;
+        }
+        if let Some(value) = model.title_menu_row_step {
+            self.title_menu_row_step = value;
+        }
+        if let Some(value) = model.title_bar_alpha {
+            self.title_bar_alpha = value;
+        }
+        if let Some(value) = model.title_animation_ticks {
+            self.title_animation_ticks = value;
+        }
+        if let Some(value) = model.title_transition_ticks {
+            self.title_transition_ticks = value;
+        }
+        if let Some(value) = model.title_snow {
+            self.title_snow = value;
+        }
+        self.title_initial_selection = model.title_initial_selection;
+    }
     pub fn message_band_top(&self, height: u32) -> i32 {
         (height as f32 * self.message_band_top).round() as i32
     }
@@ -576,27 +666,32 @@ pub struct GlobalConfig {
     pub message: MessageConfig,
     pub task: crate::task::TaskCompatConfig,
     pub catalog: VariantCatalog,
+    pub runtime_model: Option<RuntimeModel>,
     pub extra: BTreeMap<String, String>,
     pub diagnostics: ConfigDiagnostics,
 }
 
 /// Host UI language tag used when configuration carries no explicit language.
-fn os_language_tag() -> Option<&'static str> {
+fn os_language_tag(model: Option<&RuntimeModel>) -> Option<String> {
     #[cfg(windows)]
     {
         unsafe extern "system" {
             fn GetUserDefaultUILanguage() -> u16;
         }
-        let lang = unsafe { GetUserDefaultUILanguage() } & 0x03ff;
-        match lang {
-            0x04 => Some("zc"),
-            0x09 => Some("en"),
-            0x11 => Some("ja"),
+        let lcid = unsafe { GetUserDefaultUILanguage() } & 0x03ff;
+        if let Some(model) = model {
+            return model.os_language(lcid).map(str::to_owned);
+        }
+        match lcid {
+            0x04 => Some("zc".to_string()),
+            0x09 => Some("en".to_string()),
+            0x11 => Some("ja".to_string()),
             _ => None,
         }
     }
     #[cfg(not(windows))]
     {
+        let _ = model;
         None
     }
 }
@@ -626,6 +721,7 @@ impl GlobalConfig {
             message: MessageConfig::default(),
             task: crate::task::TaskCompatConfig::default(),
             catalog: VariantCatalog::new(),
+            runtime_model: None,
             extra: BTreeMap::new(),
             diagnostics: ConfigDiagnostics::default(),
         }
@@ -635,6 +731,10 @@ impl GlobalConfig {
     /// resources.
     pub fn engine_defaults(profile: Option<&EngineProfile>, index: &ResourceIndex) -> Self {
         let mut diagnostics = ConfigDiagnostics::default();
+        let behavior = BehaviorProfile::from_env().ok().flatten();
+        let runtime_model = behavior
+            .as_ref()
+            .and_then(|behavior| behavior.runtime_model.clone());
         let (base_width, base_height) = match detect_base_resolution(index) {
             Some(width) => {
                 diagnostics.resolution_from_assets = true;
@@ -642,19 +742,97 @@ impl GlobalConfig {
             }
             None => (ENGINE_FALLBACK_WIDTH, ENGINE_FALLBACK_HEIGHT),
         };
-        let language = profile
+        let profile_language = profile
             .and_then(|engine| engine.default_language())
             .unwrap_or_else(|| "default".to_string());
-        if language != "default" {
+        let profile_language = runtime_model
+            .as_ref()
+            .and_then(|model| model.canonical_language(&profile_language))
+            .map(str::to_owned)
+            .unwrap_or(profile_language);
+        let language = if let Some(tag) = os_language_tag(runtime_model.as_ref()) {
+            tag
+        } else if profile_language != "default" {
             diagnostics.language_from_profile = true;
-        }
-        let language = if diagnostics.language_from_profile {
-            os_language_tag()
-                .map(str::to_owned)
-                .unwrap_or(language)
+            profile_language
         } else {
-            language
+            "default".to_string()
         };
+        let mut message = MessageConfig::default();
+        let mut text = TextConfig::default();
+        let mut layout = UiLayout::default();
+        if let Some(model) = behavior
+            .as_ref()
+            .and_then(|behavior| behavior.ui_layout_model.as_ref())
+        {
+            layout.apply_model(model);
+        }
+        if let Some(model) = behavior
+            .as_ref()
+            .and_then(|behavior| behavior.message_window_model.as_ref())
+        {
+            if let Some(tint) = model.tint {
+                message.window_tint = Some(tint);
+            }
+            if let Some(alpha) = model.alpha {
+                message.window_alpha = f32::from(alpha) / 255.0;
+            }
+            if let Some(placement) = &model.placement {
+                layout.message_frame = Some([
+                    placement.x / placement.reference_width as f32,
+                    placement.y / placement.reference_height as f32,
+                    placement.width / placement.reference_width as f32,
+                    placement.height / placement.reference_height as f32,
+                ]);
+            }
+            if let Some(value) = model.text_left {
+                layout.message_text_left = value;
+            }
+            if let Some(value) = model.text_top {
+                layout.message_text_top = value;
+            }
+            if let Some(value) = model.speaker_left {
+                layout.message_speaker_left = value;
+            }
+            if let Some(value) = model.speaker_top {
+                layout.message_speaker_top = value;
+            }
+            if let Some(color) = model.text_color {
+                message.text_color = Some(color);
+            }
+            if let Some(color) = model.speaker_color {
+                message.speaker_color = Some(color);
+            }
+            if let Some(size) = model.font_size {
+                text.font_size = Some(size);
+            }
+            if let Some(shadow) = &model.text_shadow {
+                message.text_shadow = Some(TextShadowConfig {
+                    passes: shadow
+                        .passes
+                        .iter()
+                        .map(|pass| TextShadowPass {
+                            color: pass.color.unwrap_or([0, 0, 0]),
+                            alpha: pass.alpha.unwrap_or(0),
+                            offset: pass.offset,
+                        })
+                        .collect(),
+                });
+            }
+            if let Some(indicator) = &model.indicator {
+                message.indicator = Some(MessageIndicatorConfig {
+                    word: indicator.word,
+                    x: indicator.x / indicator.reference_width as f32,
+                    y: indicator.y / indicator.reference_height as f32,
+                    width: indicator.frame_width as f32 / indicator.reference_width as f32,
+                    height: indicator.frame_height as f32 / indicator.reference_height as f32,
+                    frame_width: indicator.frame_width,
+                    frame_height: indicator.frame_height,
+                    frames: indicator.frames,
+                    frame_interval_ms: indicator.frame_interval_ms,
+                });
+            }
+        }
         Self {
             language,
             font_family: None,
@@ -666,14 +844,15 @@ impl GlobalConfig {
                 frame_width: None,
                 frame_height: None,
             },
-            text: TextConfig::default(),
+            text,
             audio: AudioConfig::default(),
             reading: ReadingConfig::default(),
             options: OptionsConfig::default(),
-            layout: UiLayout::default(),
-            message: MessageConfig::default(),
+            layout,
+            message,
             task: crate::task::TaskCompatConfig::default(),
             catalog: VariantCatalog::new(),
+            runtime_model,
             extra: BTreeMap::new(),
             diagnostics,
         }
@@ -730,7 +909,76 @@ impl GlobalConfig {
 
     /// Canonical tag of the configured language.
     pub fn language_tag(&self) -> String {
-        language_tag(&self.language)
+        self.canonical_language(&self.language)
+    }
+
+    fn canonical_language(&self, value: &str) -> String {
+        self.runtime_model
+            .as_ref()
+            .and_then(|model| model.canonical_language(value))
+            .map(str::to_owned)
+            .unwrap_or_else(|| language_tag(value))
+    }
+
+    pub fn language_label(&self, tag: &str) -> String {
+        self.runtime_model
+            .as_ref()
+            .and_then(|model| model.label(tag))
+            .map(str::to_owned)
+            .unwrap_or_else(|| language_label(tag))
+    }
+
+    fn variant_tag(&self, token: &str) -> Option<String> {
+        if let Some(model) = self.runtime_model.as_ref()
+            && let Some(tag) = model.variant_language(token)
+        {
+            return Some(tag.to_owned());
+        }
+        if LANGUAGE_VARIANT_TOKENS.contains(&token) {
+            Some(canonical_variant_tag(token))
+        } else {
+            None
+        }
+    }
+
+    fn split_entry_language<'a>(
+        &self,
+        name: &'a str,
+        known: &BTreeSet<String>,
+    ) -> (&'a str, Option<String>) {
+        let model_tokens: Vec<&str> = self
+            .runtime_model
+            .as_ref()
+            .map(|model| model.variant_tokens().collect())
+            .unwrap_or_default();
+        let has_token = |token: &str| {
+            if self.runtime_model.is_some() {
+                model_tokens.iter().any(|candidate| candidate.eq_ignore_ascii_case(token))
+            } else {
+                LANGUAGE_VARIANT_TOKENS.contains(&token)
+            }
+        };
+        if let Some((base, suffix)) = name.rsplit_once('_') {
+            let lower = suffix.to_ascii_lowercase();
+            if !base.is_empty() && has_token(&lower) {
+                return (base, self.variant_tag(&lower));
+            }
+        }
+        let lower = name.to_ascii_lowercase();
+        for code in if self.runtime_model.is_some() {
+            model_tokens.clone()
+        } else {
+            LANGUAGE_VARIANT_TOKENS.to_vec()
+        } {
+            let code_lower = code.to_ascii_lowercase();
+            if lower.ends_with(&code_lower) && name.len() > code.len() {
+                let prefix = &name[..name.len() - code.len()];
+                if prefix.ends_with(|ch: char| ch.is_ascii_alphabetic()) && known.contains(prefix) {
+                    return (prefix, self.variant_tag(&code_lower));
+                }
+            }
+        }
+        (name, None)
     }
 
     /// Languages available in the running game's resources, default first.
@@ -739,17 +987,28 @@ impl GlobalConfig {
         let known: BTreeSet<String> = names.iter().cloned().collect();
         let mut tags: BTreeSet<String> = BTreeSet::new();
         for name in &names {
-            if let (_, Some(tag)) = split_entry_language(name, &known) {
+            if let (_, Some(tag)) = self.split_entry_language(name, &known) {
                 tags.insert(tag);
             }
         }
-        tags.insert("ja".to_string());
+        let default_tag = self
+            .runtime_model
+            .as_ref()
+            .and_then(|model| model.default_language().map(str::to_owned))
+            .unwrap_or_else(|| "ja".to_string());
+        tags.insert(default_tag);
         let current = self.language_tag();
         tags.insert(current.clone());
+        let preferred: Vec<String> = self
+            .runtime_model
+            .as_ref()
+            .map(|model| model.preferred_order.clone())
+            .filter(|order| !order.is_empty())
+            .unwrap_or_else(|| vec!["ja".to_string(), "en".to_string(), "zc".to_string()]);
         let mut ordered: Vec<String> = Vec::new();
-        for preferred in ["ja", "en", "zc"] {
-            if tags.remove(preferred) {
-                ordered.push(preferred.to_string());
+        for preferred in preferred {
+            if tags.remove(&preferred) {
+                ordered.push(preferred);
             }
         }
         ordered.extend(tags);
@@ -757,7 +1016,7 @@ impl GlobalConfig {
             .into_iter()
             .map(|tag| LanguageOption {
                 language: tag.clone(),
-                label: language_label(&tag),
+                label: self.language_label(&tag),
                 tag,
             })
             .collect()
@@ -772,7 +1031,7 @@ impl GlobalConfig {
         let known: BTreeSet<String> = names.iter().cloned().collect();
         let mut groups: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
         for name in names {
-            let (base, suffix_tag) = split_entry_language(&name, &known);
+            let (base, suffix_tag) = self.split_entry_language(&name, &known);
             let logical = self.catalog.logical_name(base);
             groups.entry(logical).or_default().push((name, suffix_tag));
         }
@@ -782,13 +1041,22 @@ impl GlobalConfig {
             let mut best: Option<((u8, u8), String)> = None;
             for (name, suffix_tag) in entries {
                 let traits = self.catalog.traits_of(&name);
-                let candidate_tag = suffix_tag
-                    .or_else(|| traits.language.as_deref().map(canonical_variant_tag));
+                let candidate_tag = suffix_tag.or_else(|| {
+                    traits
+                        .language
+                        .as_deref()
+                        .map(|tag| self.canonical_language(tag))
+                });
                 let language_score = match candidate_tag {
                     Some(tag) if tag == active_tag => 2u8,
                     Some(_) => 0u8,
                     None => {
-                        if active_tag == "ja" {
+                        let default_tag = self
+                            .runtime_model
+                            .as_ref()
+                            .and_then(|model| model.default_language())
+                            .unwrap_or("ja");
+                        if active_tag == default_tag {
                             2u8
                         } else {
                             1u8
@@ -819,7 +1087,12 @@ impl GlobalConfig {
     /// Resolve the body face from this configuration's text settings.
     pub fn body_font(&self, resources: &ResourceIndex) -> Option<FontFace> {
         let language = self.language_tag();
-        let language_hint = (language == "zc").then(|| "zc".to_string());
+        let language_hint = self
+            .runtime_model
+            .as_ref()
+            .and_then(|model| model.font_hint(&language))
+            .map(str::to_owned)
+            .or_else(|| (language == "zc").then(|| "zc".to_string()));
         FontFace::load_body_for_language(
             resources,
             &self.text,
@@ -1361,6 +1634,18 @@ impl GlobalConfig {
     /// layouts (variant A `config2.dat` and variant B `config.dat` screen
     /// mode). The native document bytes are never rewritten here; unknown
     /// payload fields stay opaque.
+    fn is_native_config_file(&self, name: &str) -> bool {
+        if let Some(model) = self.runtime_model.as_ref()
+            && !model.config_file_names().is_empty()
+        {
+            return model
+                .config_file_names()
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(name));
+        }
+        name.eq_ignore_ascii_case("config.dat") || name.eq_ignore_ascii_case("config2.dat")
+    }
+
     pub fn apply_native_engine_fields(
         &mut self,
         scan: &SystemScan,
@@ -1368,9 +1653,7 @@ impl GlobalConfig {
     ) -> Vec<ConfigIssue> {
         let mut issues = Vec::new();
         for file in &scan.files {
-            if !file.name.eq_ignore_ascii_case("config.dat")
-                && !file.name.eq_ignore_ascii_case("config2.dat")
-            {
+            if !self.is_native_config_file(&file.name) {
                 continue;
             }
             let Ok(document) = native::parse(&file.bytes) else {
@@ -1403,8 +1686,7 @@ impl GlobalConfig {
         let mut issues = Vec::new();
         for file in &scan.files {
             self.diagnostics.system_files += 1;
-            let lower_name = file.name.to_ascii_lowercase();
-            if matches!(lower_name.as_str(), "config.dat" | "config2.dat")
+            if self.is_native_config_file(&file.name)
                 && let Ok(document) = native::parse(&file.bytes)
             {
                 self.diagnostics.preserved_files += 1;
