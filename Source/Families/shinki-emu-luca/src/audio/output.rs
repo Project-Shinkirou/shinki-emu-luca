@@ -16,6 +16,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+#[cfg(target_env = "ohos")]
+mod ohos;
+#[cfg(target_env = "ohos")]
+use ohos::NativeAudioOutput;
+#[cfg(not(target_env = "ohos"))]
 use shinki_emu_sdk::NativeAudioOutput;
 
 use crate::audio::mixer::{

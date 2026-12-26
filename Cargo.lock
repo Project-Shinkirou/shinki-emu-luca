@@ -3219,7 +3219,7 @@ dependencies = [
 
 [[package]]
 name = "shinki-emu-core-shinki-emu-luca"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "shinki-emu-luca",
 ]
@@ -3234,11 +3234,13 @@ dependencies = [
 
 [[package]]
 name = "shinki-emu-luca"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "image",
  "memchr",
+ "roukaku-platform",
+ "roukaku-platform-common",
  "serde",
  "serde_json",
  "sha2",

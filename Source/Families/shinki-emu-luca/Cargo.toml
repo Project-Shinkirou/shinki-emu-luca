@@ -29,7 +29,16 @@ flate2 = { version = "1.1.10", default-features = false, features = ["rust_backe
 shinki-emu-abi.workspace = true
 # Video decode for MOVIE and loose WebM files; runtime provides the shared
 # configuration/descriptor value types used by the family layer.
-shinki-emu-sdk = { workspace = true, features = ["video", "runtime", "device-audio"] }
+shinki-emu-sdk = { workspace = true, features = ["video", "runtime"] }
+
+# CPAL treats OpenHarmony as desktop Linux. Use CoreKit's OHAudio sink
+# there and keep the shared paced NullAudioDevice for automation.
+[target.'cfg(not(target_env = "ohos"))'.dependencies]
+shinki-emu-sdk = { workspace = true, features = ["device-audio"] }
+
+[target.'cfg(target_env = "ohos")'.dependencies]
+roukaku-platform = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "ff990a944414a4a518163dea42ac31315f1ade55" }
+roukaku-platform-common = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "ff990a944414a4a518163dea42ac31315f1ade55" }
 
 [build-dependencies]
 shinki-emu-build.workspace = true

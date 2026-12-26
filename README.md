@@ -104,7 +104,9 @@ Standalone core builds are produced for:
 
 iOS and OpenHarmony arm64 builds are inputs for signed host assembly. They
 require a matching host build. The release archives alone do not establish
-device compatibility. Web hosts are outside this native build matrix.
+device compatibility. OpenHarmony uses CoreKit's OHAudio sink for native
+playback. Only an explicit null-device request starts the clocked PCM test
+queue. Web hosts are outside this native build matrix.
 
 ## License
 

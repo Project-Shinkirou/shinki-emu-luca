@@ -22,6 +22,14 @@ The core links crates from
   included in the generated Rust license report when the crate is resolved
   for the target.
 
+## Roukaku platform audio
+
+The OpenHarmony target uses the Roukaku platform queue and clocked null
+device from the same revision as CoreKit. The source for both platform
+crates is available at
+<https://github.com/Project-Shinkirou/RoukakuEngine/tree/ff990a944414a4a518163dea42ac31315f1ade55>.
+Their licenses are recorded in the per-target Rust license report.
+
 ## Noto Sans JP and Noto Sans SC font licenses
 
 `Assets/Fonts/OFL-NotoSansJP.txt` and `Assets/Fonts/OFL-NotoSansSC.txt`
