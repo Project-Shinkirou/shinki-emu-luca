@@ -19,6 +19,8 @@ use crate::vm::audio::Volume;
 
 /// Sample rate of the mixer and of every recorded stream.
 pub const SAMPLE_RATE: u32 = 48_000;
+mod resume;
+pub use resume::{AudioResume, AudioSnapshot};
 /// Interleaved channel count of the mixer output.
 pub const CHANNELS: usize = 2;
 /// Legacy SE channel count (batch-volume table and original mixer API).
@@ -40,6 +42,7 @@ const BLOCK_FRAMES: usize = 1024;
 /// frames written; zero means the stream ended. `restart` rewinds to the first
 /// frame and is only required by looping BGM voices.
 pub trait Source {
+    fn asset_word(&self) -> Option<u32> {None}
     fn read(&mut self, out: &mut [f32]) -> usize;
 
     fn restart(&mut self) -> bool {
@@ -48,7 +51,7 @@ pub trait Source {
 }
 
 /// Frames `[start, end)` replayed when a BGM stream reaches `end`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LoopPoint {
     /// First frame of the loop region, inclusive.
     pub start: u64,
@@ -299,7 +302,13 @@ impl Voice {
             return false;
         }
         self.position = 0;
-        let mut remaining = point.start;
+        if self.discard_to(point.start) { return true; }
+        *underruns = underruns.saturating_add(1);
+        false
+    }
+
+    fn discard_to(&mut self, target:u64)->bool {
+        let mut remaining = target.saturating_sub(self.position);
         let mut discard = [0.0f32; 256];
         while remaining > 0 {
             let chunk = remaining.min((discard.len() / CHANNELS) as u64) as usize;
@@ -308,7 +317,6 @@ impl Voice {
                 .read(&mut discard[..chunk * CHANNELS])
                 .min(chunk);
             if got == 0 {
-                *underruns = underruns.saturating_add(1);
                 return false;
             }
             remaining -= got as u64;
@@ -318,7 +326,7 @@ impl Voice {
     }
 }
 
-struct BgmVoice {
+struct FadingVoice {
     voice: Voice,
     fade: Level,
     stopping: bool,
@@ -327,12 +335,15 @@ struct BgmVoice {
 /// Pull-based mixer with one BGM crossfade set, [`SE_CHANNELS`] effect slots
 /// and voice lines.
 pub struct Mixer {
+    pub(super) movie: Option<super::movie::MovieMix>,
     master: Level,
+    user_bgm: Level,
+    user_se: Level,
     bgm_level: Level,
     se_levels: Vec<Level>,
     voice_level: Level,
-    bgms: Vec<BgmVoice>,
-    se: Vec<Option<Voice>>,
+    bgms: Vec<FadingVoice>,
+    se: Vec<Option<FadingVoice>>,
     voices: Vec<Voice>,
     voice_policy: VoiceInterrupt,
     underruns: u64,
@@ -349,6 +360,9 @@ impl Mixer {
     pub fn new() -> Self {
         Self {
             master: Level::unity(),
+            user_bgm: Level::unity(),
+            user_se: Level::unity(),
+            movie: None,
             bgm_level: Level::unity(),
             se_levels: vec![Level::unity(); SE_OBJECT_CHANNELS],
             voice_level: Level::unity(),
@@ -371,12 +385,23 @@ impl Mixer {
         self.underruns
     }
 
+    pub(super) fn active_channels(&self) -> (u32, usize) {
+        let mask = self.se.iter().enumerate().fold(0, |mask, (index, entry)| {
+            mask | (u32::from(entry.is_some()) << index)
+        });
+        (mask, self.voices.len())
+    }
+
     pub fn set_master_volume(&mut self, volume: f32, frames: u64) {
         self.master.set(sanitize(volume), frames);
     }
 
     pub fn set_bgm_volume(&mut self, volume: f32, frames: u64) {
-        self.bgm_level.set(sanitize(volume), frames);
+        self.user_bgm.set(sanitize(volume), frames);
+    }
+
+    pub fn set_output_se_volume(&mut self, volume: f32, frames: u64) {
+        self.user_se.set(sanitize(volume), frames);
     }
 
     /// Set one legacy SE channel gain (`0..16`); an out-of-range channel
@@ -417,12 +442,12 @@ impl Mixer {
     }
 
     /// Apply a decoded `VOLUME` record: the level word is a half float and the
-    /// optional trailing `u16` is taken as a ramp length in frames (the exact
-    /// fade unit remains `[open]`). Target 1 with a negative/0xFF channel
+    /// optional duration uses the script clock, converted once at the mixer
+    /// boundary. Target 1 with a negative/0xFF channel
     /// covers all 16 batch SE channels; other values target one channel.
     pub fn apply_volume(&mut self, volume: &Volume) {
         let level = sanitize(half_float(volume.level));
-        let frames = u64::from(volume.duration.unwrap_or(0));
+        let frames = fade_frames_from_ticks(volume.duration.unwrap_or(0));
         match crate::vm::audio::decode_volume_scope(volume.target, volume.channel) {
             crate::vm::audio::VolumeScope::Bgm => self.bgm_level.set(level, frames),
             crate::vm::audio::VolumeScope::SeSingle(channel) => {
@@ -455,15 +480,19 @@ impl Mixer {
             self.bgms.clear();
         } else {
             for bgm in &mut self.bgms {
+                if !bgm.stopping {
+                    bgm.fade = Level::constant(bgm.fade.value_at(0) * self.bgm_level.value_at(0));
+                }
                 bgm.stopping = true;
                 bgm.fade.set(0.0, fade_frames);
             }
         }
+        self.bgm_level=Level::unity();
         let mut fade = Level::constant(if fade_frames == 0 { 1.0 } else { 0.0 });
         if fade_frames > 0 {
             fade.set(1.0, fade_frames);
         }
-        self.bgms.push(BgmVoice {
+        self.bgms.push(FadingVoice {
             voice: Voice::new(source, loop_point),
             fade,
             stopping: false,
@@ -477,6 +506,9 @@ impl Mixer {
             return;
         }
         for bgm in &mut self.bgms {
+            if !bgm.stopping {
+                bgm.fade = Level::constant(bgm.fade.value_at(0) * self.bgm_level.value_at(0));
+            }
             bgm.stopping = true;
             bgm.fade.set(0.0, fade_frames);
         }
@@ -485,25 +517,34 @@ impl Mixer {
     /// Play a one-shot effect on a legacy SE channel (`0..16`), replacing
     /// what was on that channel. Returns `false` for an out-of-range channel.
     pub fn play_se(&mut self, channel: usize, source: Box<dyn Source>) -> bool {
-        if channel >= SE_CHANNELS {
-            return false;
-        }
-        let Some(slot) = self.se.get_mut(channel) else {
-            return false;
-        };
-        *slot = Some(Voice::new(source, None));
-        true
+        channel < SE_CHANNELS && self.play_se_object(channel, source)
     }
 
     /// Play a one-shot effect on any engine SE object slot (`0..24`).
     pub fn play_se_object(&mut self, channel: usize, source: Box<dyn Source>) -> bool {
-        if channel >= SE_OBJECT_CHANNELS {
-            return false;
-        }
+        self.start_effect(channel, source, None, 1.0, 0)
+    }
+
+    pub fn start_effect(&mut self, channel: usize, source: Box<dyn Source>,
+        region: Option<LoopPoint>, volume: f32, frames: u64) -> bool {
         let Some(slot) = self.se.get_mut(channel) else {
             return false;
         };
-        *slot = Some(Voice::new(source, None));
+        let mut fade = Level::constant(0.0);
+        fade.set(sanitize(volume), frames);
+        *slot = Some(FadingVoice { voice: Voice::new(source, region), fade, stopping: false });
+        true
+    }
+
+    pub fn fade_effect(&mut self, channel: usize, frames: u64) -> bool {
+        if frames == 0 {
+            return self.stop_se_object(channel);
+        }
+        let Some(Some(slot)) = self.se.get_mut(channel) else {
+            return false;
+        };
+        slot.fade.set(0.0, frames);
+        slot.stopping = true;
         true
     }
 
@@ -533,6 +574,12 @@ impl Mixer {
     pub fn stop_all_se(&mut self) {
         for slot in &mut self.se {
             *slot = None;
+        }
+    }
+
+    pub fn fade_all_se(&mut self, frames:u64) {
+        for channel in 0..self.se.len() {
+            self.fade_effect(channel,frames);
         }
     }
 
@@ -601,8 +648,9 @@ impl Mixer {
             for bgm in &mut self.bgms {
                 let written = bgm.voice.read_frames(scratch, &mut self.underruns);
                 for frame in 0..written {
+                    let script = if bgm.stopping {1.0} else {self.bgm_level.value_at(frame as u64)};
                     let gain = bgm.fade.value_at(frame as u64)
-                        * self.bgm_level.value_at(frame as u64);
+                        * self.user_bgm.value_at(frame as u64) * script;
                     let index = frame * CHANNELS;
                     out[index] += scratch[index] * gain;
                     out[index + 1] += scratch[index + 1] * gain;
@@ -613,15 +661,17 @@ impl Mixer {
                 let Some(voice) = self.se[channel].as_mut() else {
                     continue;
                 };
-                let written = voice.read_frames(scratch, &mut self.underruns);
+                let written = voice.voice.read_frames(scratch, &mut self.underruns);
                 let level = self.se_levels[channel];
                 for frame in 0..written {
-                    let gain = level.value_at(frame as u64);
+                    let gain = level.value_at(frame as u64) * voice.fade.value_at(frame as u64)
+                        * self.user_se.value_at(frame as u64);
                     let index = frame * CHANNELS;
                     out[index] += scratch[index] * gain;
                     out[index + 1] += scratch[index + 1] * gain;
                 }
-                if voice.is_dead() {
+                voice.fade.advance(block);
+                if voice.voice.is_dead() || (voice.stopping && voice.fade.settled_at(0.0)) {
                     self.se[channel] = None;
                 }
             }
@@ -641,6 +691,8 @@ impl Mixer {
             bgm.fade.advance(block);
         }
         self.bgm_level.advance(block);
+        self.user_bgm.advance(block);
+        self.user_se.advance(block);
         for level in &mut self.se_levels {
             level.advance(block);
         }
@@ -650,6 +702,9 @@ impl Mixer {
             .retain(|bgm| !bgm.voice.is_dead() && !(bgm.stopping && bgm.fade.settled_at(0.0)));
         self.voices.retain(|voice| !voice.is_dead());
 
+        if let Some(movie) = &mut self.movie {
+            movie.add(out);
+        }
         for frame in 0..frames {
             let gain = self.master.value_at(frame as u64);
             let index = frame * CHANNELS;
@@ -682,6 +737,7 @@ fn bound(sample: f32) -> f32 {
 /// being resampled, and mono is duplicated to both channels. The shared bytes
 /// let a loop rebuild its decoder without copying the entry again.
 pub struct TrackSource {
+    word: Option<u32>,
     bytes: Arc<Vec<u8>>,
     track: Track,
     channels: u32,
@@ -690,6 +746,12 @@ pub struct TrackSource {
 }
 
 impl TrackSource {
+    pub(crate) fn open_word(bytes:Arc<Vec<u8>>,word:u32) -> Result<Self,LucaError>{
+        let mut track=Self::open(bytes)?;
+        track.word=Some(word);
+        Ok(track)
+    }
+
     pub fn open(bytes: Arc<Vec<u8>>) -> Result<Self, LucaError> {
         let track = audio::open_shared(Arc::clone(&bytes))?;
         if track.sample_rate() != SAMPLE_RATE {
@@ -706,6 +768,7 @@ impl TrackSource {
         }
         Ok(Self {
             bytes,
+            word:None,
             track,
             channels,
             pending: Vec::new(),
@@ -715,6 +778,8 @@ impl TrackSource {
 }
 
 impl Source for TrackSource {
+    fn asset_word(&self)->Option<u32>{self.word}
+
     fn read(&mut self, out: &mut [f32]) -> usize {
         let frames = out.len() / CHANNELS;
         let mut filled = 0usize;
@@ -808,6 +873,33 @@ mod tests {
     }
 
     #[test]
+    fn output_preference_and_script_gains_are_independent() {
+        struct Ones;
+        impl Source for Ones {
+            fn read(&mut self,out:&mut [f32])->usize {out.fill(1.0);out.len()/2}
+        }
+        let mut m=Mixer::new();
+        m.set_bgm_volume(0.5,0);
+        m.play_bgm(Box::new(Ones),None,0);
+        m.apply_volume(&Volume{target:0,channel:0,level:0x3800,duration:None,fade2:None});
+        let mut out=[0.;2];
+        m.pull(&mut out);
+        assert_eq!(out,[0.25;2]);
+        m.play_bgm(Box::new(Ones),None,0);
+        m.pull(&mut out);
+        assert_eq!(out,[0.5;2]);
+        m.stop_bgm(0);
+        m.set_output_se_volume(0.25,0);
+        m.play_se(0,Box::new(Ones));
+        m.apply_volume(&Volume{target:1,channel:0,level:0x3800,duration:None,fade2:None});
+        m.pull(&mut out);
+        assert_eq!(out,[0.125;2]);
+        m.fade_all_se(48);
+        m.pull(&mut [0.0;96]);
+        assert_eq!(m.active_channels().0,0);
+    }
+
+    #[test]
     fn legacy_se_api_stays_16_while_object_api_reaches_24() {
         assert_eq!(SE_CHANNELS, 16);
         assert_eq!(SE_OBJECT_CHANNELS, 24);
@@ -875,8 +967,7 @@ mod tests {
         }
         assert_eq!(mixer.se_levels[7].value_at(0), 1.0);
 
-        // Existing fade duration semantics stay frame-based (unit remains
-        // open): a 10-frame ramp from unity to zero.
+        // Ten script ticks become 166 ms at the existing conversion boundary.
         mixer.apply_volume(&Volume {
             target: 0,
             channel: 0,
@@ -885,7 +976,9 @@ mod tests {
             fade2: None,
         });
         assert_eq!(mixer.bgm_level.value_at(0), 1.0);
-        assert_eq!(mixer.bgm_level.value_at(10), 0.0);
+        assert!(mixer.bgm_level.value_at(10)>0.99);
+        assert_eq!(mixer.bgm_level.value_at(3984), 0.5);
+        assert_eq!(mixer.bgm_level.value_at(7968), 0.0);
     }
 
     #[test]

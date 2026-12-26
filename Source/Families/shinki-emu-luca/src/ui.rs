@@ -25,6 +25,15 @@ pub mod message_win;
 pub mod options;
 pub mod prologue_dialog;
 pub mod save_load;
+pub(crate) mod scenario_map;
+pub(crate) mod calendar;
+pub(crate) mod manual;
+pub(crate) mod display;
+pub(crate) mod records;
+pub(crate) mod modal;
+pub(crate) mod shop;
+pub(crate) mod stage;
+pub(crate) mod panel;
 pub mod snow;
 pub mod voice_music;
 pub mod select;
@@ -223,6 +232,7 @@ pub struct TitleScreen {
     pub animation: TitleAnimationPlan,
     pub audio: TitleAudioPlan,
     pub menu_routes: Vec<TitleMenuAction>,
+    pub(crate) alternate: Option<title::pages::Flip>,
     pub transition_ticks: u32,
     pub items: Vec<MenuItem>,
     pub design_scale: f32,
@@ -381,6 +391,10 @@ fn blend_pixel_over(destination: &mut [u8], pixel: &[u8], alpha: f32) {
     if scaled_alpha == 0 {
         return;
     }
+    if destination[3] == u8::MAX {
+        crate::scene::canvas::over_opaque(destination,pixel,scaled_alpha);
+        return;
+    }
     let source_alpha = f32::from(scaled_alpha) / 255.0;
     let destination_alpha = f32::from(destination[3]) / 255.0;
     let out_alpha = source_alpha + destination_alpha * (1.0 - source_alpha);
@@ -414,6 +428,14 @@ pub fn draw_image(
     dest_height: u32,
     alpha: f32,
 ) {
+    draw_image_blended(canvas,image,[src_x,src_y,src_width,src_height],[dest_x,dest_y],
+        [dest_width,dest_height],alpha,0);
+}
+
+pub(crate) fn draw_image_blended(
+    canvas:&mut Canvas,image:&Image,[src_x,src_y,src_width,src_height]:[u32;4],
+    [dest_x,dest_y]:[i32;2],[dest_width,dest_height]:[u32;2],alpha:f32,mode:u8
+) {
     let width = image.width as usize;
     let height = image.height as usize;
     if width == 0 || height == 0 || image.pixels.len() < width * height * 4 {
@@ -422,7 +444,7 @@ pub fn draw_image(
     if src_width == 0 || src_height == 0 || dest_width == 0 || dest_height == 0 {
         return;
     }
-    if alpha >= 0.999
+    if mode==0 && alpha >= 0.999
         && src_width == dest_width
         && src_height == dest_height
         && src_x.saturating_add(src_width) <= image.width
@@ -479,7 +501,7 @@ pub fn draw_image(
     if alpha <= 0.0 {
         return;
     }
-    let identity_x = src_x == 0 && src_width == dest_width;
+    let identity_x = mode==0 && src_x==0 && dest_x==0 && src_width==image.width && src_width==dest_width;
     let source_offsets: Vec<usize> = (0..dest_width)
         .map(|column| {
             let sx = src_x
@@ -538,7 +560,12 @@ pub fn draw_image(
             let tx = (dest_x + column as i32) as usize;
             let destination = destination_row + tx * 4;
             let destination_pixel = &mut canvas.pixels[destination..destination + 4];
-            blend_pixel_over(destination_pixel, pixel, alpha);
+            if mode==0 {
+                blend_pixel_over(destination_pixel, pixel, alpha);
+            } else if pixel[3]!=0 {
+                crate::scene::canvas::blend_layer(destination_pixel,pixel,
+                    alpha.clamp(0.,1.)*f32::from(pixel[3])/255.,mode);
+            }
         }
     }
 }

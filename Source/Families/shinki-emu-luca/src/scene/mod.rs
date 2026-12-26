@@ -7,10 +7,16 @@
 //! advance by the record's own length. Timed effects live in [`tween`] and
 //! layer compositing lives in [`canvas`].
 
+pub(crate) mod animated;
 pub mod canvas;
 pub mod capture;
+mod effects;
 pub mod layer;
 pub mod movie;
+pub mod motion;
+pub(crate) mod frames;
+pub mod ambient;
+pub(crate) mod presentation;
 pub mod transition;
 pub mod tween;
 
@@ -241,6 +247,7 @@ pub fn apply_at_with_info_and_profile(
             | Sem::Mask
             | Sem::Nega
             | Sem::Sepia
+            | Sem::SepiaColor
             | Sem::Saturation
             | Sem::Contrast
             | Sem::Uvwh
@@ -264,14 +271,24 @@ pub fn apply_at_with_info_and_profile(
     let body = fixed_body(instruction)?;
     match semantic {
         Sem::Init => apply_init(body, scene),
-        Sem::Draw => Ok(apply_draw(body, scene)),
+        Sem::Draw => {
+            let result = apply_draw(body, scene);
+            if !profile.is_second_recorded_variant() {
+                let duration = read_raw_i16(body, 0, 0).max(0) as u16;
+                scene.start_transition(Transition::new(
+                    TransitionKind::Draw, now_micros, Transition::ticks_to_micros(duration), false,
+                ));
+                scene.sample(now_micros);
+            }
+            Ok(result)
+        }
         Sem::ImageLoad => apply_imageload(body, scene, info),
         Sem::ImageUpdate => apply_imageupdate(body, scene, info),
         Sem::Move => apply_move(body, scene, now_micros, false),
         Sem::MoveSkip => apply_move(body, scene, now_micros, true),
         Sem::Rot => apply_rot(body, scene, now_micros, profile),
         Sem::Fade => apply_fade(body, scene, now_micros),
-        Sem::Scale => apply_scale(body, scene, now_micros),
+        Sem::Scale => apply_scale(body, scene, now_micros, profile),
         Sem::Shake => apply_shake(body, scene, now_micros),
         Sem::Base => apply_base(body, scene),
         Sem::Disp => apply_disp(body, scene),
@@ -283,6 +300,16 @@ pub fn apply_at_with_info_and_profile(
         Sem::Mask => apply_mask(body, scene, profile),
         Sem::Nega => apply_nega(body, scene, profile),
         Sem::Sepia => apply_sepia(body, scene, profile),
+        Sem::SepiaColor => {
+            let Ok(color) = <[u8;9]>::try_from(body) else {
+                return Ok(Decoded::Unrecorded("expected three color triples for SEPIA_COLOR"));
+            };
+            if color[6..] != [0, 0, 0] {
+                return Ok(Decoded::Unrecorded("non-neutral SEPIA_COLOR gamma encoding"));
+            }
+            scene.sepia_color = Some(color);
+            Ok(Decoded::Applied)
+        }
         Sem::Saturation => apply_saturation(body, scene, profile),
         Sem::Contrast => apply_contrast(body, scene, profile),
         Sem::Uvwh => apply_uvwh(body, scene, profile),
@@ -293,6 +320,11 @@ pub fn apply_at_with_info_and_profile(
         Sem::Tonecurve => apply_tonecurve(body, scene, profile),
         Sem::Raster => apply_raster(body, scene, profile),
         Sem::ColorBgSet => apply_colorbg_set(body, scene),
+        Sem::AddColor if !profile.is_second_recorded_variant() && body.len()==5 => {
+            let id = LayerId::from_bytes(body[0],body[1]);
+            scene.entry(id).additive = [body[2], body[3], body[4]].map(i16::from);
+            Ok(Decoded::Applied)
+        }
         Sem::AddColor => apply_color_noop(body, scene, profile),
         Sem::SubColor => apply_color_noop(body, scene, profile),
         Sem::EvScroll => apply_evscroll(body, scene, now_micros),
@@ -497,6 +529,13 @@ fn apply_imageload(
             "IMAGELOAD body is shorter than the two-byte handle",
         ));
     };
+    if matches!(body.len(),4|5|14|16|17)
+        && let Some(layer)=scene.layer_mut(id)
+    {
+        layer.event_scroll=false;
+        layer.image_anchor=None;
+    }
+    if matches!(body.len(),4|5|14|16|17) {scene.cycles.stop(id);}
     match body.len() {
         4 => {
             let Some(image) = read_u16(body, 2) else {
@@ -556,9 +595,12 @@ fn apply_imageload(
             // An explicit position replaces the layer's anchor point, so a
             // move tween still running on the layer must not pull the freshly
             // positioned image back to its old path.
-            scene.cancel_tweens(|tween| {
-                tween.layer == Some(id) && tween.property() == crate::scene::tween::Property::Position
-            });
+            let retain=scene.retain_background_motion(id,image);
+            if !retain {
+                scene.cancel_tweens(|tween| {
+                    tween.layer == Some(id) && tween.property() == crate::scene::tween::Property::Position
+                });
+            }
             let layer = scene.entry(id);
             // Only the form carrying a character tail identifies a sprite
             // whose expression patch should bring back the group's default
@@ -567,7 +609,7 @@ fn apply_imageload(
             layer.image_tag = Some(tag);
             layer.image_tail = tail;
             layer.image_trailer = None;
-            layer.position = position;
+            if !retain {layer.position = position;}
             Ok(Decoded::Applied)
         }
         _ => Ok(Decoded::Unrecorded(
@@ -614,6 +656,7 @@ fn apply_imageupdate(
     } else {
         raw_image
     };
+    scene.cycles.stop(id);
     let layer = scene.entry(id);
     // Updating the picture also brings the layer back on stage: scripts reuse
     // a hidden or faded slot with only an IMAGEUPDATE after INIT/FADE.
@@ -869,7 +912,9 @@ fn apply_fade(body: &[u8], scene: &mut Scene, now_micros: u64) -> Result<Decoded
             ));
         }
     };
-    let from = scene.entry(id).opacity;
+    let from = if let Some(parent) = scene.backdrop_mut(id) {
+        parent.opacity.unwrap_or(1.0)
+    } else {scene.entry(id).opacity};
     let to = f32::from(alpha) / 255.0;
     scene.start_tween(Tween::new(
         Some(id),
@@ -1007,6 +1052,11 @@ fn apply_sepia(
     let slot = read_i8(body, 1, 0);
     let amount = body.get(2).copied().unwrap_or(0);
     if group < 0 {
+        if !b_scene_ready(profile) && body.len() == 3
+            && let Some(parent) = scene.backdrop_mut(LayerId::from_bytes(body[0], body[1]))
+        {
+            parent.sepia = amount;
+        }
         return Ok(Decoded::Applied);
     }
     if (0..=9).contains(&slot) {
@@ -1125,6 +1175,17 @@ fn apply_scissor(
         read_raw_u16(body, 6),
         read_raw_u16(body, 8),
     ];
+    if group < 0 && !b_scene_ready(profile) {
+        if body.len() != 10 {
+            return Ok(Decoded::Unrecorded("SCISSOR requires a rectangle or a declared triangle list"));
+        }
+        if let Some(parent) = scene.backdrop_mut(LayerId::from_bytes(body[0], body[1])) {
+            parent.rect = rect;
+            parent.triangles.clear();
+            return Ok(Decoded::Applied);
+        }
+        return Ok(Decoded::Unrecorded("SCISSOR group outside backdrop slots"));
+    }
     if group < 0 || (!b_scene_ready(profile) && (group > 6 || slot < 0)) {
         return Ok(Decoded::Applied);
     }
@@ -1218,16 +1279,7 @@ fn apply_swap(
     if id1 == id2 {
         return Ok(Decoded::Applied);
     }
-    let first = scene.remove(id1);
-    let second = scene.remove(id2);
-    if let Some(mut layer) = second {
-        layer.id = id1;
-        scene.insert(layer);
-    }
-    if let Some(mut layer) = first {
-        layer.id = id2;
-        scene.insert(layer);
-    }
+    scene.swap_layers(id1,id2);
     Ok(Decoded::Applied)
 }
 
@@ -1287,7 +1339,7 @@ fn apply_delay(body: &[u8], scene: &mut Scene) -> Result<Decoded, LucaError> {
     Ok(Decoded::Applied)
 }
 
-fn apply_scale(body: &[u8], scene: &mut Scene, now_micros: u64) -> Result<Decoded, LucaError> {
+fn apply_scale(body: &[u8], scene: &mut Scene, now_micros: u64, profile:&crate::script::profile::ScriptProfile) -> Result<Decoded, LucaError> {
     let Some(id) = take_id(body) else {
         return Ok(Decoded::Unrecorded(
             "SCALE body is shorter than the two-byte handle",
@@ -1299,8 +1351,14 @@ fn apply_scale(body: &[u8], scene: &mut Scene, now_micros: u64) -> Result<Decode
             let Some(value) = read_u16(body, 2) else {
                 return Ok(Decoded::Unrecorded("SCALE short scale word is missing"));
             };
-            let scale = f32::from(value) / 1000.0;
-            (0, [scale, scale])
+            if profile.is_second_recorded_variant() {
+                let scale = f32::from(value) / 1000.0;
+                (0, [scale, scale])
+            } else {
+                // A duration alone resets to unit scale about the current
+                // origin, often paired with a MOVE of exactly this duration.
+                (value, [1.0,1.0])
+            }
         }
         12 | 14 | 16 | 18 | 21 => {
             let Some(ticks) = read_u16(body, 2) else {
@@ -1320,7 +1378,18 @@ fn apply_scale(body: &[u8], scene: &mut Scene, now_micros: u64) -> Result<Decode
             ));
         }
     };
-    let from = scene.entry(id).scale;
+    let layer=scene.entry(id);
+    let from = layer.scale;
+    if !profile.is_second_recorded_variant() {
+        match body.len() {
+            2 | 12 => layer.scale_origin = [0.0;2],
+            18 | 21 => {
+                let origin = [read_raw_i16(body,14,0),read_raw_i16(body,16,0)];
+                layer.scale_origin=origin.map(|value| if value==0x7ffb {0.0}else{f32::from(value)});
+            }
+            _ => {}
+        }
+    }
     scene.start_tween(Tween::new(
         Some(id),
         TweenKind::Scale { from, to: target },
@@ -1389,7 +1458,7 @@ fn apply_quake(body: &[u8], scene: &mut Scene, now_micros: u64) -> Result<Decode
         first
     };
     scene.start_tween(Tween::new(
-        None,
+        take_id(body),
         TweenKind::Quake {
             amplitude: [first, second],
         },
@@ -1402,11 +1471,11 @@ fn apply_quake(body: &[u8], scene: &mut Scene, now_micros: u64) -> Result<Decode
 }
 
 fn apply_evscroll(body: &[u8], scene: &mut Scene, now_micros: u64) -> Result<Decoded, LucaError> {
-    if take_id(body).is_none() {
+    let Some(id) = take_id(body) else {
         return Ok(Decoded::Unrecorded(
             "EVSCROLL body is shorter than the two-byte handle",
         ));
-    }
+    };
     if body.len() != 3 {
         return Ok(Decoded::Unrecorded("EVSCROLL operand length is not 3"));
     }
@@ -1415,6 +1484,7 @@ fn apply_evscroll(body: &[u8], scene: &mut Scene, now_micros: u64) -> Result<Dec
             "EVSCROLL trailing byte is not the recorded zero",
         ));
     }
+    scene.entry(id).event_scroll=true;
     let from = scene.scroll();
     let to = f32::from(body[1]);
     scene.start_tween(Tween::new(

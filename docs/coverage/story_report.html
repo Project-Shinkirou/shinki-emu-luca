@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>LUCA System · 主剧情验收</title>
+<style>
+:root{color-scheme:light dark;--paper:Canvas;--ink:CanvasText;--rule:color-mix(in srgb,CanvasText 18%,Canvas);--quiet:color-mix(in srgb,CanvasText 73%,Canvas);--accent:light-dark(#066756,#7bdcc8);--caution:light-dark(#924406,#ffc190);--tint:color-mix(in srgb,var(--accent) 9%,Canvas)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1100px;margin:auto;padding:clamp(16px,4vw,48px)}
+header,footer,.toolbar,.pager{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+header,footer{justify-content:space-between}
+header{border-bottom:2px solid var(--accent);padding-bottom:14px}
+header strong{font-size:1.25rem;letter-spacing:.08em}
+h1,h2,p{margin:0}
+h1{margin-top:22px;font-size:clamp(24px,4vw,38px);line-height:1.3}
+h2{font-size:1.15rem;font-weight:600}
+small,footer,.sub{color:var(--quiet);font-size:.88rem}
+.sub{margin-top:.5rem}
+.bars{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:18px 30px;margin:28px 0}
+.meter>div:first-child{display:flex;justify-content:space-between;gap:8px}
+.meter b{font-weight:600}
+.rail{height:6px;background:var(--rule);border-radius:4px;margin-top:7px;overflow:hidden}
+.rail span{display:block;height:100%;background:var(--accent)}
+section{margin-top:22px}
+label{display:flex;flex-direction:column;font-size:.85rem;color:var(--quiet);gap:4px;min-width:0}
+button,select,input{font:inherit;font-size:1rem;color:var(--ink);background:var(--paper);border:1px solid var(--rule);border-radius:6px;min-height:42px;padding:6px 12px;max-width:100%}
+button:hover:not(:disabled){background:var(--tint)}
+button:disabled{opacity:.45}
+.toolbar{align-items:flex-end;margin:12px 0;gap:12px}
+.toolbar label:nth-child(2){flex:1 1 200px}
+.toolbar input{width:100%}
+.table-wrap{overflow:auto}
+table{border-collapse:collapse;width:100%;font-size:.93rem}
+th,td{text-align:left;padding:.63rem .55rem;border-bottom:1px solid var(--rule);white-space:nowrap}
+th{font-weight:500;background:var(--tint)}
+td:first-child,td:last-child{font-weight:500}
+td:last-child,th:last-child{text-align:right}
+tr:hover td{background:var(--tint)}
+.warn{color:var(--caution)}
+.pager{margin-top:16px;justify-content:flex-end}
+.pager output{margin-right:auto}
+footer{margin-top:25px;padding:15px 0;border-top:1px solid var(--rule)}
+code{overflow-wrap:anywhere}
+details{color:var(--quiet);font-size:.88rem;margin-top:18px}
+summary{color:var(--ink);font-weight:500}
+@media(max-width:580px){.toolbar label{flex:1 1 100%}.pager output{width:100%}th,td{padding:.45rem .4rem}}
+</style>
+<main id="luca-review">
+  <header><strong>LUCA SYSTEM</strong><small>Windows x64　·　Core ABI v4　·　时钟驱动空音频</small></header>
+  <h1>主剧情验收</h1>
+  <p class="sub" id="scope"></p>
+  <div class="bars" id="metrics"></div>
+  <section aria-labelledby="review-heading">
+    <h2 id="review-heading">执行记录</h2>
+    <div class="toolbar">
+      <label>查看<select id="view">
+        <option value="cases">路线与结局</option><option value="films">影片</option>
+        <option value="inputs">选项与地图</option><option value="scripts">脚本槽位</option>
+        <option value="opcodes">指令</option><option value="tasks">任务</option>
+        <option value="pending">待核准行为</option>
+      </select></label>
+      <label>查找<input type="search" id="keyword" autocomplete="off" placeholder="路线、编号、指令或偏移"></label>
+      <label>筛选<select id="filter"></select></label>
+    </div>
+    <p class="sub" id="note"></p>
+    <div class="table-wrap">
+      <table aria-describedby="note"><thead id="head"></thead><tbody id="body"></tbody></table>
+    </div>
+    <div class="pager"><output id="count" aria-live="polite"></output><button type="button" id="prev">上一页</button><button type="button" id="next">下一页</button></div>
+  </section>
+  <details><summary>怎样理解这些数字</summary>
+    <p>静态分母保留条件的两个方向。执行位置按槽位和偏移去重。命中条件只表明至少执行过一次，不能说明已测试全部变量组合。独立活动的调用点保留，活动内部另计。</p>
+    <p>玩家输入来自静态求出的路线。普通对白和过渡使用加速的测试时钟。完整影片按媒体时钟播放。程序只运行本地移植核心，原版仅作静态分析。</p>
+    <p>每次验收须匹配预期结束指令和实际奖杯，且未实现指令、未决条件、语音缺失和媒体错误计数为零。运动绑定、着色、淡入淡出与音频增益仍需原生证据。这里没有计算原版还原百分比。</p>
+  </details>
+  <footer><span id="build"></span><span>本地结果 · 无网络请求</span></footer>
+</main>
+<script id="review-data" type="application/json">%%DATA%%</script>
+<script>
+(()=>{
+  const el=id=>document.getElementById(id), raw=el("review-data").textContent
+  if(!raw.trim().startsWith("{")){
+    el("scope").textContent="请使用 story_report.py 和已核验的验收收据生成本页。"
+    return
+  }
+  const data=JSON.parse(raw), s=data.summary, fmt=n=>Number(n).toLocaleString("zh-CN")
+  const ends=[...new Set(data.cases.filter(c=>c.award===0).map(c=>c.end.join("/")))]
+  el("scope").textContent=[fmt(s.runs)+" 次验收",s.award_ids.length+" 枚剧情奖杯",ends.length+" 处无奖杯出口",fmt(s.player_decisions)+" 次交互",fmt(s.rendered)+" 帧"].join("　·　")
+  el("build").textContent="程序 SHA-256　"+s.image.slice(0,16)+"…"
+  for(const [name,k] of [["脚本位置","instructions"],["消息位置","messages"],["指令种类","opcodes"],["普通选择点","choice_commands"],["已选选项","issued_choices"],["剧情地图目标","issued_story_map_items"]]){
+    const v=s[k],meter=document.createElement("div")
+    meter.className="meter"
+    const label=document.createElement("div"),value=document.createElement("b")
+    value.textContent=fmt(v.visited)+" / "+fmt(v.static)
+    label.append(name,value)
+    const rail=document.createElement("div"),fill=document.createElement("span")
+    rail.className="rail"
+    fill.style.width=(v.static?100*v.visited/v.static:0)+"%"
+    rail.append(fill)
+    meter.append(label,rail)
+    el("metrics").append(meter)
+  }
+  const lang={zc:"简中",en:"英语",ja:"日语"}, kinds={choice:"普通选择",map:"地图",shop:"购物",dialog:"对话框"}
+  const reason={"candidate-motion":"运动绑定","visual-parameters":"演出参数","surface-source-unverified":"底图映射"}
+  const names=["","白羽","苍","鸥","紬","美希","静久","羽未","识","ALKA","Pocket"]
+  const scene=c=>names[c.award]||"提前出口"
+  const source=c=>c.replay?"重访":c.award?"首次通关":"提前返回"
+  const location=c=>"S"+c.end[0]+"+0x"+c.end[1].toString(16)
+  const precise=us=>us===null?"无音轨":(us/1e6).toFixed(3)
+  const row=(fields,tag,alert=false)=>({fields,tag,alert,search:fields.join(" ").toLowerCase()})
+  const views={
+    cases:{
+      columns:["序号","路线","方式","文字","决策","显示帧","消息等待","结束位置","暂定调用"],
+      note:"重访从已通关测试档独立开始。暂定调用保留原生绑定尚未核准的计数。",
+      rows:data.cases.map((c,i)=>row([i+1,scene(c),source(c),lang[c.language]||c.language,c.steps,fmt(c.renders),fmt(c.messages),location(c),fmt(c.provisional)],source(c)))
+    },
+    films:{
+      columns:["序号","路线","文字","状态","解码帧","画面更新","视频末秒","音频末秒","欠载帧"],
+      note:"解码帧和画面更新分别计数。欠载帧按 48 kHz 采样帧计，不含正常片尾。短横线表示没有测量值。",
+      rows:data.cases.flatMap((c,i)=>c.films.map(f=>{
+        const mode=f.done?"自然结束":"按键跳过"
+        return row([i+1,scene(c),lang[c.language]||c.language,mode,fmt(f.frames),fmt(f.changes),precise(f.video),precise(f.pcm),f.starved===null||f.pcm===null?"—":fmt(f.starved)],mode,!!f.starved)
+      }))
+    },
+    inputs:{
+      columns:["槽位","偏移","交互","原始编号","计划","实际"],
+      note:"仅统计通过完整路线验收的操作。辅助活动的地图入口单列，未选择的分支仍保留。",
+      rows:data.inputs.map(r=>{
+        const tag=r.activity==="1"?"活动入口":r.issued==="1"?"已操作":"未操作"
+        return row(["S"+r.slot,r.pc,kinds[r.kind]||r.kind,r.value,r.planned==="1"?"有":"—",tag],tag,tag==="未操作")
+      })
+    },
+    pending:{
+      columns:["槽位","偏移","指令","待核准内容","验收经过"],
+      note:"静态证据不充分的位置。验收曾经执行也不能消除原版行为的不确定性。",
+      rows:data.pending.map(([sl,pc,op,why,hit])=>row(["S"+sl,pc,op,reason[why]||why,hit?"已经过":"未经过"],reason[why]||why))
+    }
+  }
+  for(const [key,label] of [["scripts","槽位"],["opcodes","指令"],["tasks","任务编号"]]){
+    views[key]={columns:[label,"结构位置","已执行","未执行","覆盖比例"],
+      note:"计数按指令位置去重。结构位置含多条互斥分支，部分位置只在可选活动中有后续路径。",
+      rows:data[key].map(r=>row([(key==="scripts"?"S":"")+r.key,fmt(r.static),fmt(r.visited),fmt(r.unvisited),(100*r.visited/r.static).toFixed(1)+"%"],+r.visited===0?"未经过":+r.unvisited?"部分经过":"全部经过",+r.visited===0))}
+  }
+  const view=el("view"),filter=el("filter"),query=el("keyword"),limit=14
+  let page=0
+  function line(fields,header,alert=false){
+    const tr=document.createElement("tr")
+    for(const v of fields){
+      const cell=document.createElement(header?"th":"td")
+      if(header)cell.scope="col"
+      cell.textContent=v
+      tr.append(cell)
+    }
+    if(alert)tr.lastElementChild.className="warn"
+    return tr
+  }
+  function update(){
+    const v=views[view.value], term=query.value.trim().toLowerCase()
+    const rows=v.rows.filter(r=>(!filter.value||filter.value===r.tag)&&r.search.includes(term))
+    const pages=Math.ceil(rows.length/limit)
+    page=Math.max(0,Math.min(page,pages-1))
+    el("body").replaceChildren(...rows.slice(page*limit,(page+1)*limit).map(r=>line(r.fields,false,r.alert)))
+    el("count").textContent=rows.length?fmt(rows.length)+" 项　·　第 "+(page+1)+" / "+pages+" 页":"没有匹配记录"
+    el("prev").disabled=page===0
+    el("next").disabled=page+1>=pages
+  }
+  function reset(){
+    page=0
+    query.value=""
+    const v=views[view.value]
+    el("head").replaceChildren(line(v.columns,true))
+    el("note").textContent=v.note
+    filter.replaceChildren(new Option("全部",""),...[...new Set(v.rows.map(r=>r.tag))].map(t=>new Option(t,t)))
+    update()
+  }
+  view.addEventListener("change",reset)
+  filter.addEventListener("change",()=>{page=0;update()})
+  query.addEventListener("input",()=>{page=0;update()})
+  el("prev").addEventListener("click",()=>{page--;update()})
+  el("next").addEventListener("click",()=>{page++;update()})
+  reset()
+})()
+</script>
+</html>

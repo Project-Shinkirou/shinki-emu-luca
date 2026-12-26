@@ -5,6 +5,7 @@
 //! Parsing never maps or executes the image; every query works on the bytes
 //! already held in memory and on the offsets derived from the section table.
 
+pub(crate) mod packages;
 pub mod pe;
 pub mod profile;
 pub mod resources;

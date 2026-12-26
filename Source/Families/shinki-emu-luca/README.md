@@ -1,7 +1,7 @@
 # shinki-emu-luca
 
 First-party LUCA System engine family for ShinkiEMU. The crate implements the
-Core ABI v4 plugin `shinki.emu.luca` (family `luca`, format `luca.pak`) and the
+Core ABI v4 plugin `shinki.emu.luca` (family `luca-system`, format `luca-system.pak`) and the
 `Source/Cores/shinki.emu.luca` package exports its `shinki_emu_query` entry
 point as a dynamic library compatible with CoreKit v4 hosts.
 
@@ -70,8 +70,7 @@ extended bodies restore verified scene layers and string variables on load
 (image composition still follows resource metadata); payload fields whose
 semantics remain unresolved stay opaque, automatic/quick slot numbering and
 some system-data semantics are provisional, and the original executable
-round-trip checks are recorded separately during acceptance. GPU compositing
-is not used and the bundled CJK fallback font is not applied yet. See
+round-trip checks are recorded separately during acceptance. All frames use the CPU compositor. Font fallback combines compatible package atlases. See
 [docs/en/cores/shinki-emu-luca.md](../../../docs/en/cores/shinki-emu-luca.md)
 for the detailed format, behavior and unsupported-item list.
 
@@ -98,15 +97,10 @@ cargo test --locked -p shinki-emu-luca --tests
 cargo clippy --locked --workspace --all-targets --features shinki-emu-luca/fixtures -- -D warnings
 ```
 
-Tests that need a real game directory are kept in
-`tests/luca_asset_gated.rs` and are ignored by default. Point
-`SHINKI_LUCA_GAME` at the game root and run them explicitly:
-
-```sh
-cargo test --locked -p shinki-emu-luca --test luca_asset_gated -- --ignored
-```
-
-Without that environment variable the ignored tests remain skipped.
+The [repository test notes](../../../README.md#tests) explain the external
+font and movie fixtures. The [story checks](../../../docs/coverage/story.md)
+run on an isolated game copy and an independent test save directory.
+Select the paced null endpoint explicitly for each headless command.
 
 ## Probe tool
 

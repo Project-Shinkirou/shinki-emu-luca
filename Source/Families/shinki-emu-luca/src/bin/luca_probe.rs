@@ -3254,7 +3254,7 @@ fn probe_text(paths: &[String]) -> Result<(), LucaError> {
         rubies: usize,
         bolds: usize,
         colours: usize,
-        sounds: usize,
+        size_changes: usize,
         variables: usize,
         unsupported: BTreeMap<char, usize>,
     }
@@ -3268,7 +3268,7 @@ fn probe_text(paths: &[String]) -> Result<(), LucaError> {
             self.rubies += document.rubies;
             self.bolds += document.bolds;
             self.colours += document.colours;
-            self.sounds += document.sounds;
+            self.size_changes += document.size_changes;
             self.variables += document.variables;
             for token in &document.tokens {
                 match token {
@@ -3292,7 +3292,7 @@ fn probe_text(paths: &[String]) -> Result<(), LucaError> {
         rubies: 0,
         bolds: 0,
         colours: 0,
-        sounds: 0,
+        size_changes: 0,
         variables: 0,
         unsupported: BTreeMap::new(),
     };
@@ -3371,7 +3371,7 @@ fn probe_text(paths: &[String]) -> Result<(), LucaError> {
     println!("tag ruby={}", tally.rubies);
     println!("tag bold={}", tally.bolds);
     println!("tag colour={}", tally.colours);
-    println!("tag sound={}", tally.sounds);
+    println!("tag size={}", tally.size_changes);
     println!("tag variable={}", tally.variables);
     for (tag, count) in &tally.unsupported {
         println!("tag unsupported:{tag}={count}");

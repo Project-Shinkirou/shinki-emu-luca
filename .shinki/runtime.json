@@ -4,7 +4,7 @@
   "implementations": [
     {
       "plugin_id": "shinki.emu.luca",
-      "family_id": "luca"
+      "family_id": "luca-system"
     }
   ]
 }

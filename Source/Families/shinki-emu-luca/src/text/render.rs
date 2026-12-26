@@ -3,15 +3,15 @@
 //! The reference work carries glyphs only as `CZ2` atlases under
 //! `FONT_GOTHIC*`/`FONT_MINCHO`/`FONT_MODERN` together with per-size metric
 //! tables under `FONT__INFO`. [`FontFace`] binds one size to its atlas and
-//! paints each laid-out glyph from its single alpha-mask cell. Missing glyphs
-//! are skipped, never substituted with borrowed pixels.
+//! draws each glyph from the same grid that supplied its metrics. A face
+//! can use additional installed character sets and explicit patch grids.
 
 use std::collections::BTreeMap;
 
 use crate::config::{TextConfig, TextShadowConfig};
 use crate::cz::Image;
 use crate::error::LucaError;
-use crate::font::atlas::{Atlas, Glyph};
+use crate::font::atlas::{Atlas, GlyphView};
 use crate::font::metrics::{DEFAULT_WIDTH_STYLE, MetricsTable};
 use crate::profile::ResourceIndex;
 use crate::scene::canvas::Canvas;
@@ -25,6 +25,10 @@ use crate::text::layout::Layout;
 pub struct FontFace {
     atlas: Atlas,
     ruby: Option<Box<FontFace>>,
+    inline: BTreeMap<u16,Option<Box<FontFace>>>,
+    family: Option<String>,
+    language_hint:Option<String>,
+    allow_fallback: bool,
 }
 
 /// One metric table found for an em size.
@@ -32,6 +36,7 @@ struct MetricRecord {
     /// Package directory/group owning this metric table.
     group: String,
     glyph_count: usize,
+    patch:bool,
     bytes: Vec<u8>,
 }
 
@@ -47,6 +52,10 @@ fn package_group(package: &str) -> &str {
     package
         .rsplit_once('/')
         .map_or(package, |(directory, _)| directory)
+}
+
+fn is_patch(package:&str)->bool{
+    package.rsplit('/').next().unwrap_or(package).split(['_','-','.']).any(|s|s.eq_ignore_ascii_case("patch"))
 }
 
 impl FontCatalog {
@@ -70,6 +79,7 @@ impl FontCatalog {
             metrics.entry(size).or_default().push(MetricRecord {
                 group: package_group(package).to_string(),
                 glyph_count: table.glyph_count(),
+                patch:is_patch(package),
                 bytes,
             });
         }
@@ -82,65 +92,52 @@ impl FontCatalog {
 
     fn load_plain(
         &self,
-        resources: &ResourceIndex,
-        size: u16,
-        family: Option<&str>,
-        _language: Option<&str>,
-    ) -> Option<FontFace> {
-        let records = self.metrics.get(&size)?;
-        let hint = family.map(str::to_ascii_lowercase);
-        let mut hinted = Vec::new();
-        let mut rest = Vec::new();
-        for (package, entry) in &self.entries {
-            if !entry_matches_size(entry, size)
-                || !package.to_ascii_lowercase().contains("font")
-            {
-                continue;
+        resources:&ResourceIndex,
+        size:u16,
+        family:Option<&str>,
+        language:Option<&str>,
+        allow_fallback:bool,
+    )->Option<FontFace>{
+        let records=self.metrics.get(&size)?;
+        let locale=language.filter(|s|!s.is_empty()).map(str::to_ascii_lowercase);
+        let hint=family.filter(|s|!s.is_empty()).map(str::to_ascii_lowercase);
+        let candidates:Vec<_>=self.entries.iter().filter_map(|(package,entry)|{
+            if !entry_matches_size(entry,size) || !package.to_ascii_lowercase().contains("font") {return None}
+            let path=format!("{package}/{entry}");
+            let preferred=hint.as_ref().is_none_or(|h|path.to_ascii_lowercase().contains(h));
+            Some((path,package_group(package),preferred,is_patch(package)))
+        }).collect();
+        let mut order:Vec<_>=records.iter().collect();
+        let matches=|r:&MetricRecord|{
+            candidates.iter().any(|(_,g,preferred,patch)|*preferred && *g==r.group && *patch==r.patch)
+        };
+        let localized=|record:&MetricRecord|locale.as_ref().is_none_or(|tag|record.group.to_ascii_lowercase().contains(tag));
+        order.sort_by_key(|r|(r.patch,!localized(r),!matches(r),std::cmp::Reverse(r.glyph_count)));
+        let mut primary:Option<Atlas>=None;
+        let mut active_groups=std::collections::BTreeSet::new();
+        for record in order{
+            if record.patch {
+                if !active_groups.contains(record.group.as_str()){continue}
+            }else if !allow_fallback && (primary.is_some() || !matches(record)) {
+                continue
             }
-            let qualified = format!("{package}/{entry}");
-            let group = package_group(package).to_string();
-            let is_hint = hint.as_ref().is_some_and(|family| {
-                package.to_ascii_lowercase().contains(family)
-                    || entry.to_ascii_lowercase().contains(family)
-            });
-            if is_hint {
-                hinted.push((qualified, group));
-            } else {
-                rest.push((qualified, group));
-            }
-        }
-        let candidates = if hinted.is_empty() { rest } else { hinted };
-        let mut ordered: Vec<&MetricRecord> = records
-            .iter()
-            .filter(|record| {
-                candidates
-                    .iter()
-                    .any(|(_, group)| group == &record.group)
-            })
-            .collect();
-        if ordered.is_empty() {
-            ordered.extend(records.iter());
-        }
-        ordered.sort_by_key(|record| std::cmp::Reverse(record.glyph_count));
-        for record in ordered {
-            for (name, group) in &candidates {
-                if group != &record.group {
-                    continue;
-                }
-                let Ok(image) = resources.image(name) else {
-                    continue;
-                };
-                let Ok(metrics) = MetricsTable::parse(&record.bytes) else {
-                    continue;
-                };
-                if let Ok(atlas) = Atlas::new(image.as_ref().clone(), metrics)
-                    && atlas.size() == size
-                {
-                    return Some(FontFace { atlas, ruby: None });
-                }
+            let mut matching:Vec<_>=candidates.iter().filter(|(_,group,_,patch)|
+                *group==record.group && *patch==record.patch).collect();
+            matching.sort_by_key(|(_,_,wanted,_)|!*wanted);
+            for (name,_,wanted,_) in matching{
+                if !record.patch && !*wanted && !allow_fallback {continue}
+                let Ok(image)=resources.image(name)else{continue};
+                let Ok(metrics)=MetricsTable::parse(&record.bytes)else{continue};
+                let Ok(atlas)=Atlas::from_shared(image,metrics)else{continue};
+                if atlas.size()!=size {continue}
+                if let Some(base)=primary.as_mut(){
+                    base.supplement(atlas,record.patch);
+                }else{primary=Some(atlas)}
+                active_groups.insert(record.group.as_str());
+                break
             }
         }
-        None
+        Some(FontFace{atlas:primary?,ruby:None,inline:BTreeMap::new(),family:family.map(str::to_owned),language_hint:language.map(str::to_owned),allow_fallback})
     }
 
     fn load_ruby(
@@ -149,12 +146,13 @@ impl FontCatalog {
         size: u16,
         family: Option<&str>,
         language: Option<&str>,
+        allow_fallback: bool,
     ) -> Option<FontFace> {
         let start = (size / 2).max(1);
         if start >= size {
             return None;
         }
-        (start..size).find_map(|candidate| self.load_plain(resources, candidate, family, language))
+        (start..size).find_map(|candidate| self.load_plain(resources, candidate, family, language,allow_fallback))
     }
 
     fn load(
@@ -163,10 +161,11 @@ impl FontCatalog {
         size: u16,
         family: Option<&str>,
         language: Option<&str>,
+        allow_fallback: bool,
     ) -> Option<FontFace> {
-        let mut face = self.load_plain(resources, size, family, language)?;
+        let mut face = self.load_plain(resources, size, family, language,allow_fallback)?;
         face.ruby = self
-            .load_ruby(resources, size, family, language)
+            .load_ruby(resources, size, family, language,allow_fallback)
             .map(Box::new);
         Some(face)
     }
@@ -236,7 +235,7 @@ impl FontFace {
         family: Option<&str>,
     ) -> Option<Self> {
         let catalog = FontCatalog::discover(resources);
-        catalog.load(resources, size, family, None)
+        catalog.load(resources, size, family, None,true)
     }
 
     /// Recorded em sizes found in the font packages, ascending.
@@ -263,12 +262,17 @@ impl FontFace {
         family: Option<&str>,
         language: Option<&str>,
     ) -> Option<Self> {
+        Self::load_body_with_options(resources,text,base_height,family,language,true)
+    }
+
+    pub(crate) fn load_body_with_options(resources:&ResourceIndex,text:&TextConfig,base_height:u32,
+        family:Option<&str>,language:Option<&str>,allow_fallback:bool)->Option<Self>{
         let catalog = FontCatalog::discover(resources);
         let target = text.font_size.map(f32::from).unwrap_or(
             (base_height as f32 * text.font_fraction).max(1.0),
         );
         let size = select_font_size(&catalog.sizes(), target)?;
-        catalog.load(resources, size, family, language)
+        catalog.load(resources, size, family, language,allow_fallback)
     }
 
     /// Metrics of this face, used for wrapping and menu layout.
@@ -284,6 +288,30 @@ impl FontFace {
     /// Em size in pixels.
     pub fn size(&self) -> u16 {
         self.atlas.size()
+    }
+
+    /// Load only the additional em sizes requested by the current string.
+    /// Cache negative lookups until the language or base face changes.
+    pub(crate) fn prepare_inline(&mut self, raw:&str,resources:&ResourceIndex,language:&str) {
+        if !raw.contains("$S") {return;}
+        let mut catalog=None;
+        for token in super::layout::parse(raw).tokens {
+            let super::layout::Token::Size(size) = token else {continue};
+            if size==0 || size==self.size() || self.inline.contains_key(&size) {continue;}
+            let registry=catalog.get_or_insert_with(||FontCatalog::discover(resources));
+            let face=registry.load_plain(resources,size,self.family.as_deref(),self.language_hint.as_deref().or(Some(language)),self.allow_fallback);
+            self.inline.insert(size,face.map(Box::new));
+        }
+    }
+
+    fn for_size(&self, requested: Option<u16>) -> &FontFace {
+        requested.and_then(|size|self.inline.get(&size))
+            .and_then(|face|face.as_deref()).unwrap_or(self)
+    }
+
+    pub(crate) fn wrap(&self, document:&super::layout::Document, width:u16)->Layout {
+        super::layout::wrap_inline(document,self.metrics(),width,self.size(),self.ruby_size(),
+            |size|Some(self.for_size(Some(size)).metrics()))
     }
 
     /// Draw a wrapped layout with only the first `revealed` characters shown.
@@ -345,7 +373,8 @@ impl FontFace {
                     if glyph.index >= revealed {
                         continue;
                     }
-                    let half_em = i32::from(self.size() / 2);
+                    let face = self.for_size(glyph.style.size);
+                    let half_em = i32::from(face.size() / 2);
                     let opening_shift = if glyph_index == 0
                         && crate::font::metrics::punctuation_class(glyph.ch as u32) == 6
                     {
@@ -353,7 +382,7 @@ impl FontFace {
                     } else {
                         0
                     };
-                    self.draw_glyph_shadow(
+                    face.draw_glyph_shadow(
                         canvas,
                         glyph.ch,
                         x + i32::from(glyph.x) - opening_shift,
@@ -375,7 +404,8 @@ impl FontFace {
                     .color
                     .map(|rgb| [rgb.red, rgb.green, rgb.blue])
                     .unwrap_or(default_color);
-                let half_em = i32::from(self.size() / 2);
+                let face = self.for_size(glyph.style.size);
+                let half_em = i32::from(face.size() / 2);
                 let opening_shift = if glyph_index == 0
                     && crate::font::metrics::punctuation_class(glyph.ch as u32) == 6
                 {
@@ -383,7 +413,7 @@ impl FontFace {
                 } else {
                     0
                 };
-                self.draw_glyph(
+                face.draw_glyph(
                     canvas,
                     glyph.ch,
                     x + i32::from(glyph.x) - opening_shift,
@@ -556,7 +586,7 @@ impl FontFace {
         alpha: f32,
         clip: Option<[i32; 4]>,
     ) {
-        let Some(glyph) = self.atlas.glyph(ch as u32) else {
+        let Some(glyph) = self.atlas.view(ch as u32) else {
             return;
         };
         if !alpha.is_finite() || alpha <= 0.0 {
@@ -578,42 +608,28 @@ pub fn missing_glyphs(face: &FontFace) -> u32 {
 /// Blend one glyph mask coloured by `color` at `alpha`.
 fn paint_mask_bounded(
     canvas: &mut Canvas,
-    glyph: &Glyph,
+    glyph: &GlyphView<'_>,
     x: i32,
     y: i32,
     color: [u8; 3],
     alpha: f32,
     clip: Option<[i32; 4]>,
 ) {
-    let width = glyph.width as usize;
-    let height = glyph.height as usize;
-    if width == 0 || height == 0 {
-        return;
-    }
-    let bounds = clip.unwrap_or([i32::MIN, i32::MIN, i32::MAX, i32::MAX]);
-    for (index, pixel) in glyph.pixels.as_chunks::<4>().0.iter().enumerate() {
-        let mask = pixel[3];
-        if mask == 0 {
-            continue;
+    let [left,top,right,bottom]=clip.unwrap_or([0,0,canvas.width as i32,canvas.height as i32]);
+    let x0=left.max(0).saturating_sub(x).clamp(0,glyph.cell as i32) as usize;
+    let x1=right.min(canvas.width as i32).saturating_sub(x).clamp(0,glyph.cell as i32) as usize;
+    if x1<=x0{return}
+    for (j,line) in glyph.lines().enumerate(){
+        let ty=y.saturating_add(j as i32);
+        if ty<top || ty<0{continue}
+        if ty>=bottom || ty>=canvas.height as i32{break}
+        for (i,pixel) in line.as_chunks::<4>().0[x0..x1].iter().enumerate(){
+            let mask=pixel[3];
+            if mask==0{continue}
+            let tx=x.saturating_add((x0+i) as i32);
+            let value=(f32::from(mask)/255.0*alpha).clamp(0.0,1.0);
+            canvas.blend_pixel(tx,ty,[color[0],color[1],color[2],(value*255.0+0.5) as u8]);
         }
-        let px = (index % width) as i32;
-        let py = (index / width) as i32;
-        if px >= width as i32 || py >= height as i32 {
-            break;
-        }
-        let tx = x + px;
-        let ty = y + py;
-        if tx < bounds[0] || ty < bounds[1] || tx >= bounds[2] || ty >= bounds[3] {
-            continue;
-        }
-        let value = (f32::from(mask) / 255.0 * alpha).clamp(0.0, 1.0);
-        let source = [
-            color[0],
-            color[1],
-            color[2],
-            (value * 255.0 + 0.5) as u8,
-        ];
-        canvas.blend_pixel(tx, ty, source);
     }
 }
 
@@ -689,6 +705,10 @@ mod tests {
         let face = FontFace {
             atlas: Atlas::new(image, metrics).expect("atlas"),
             ruby: None,
+            inline: Default::default(),
+            family: None,
+            language_hint:None,
+            allow_fallback:true,
         };
         let mut canvas = Canvas::new(32, 32).expect("canvas");
         face.draw_glyph(&mut canvas, 'A', 10, 10, [240, 120, 60], 1.0);

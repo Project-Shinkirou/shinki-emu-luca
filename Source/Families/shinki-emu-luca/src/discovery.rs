@@ -219,6 +219,12 @@ fn failed(failure: BootFailure, diagnostics: BootDiagnostics) -> BootDiscovery {
 }
 
 pub fn discover_engine_image(game_root: &Path) -> Option<(PathBuf, ExeImage)> {
+    discover_engine(game_root).map(|(path, image, _)| (path, image))
+}
+
+/// Keep the selected image and its parsed profile together. RTTI, opcode and
+/// resource scans can be expensive and need only run once per candidate.
+pub(crate) fn discover_engine(game_root: &Path) -> Option<(PathBuf, ExeImage, EngineProfile)> {
     let entries = fs::read_dir(game_root).ok()?;
     let mut executables = Vec::new();
     for entry in entries.flatten() {
@@ -251,10 +257,10 @@ pub fn discover_engine_image(game_root: &Path) -> Option<(PathBuf, ExeImage)> {
             continue;
         };
         if profile.opcodes().is_some() {
-            return Some((path, image));
+            return Some((path, image, profile));
         }
         if fallback.is_none() {
-            fallback = Some((path, image));
+            fallback = Some((path, image, profile));
         }
     }
     fallback
@@ -267,8 +273,7 @@ pub fn discover_engine_image(game_root: &Path) -> Option<(PathBuf, ExeImage)> {
 /// `uninstall`; the first image whose profile carries an opcode table wins,
 /// otherwise the first parseable profile is returned.
 pub fn discover_engine_profile(game_root: &Path) -> Option<EngineProfile> {
-    let (_, image) = discover_engine_image(game_root)?;
-    EngineProfile::from_exe(&image).ok()
+    discover_engine(game_root).map(|(_, _, profile)| profile)
 }
 
 /// Resolve the script profile for `root`: an explicit `SHINKI_LUCA_PROFILE`
@@ -285,13 +290,13 @@ pub fn resolve_script_profile(engine: Option<&EngineProfile>, root: &Path) -> Sc
         }
         None => ScriptProfile::default(),
     };
-    if let Ok(Some(behavior)) = crate::profile_model::BehaviorProfile::from_env()
-        && let Some(model) = behavior.script_model
+    if let Some(model) = engine.and_then(EngineProfile::behavior)
+        .and_then(|behavior| behavior.script_model.as_ref())
     {
         profile.set_behavior(ScriptBehavior {
             imagedload_skip: model.imagedload_skip,
             wait_scan_low: model.wait_scan_low.map(|[low, high]| (low, high)),
-            wait_scan_extra_transparent: model.wait_scan_extra_transparent,
+            wait_scan_extra_transparent: model.wait_scan_extra_transparent.clone(),
             extended_operands: model.extended_operands.unwrap_or(false),
         });
     }
@@ -484,10 +489,13 @@ pub fn discover_boot_script_with(
     config: &BootConfig,
 ) -> BootDiscovery {
     let mut diagnostics = BootDiagnostics::default();
-    let files = match collect_package_files(root) {
+    let mut files = match collect_package_files(root) {
         Ok(files) => files,
         Err(_) => return failed(BootFailure::MissingRoot, diagnostics),
     };
+    if config.package.as_deref().is_none_or(str::is_empty) && let Some(engine)=engine {
+        engine.primary.filter(&mut files);
+    }
     let mut packages = Vec::new();
     for path in files {
         diagnostics.packages_scanned += 1;
@@ -605,7 +613,8 @@ pub fn discover_boot_script_with(
         right_key.cmp(&left_key)
     });
 
-    let entry_config = config.entry.as_deref().filter(|entry| !entry.is_empty());
+    let entry_config = config.entry.as_deref().filter(|entry| !entry.is_empty())
+        .or_else(||engine?.behavior()?.startup_model.as_ref()?.entry.as_deref());
     for candidate in &candidates {
         match select_boot_entry(
             &candidate.package.path,

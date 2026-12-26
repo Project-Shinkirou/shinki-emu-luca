@@ -1199,7 +1199,7 @@ impl GalleryState {
             "ArrowLeft" | "KeyA" => Some(GalleryAction::Left),
             "ArrowRight" | "KeyD" => Some(GalleryAction::Right),
             "Enter" | "Space" => Some(GalleryAction::Confirm),
-            "Escape" | "Backspace" => Some(GalleryAction::Cancel),
+            "Escape" | "Backspace" | "KeyX" => Some(GalleryAction::Cancel),
             "PageUp" => Some(GalleryAction::PrevPage),
             "PageDown" | "Tab" => Some(GalleryAction::NextPage),
             "Equal" | "NumpadAdd" | "+" => Some(GalleryAction::ZoomIn),

@@ -48,6 +48,9 @@ impl Rgb {
 pub struct Style {
     pub bold: bool,
     pub color: Option<Rgb>,
+    pub size: Option<u16>,
+    /// Secondary value carried by the parenthesized size form, if present.
+    pub size_option: Option<u16>,
 }
 
 /// One parsed element of a message.
@@ -65,9 +68,8 @@ pub enum Token {
     Break,
     /// A pause that waits for the host (`$w`).
     Pause,
-    /// A sound cue (`$S`); the identifier is the observed numeric argument, or
-    /// zero when the tag carried none. This layer only records it.
-    Sound(u16),
+    /// Inline font size in pixels. Zero resets the base face.
+    Size(u16),
     /// A variable substitution (`$(id)`). The value lives in the VM state, so
     /// layout leaves it unmeasured and the host draws it once it is known.
     Variable(u16),
@@ -85,8 +87,8 @@ pub struct Document {
     pub bolds: usize,
     /// Colour changes seen.
     pub colours: usize,
-    /// Sound cues seen.
-    pub sounds: usize,
+    /// Inline type size changes, including resets.
+    pub size_changes: usize,
     /// Variable substitutions seen.
     pub variables: usize,
     /// Tags recognised as markup but not understood, keyed by their first
@@ -117,7 +119,7 @@ impl Document {
                 Token::Char { .. } => count += 1,
                 Token::Ruby { base, .. } => count += base.chars().count(),
                 Token::Pause => offsets.push(count),
-                Token::Break | Token::Sound(_) | Token::Variable(_) => {}
+                Token::Break | Token::Size(_) | Token::Variable(_) => {}
             }
         }
         offsets
@@ -184,9 +186,14 @@ pub fn parse(raw: &str) -> Document {
                 at += 2;
             }
             Some('S') => {
-                let (id, consumed) = sound_argument(&chars, at + 2);
-                document.sounds += 1;
-                document.tokens.push(Token::Sound(id));
+                let (id, consumed) = size_argument(&chars, at + 2);
+                let argument = &chars[at+2..at+2+consumed];
+                style.size_option = argument.iter().position(|c| *c==',').and_then(|at|{
+                    argument[at+1..].iter().take_while(|c|c.is_ascii_digit()).collect::<String>().parse().ok()
+                });
+                style.size = (id!=0).then_some(id);
+                document.size_changes += 1;
+                document.tokens.push(Token::Size(id));
                 at += 2 + consumed;
             }
             // `$(id)` inserts a variable's value. Its width depends on the
@@ -276,11 +283,11 @@ fn speaker_label(chars: &[char], at: usize) -> Option<String> {
 
 /// Read the argument of `$S`: an optional `(` list of digits `)` or up to three
 /// bare digits. Returns the identifier and the number of characters consumed.
-fn sound_argument(chars: &[char], at: usize) -> (u16, usize) {
+fn size_argument(chars: &[char], at: usize) -> (u16, usize) {
     let digits = |from: usize| -> (u32, usize) {
         let mut value = 0u32;
         let mut count = 0usize;
-        while let Some(digit) = chars.get(from + count).and_then(|ch| ch.to_digit(10)) {
+        while count<3 && let Some(digit) = chars.get(from + count).and_then(|ch| ch.to_digit(10)) {
             value = value.saturating_mul(10).saturating_add(digit);
             count += 1;
         }
@@ -663,8 +670,9 @@ pub fn wrap(document: &Document, metrics: &MetricsTable, width: u16) -> Layout {
 
 /// Wrap a document at an arbitrary em size, scaling the advances linearly.
 ///
-/// Breaking is greedy: a glyph moves to the next line when it would pass
-/// `width`, and a ruby unit is never split. Opening punctuation at the start
+/// Keep a Latin word together at a breakable space if it fits a new line.
+/// Otherwise a glyph moves to the next line when it would pass `width`.
+/// A ruby unit is never split. Opening punctuation at the start
 /// of a line and closing/trailing punctuation at the end lose half an em per
 /// the recorded width rule (`0x14018A090`). Ruby annotations are measured at
 /// the base size here; callers that paint ruby with a smaller face should use
@@ -689,6 +697,13 @@ pub fn wrap_with_ruby_at(
     size: u16,
     ruby_size: Option<u16>,
 ) -> Layout {
+    wrap_inline(document,metrics,width,size,ruby_size,|_|None)
+}
+
+pub(crate) fn wrap_inline<'a>(
+    document:&Document,metrics:&'a MetricsTable,width:u16,size:u16,ruby_size:Option<u16>,
+    face:impl Fn(u16)->Option<&'a MetricsTable>,
+)->Layout{
     let size = if size == 0 { metrics.size() } else { size };
     let ruby_size = ruby_size.map(|value| if value == 0 { size } else { value });
     let mut line_height = metrics.line_height_at(size);
@@ -710,15 +725,46 @@ pub fn wrap_with_ruby_at(
     let mut x = 0u16;
     let mut index = 0usize;
 
-    for token in &document.tokens {
+    for (at,token) in document.tokens.iter().enumerate() {
         match token {
             Token::Break => {
                 finish_line(&mut line, size);
                 layout.lines.push(std::mem::take(&mut line));
                 x = 0;
             }
-            Token::Pause | Token::Sound(_) | Token::Variable(_) => {}
+            Token::Pause | Token::Size(_) | Token::Variable(_) => {}
             Token::Char { ch, style } => {
+                if *ch==' ' && !line.glyphs.is_empty() {
+                    let mut run=0u32;
+                    let mut word=false;
+                    for next in &document.tokens[at..] {
+                        match next {
+                            Token::Size(_)=>continue,
+                            Token::Char{ch,style} if (*ch==' ' && !word)
+                                || ch.is_ascii_graphic() || matches!(*ch,'\u{00c0}'..='\u{024f}'|'’'|'“'|'”'|'❝'|'❞'|'…'|'﹣')=>{
+                                let face=style.size.and_then(&face);
+                                let em=face.map(MetricsTable::size).or(style.size).unwrap_or(size);
+                                run+=u32::from(face.unwrap_or(metrics).width_at(*ch as u32,em).unwrap_or(em));
+                                word |= *ch!=' ';
+                                if run>u32::from(width){break}
+                            }
+                            _=>break
+                        }
+                    }
+                    if word && u32::from(x)+run>u32::from(width) {
+                        finish_line(&mut line,size);
+                        layout.lines.push(std::mem::take(&mut line));
+                        x=0;
+                        // The delimiter still consumes a reveal index. It
+                        // must not indent the new line or offset a pause.
+                        index+=1;
+                        continue;
+                    }
+                }
+                let variant=style.size.and_then(&face);
+                let size=variant.map(MetricsTable::size).or(style.size).unwrap_or(size);
+                let metrics=variant.unwrap_or(metrics);
+                layout.line_height=layout.line_height.max(metrics.line_height_at(size));
                 let mut advance = advance(metrics, *ch, size, &mut layout.missing);
                 let opens = punctuation_class(*ch as u32) == 6;
                 let wraps = !line.glyphs.is_empty() && x.saturating_add(advance) > width;
@@ -742,6 +788,11 @@ pub fn wrap_with_ruby_at(
                 index += 1;
             }
             Token::Ruby { base, ruby, style } => {
+                let variant=style.size.and_then(&face);
+                let size=variant.map(MetricsTable::size).or(style.size).unwrap_or(size);
+                let metrics=variant.unwrap_or(metrics);
+                layout.line_height=layout.line_height.max(metrics.line_height_at(size)
+                    .saturating_add(ruby_size.filter(|n|*n<size).map_or(0,|n|metrics.line_height_at(n))));
                 let base_chars: Vec<char> = base.chars().collect();
                 let base_advances: Vec<u16> = base_chars
                     .iter()
@@ -843,7 +894,7 @@ fn finish_line(line: &mut Line, size: u16) {
         return;
     };
     if matches!(punctuation_class(last.ch as u32), 7 | 11) {
-        let half = size / 2;
+        let half = last.style.size.unwrap_or(size) / 2;
         last.width = last.width.saturating_sub(half);
         line.width = line.width.saturating_sub(half);
     }
@@ -1002,7 +1053,13 @@ impl TextFeed {
     }
 
     pub fn finished(&self) -> bool {
-        self.revealed >= self.total
+        self.revealed >= self.total && !self.paused()
+    }
+
+    /// Ordinary confirm may reveal the rest of a span. It must not
+    /// consume a later explicit pause as a side effect.
+    pub fn reveal_span(&mut self) {
+        self.revealed=self.stops.get(self.next_stop).copied().unwrap_or(self.total).min(self.total);
     }
 }
 
@@ -1038,6 +1095,48 @@ mod tests {
             &[(u16::from(b'A'), 4 * 256 + 128)],
         );
         MetricsTable::parse(&bytes).expect("fixture follows the recorded layout")
+    }
+
+    #[test]
+    fn inline_sizes_and_reset_do_not_consume_the_next_digit() {
+        let doc=parse("$S(030,1)A$S0002$S028B$S");
+        let layout=wrap(&doc,&sample_metrics(),200);
+        let glyphs:Vec<_>=layout.glyphs().collect();
+        assert_eq!(doc.size_changes,4);
+        assert_eq!(layout.characters,3);
+        assert_eq!(glyphs[0].style.size,Some(30));
+        assert_eq!(glyphs[0].style.size_option,Some(1));
+        assert_eq!(glyphs[1].ch,'2');
+        assert_eq!(glyphs[1].style.size,None);
+        assert_eq!(glyphs[2].style.size,Some(28));
+        assert_eq!(layout.line_height,31);
+    }
+
+    #[test]
+    fn ordinary_reveal_stops_at_each_explicit_pause() {
+        let layout=wrap(&parse("A$wB$wA"),&sample_metrics(),500);
+        let mut feed=TextFeed::new(&layout,1_000);
+        feed.start(0);
+        feed.reveal_span();
+        assert!(feed.paused() && !feed.finished());
+        assert_eq!(feed.revealed(),1);
+        feed.resume(2_000);
+        feed.reveal_span();
+        assert_eq!(feed.revealed(),2);
+        feed.finish();
+        assert!(feed.finished() && !feed.paused());
+    }
+
+    #[test]
+    fn latin_break_preserves_reveal_offsets_and_long_words_can_split() {
+        let m=sample_metrics();
+        let line=wrap(&parse("AB AB"),&m,36);
+        assert_eq!(line.characters,5);
+        assert_eq!(line.lines.len(),2);
+        assert_eq!(line.lines[0].width,21);
+        assert_eq!(line.lines[1].glyphs[0].index,3);
+        assert_eq!(line.lines[1].glyphs[0].x,0);
+        assert_eq!(wrap(&parse("BBBB"),&m,36).lines.len(),2);
     }
 
     #[test]

@@ -1,9 +1,17 @@
 name: LUCA System core CI
 
 on:
+  push:
+    tags: ['[0-9]+.[0-9]+.[0-9]+*']
   pull_request:
-    paths-ignore: ['docs/**', '**/*.md', '**/*.rst']
+    branches: [master]
+    paths-ignore: ['docs/**', '**/*.md', 'README*']
   workflow_dispatch:
+    inputs:
+      all_platforms:
+        description: Check all release targets for a platform investigation
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -12,32 +20,101 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  COREKIT_REV: 86b061971e5cd4e6a249e9d159ab939128d3d086
-
 jobs:
+  plan:
+    if: github.event_name != 'push' || github.ref_type != 'tag' || github.event.created
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      upload: ${{ steps.release.outputs.upload }}
+      matrix: ${{ steps.platforms.outputs.matrix }}
+      targets: ${{ steps.platforms.outputs.targets }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event_name == 'push' && 'refs/heads/master' || github.sha }}
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
+          persist-credentials: false
+      - name: Resolve release inputs
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(git show "$GITHUB_SHA:Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p')"
+          [[ -n "$version" && "$version" != *$'\n'* ]]
+          upload="false"
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag" ]]; then
+            if [[ "$GITHUB_REPOSITORY" != "Project-Shinkirou/shinki-emu-luca" ]]; then
+              echo "::error::Release tags must be pushed in the owner repository."
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" HEAD; then
+              echo "::error::The tagged commit must be reachable from master."
+              exit 1
+            fi
+            if [[ "$GITHUB_REF_NAME" != "$version" ]]; then
+              echo "::error::The release tag must match the Cargo workspace version."
+              exit 1
+            fi
+            upload="true"
+          fi
+          printf 'version=%s\nupload=%s\n' "$version" "$upload" >> "$GITHUB_OUTPUT"
+
+      - name: Select build and publication targets
+        id: platforms
+        env:
+          ALL_PLATFORMS: ${{ inputs.all_platforms }}
+        shell: python
+        run: |
+          import json, os
+          rows = [
+              ("x86_64-pc-windows-msvc", "windows-2025", "standalone"),
+              ("x86_64-unknown-linux-gnu", "ubuntu-24.04", "standalone"),
+              ("aarch64-linux-android", "ubuntu-24.04", "standalone"),
+              ("x86_64-linux-android", "ubuntu-24.04", "standalone"),
+              ("aarch64-unknown-linux-ohos", "windows-2025", "signed-input"),
+              ("aarch64-apple-darwin", "macos-15", "standalone"),
+              ("x86_64-apple-darwin", "macos-15-intel", "standalone"),
+              ("aarch64-apple-ios", "macos-15", "signed-input"),
+          ]
+          if os.environ["GITHUB_EVENT_NAME"] != "push" and os.environ.get("ALL_PLATFORMS") != "true":
+              rows = rows[:1]
+          builds = [dict(target=t, runner=r, mode=m) for t, r, m in rows]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print("matrix=" + json.dumps(dict(include=builds)), file=out)
+              print("targets=" + json.dumps([b["target"] for b in builds]), file=out)
+
   core:
-    name: Stage (${{ matrix.target }})
+    needs: plan
     strategy:
-      max-parallel: 2
       fail-fast: false
-      matrix:
-        include:
-          - { target: x86_64-pc-windows-msvc, runner: windows-2025, timeout: 180 }
-          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04, timeout: 180 }
-          - { target: aarch64-apple-darwin, runner: macos-15, timeout: 180 }
-          - { target: x86_64-apple-darwin, runner: macos-15-intel, timeout: 180 }
-          - { target: aarch64-linux-android, runner: ubuntu-24.04, timeout: 180 }
-          - { target: x86_64-linux-android, runner: ubuntu-24.04, timeout: 180 }
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@86b061971e5cd4e6a249e9d159ab939128d3d086
+      max-parallel: 5
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@f9e6c40e1b03943141f2b6eea1f2fd459ff137a9
     with:
-      corekit-rev: 86b061971e5cd4e6a249e9d159ab939128d3d086
+      corekit-rev: f9e6c40e1b03943141f2b6eea1f2fd459ff137a9
+      platform-setup: true
+      verify-product-runtime: true
       runner: ${{ matrix.runner }}
       target: ${{ matrix.target }}
-      mode: standalone
+      mode: ${{ matrix.mode }}
+      archive-signed-input: ${{ matrix.mode == 'signed-input' }}
+      plugin-id: shinki.emu.luca
       producer: shinki-emu-luca
       library-package: shinki-emu-core-shinki-emu-luca
+      version: ${{ needs.plan.outputs.version }}
+      upload: ${{ needs.plan.outputs.upload == 'true' }}
+      timeout-minutes: 120
+
+  publish:
+    needs: [plan, core]
+    if: github.repository_owner == 'Project-Shinkirou' && github.event_name == 'push' && github.ref_type == 'tag' && needs.plan.outputs.version != ''
+    permissions:
+      contents: write
+      actions: read
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@f9e6c40e1b03943141f2b6eea1f2fd459ff137a9
+    with:
+      corekit-rev: f9e6c40e1b03943141f2b6eea1f2fd459ff137a9
       plugin-id: shinki.emu.luca
-      version: 0.1.0
-      upload: true
-      timeout-minutes: ${{ matrix.timeout }}
+      targets: ${{ needs.plan.outputs.targets }}
+      artifact-pattern: '*-shinki.emu.luca-*'

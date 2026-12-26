@@ -20,6 +20,7 @@ use crate::error::LucaError;
 
 pub mod catalog;
 pub mod mixer;
+pub mod movie;
 pub mod output;
 
 /// Magic of the wrapped Ogg container: two raw words followed by an Ogg
@@ -186,7 +187,7 @@ pub fn open_shared(bytes: Arc<Vec<u8>>) -> Result<Track, LucaError> {
         pos: 0,
     };
     let mut track = open_source(Box::new(source))?;
-    track.total_frames = track.total_frames.or(total);
+    track.total_frames = total.or(track.total_frames);
     track.container = container;
     Ok(track)
 }
@@ -205,7 +206,12 @@ pub fn open_source(source: Box<dyn MediaSource>) -> Result<Track, LucaError> {
         .format(
             &hint,
             stream,
-            &FormatOptions::default(),
+            &FormatOptions {
+                // Use the same PCM timeline as the loop markers and the
+                // saved cursor, excluding codec preroll and end padding.
+                enable_gapless: true,
+                ..FormatOptions::default()
+            },
             &MetadataOptions::default(),
         )
         .map_err(map_error)?;
@@ -253,12 +259,106 @@ fn ogg_total_frames(bytes: &[u8]) -> Option<u64> {
     u64::try_from(granule).ok()
 }
 
-/// Offset of the last `OggS` capture pattern.
+/// Read the second Vorbis packet out of its Ogg pages. Stop before the
+/// codebooks and compressed audio. Tags in arbitrary PCM data do not count.
+fn vorbis_comments(stream: &[u8]) -> Option<Vec<u8>> {
+    let mut remaining = stream;
+    let mut packet = Vec::new();
+    let mut first = true;
+    let serial = stream.get(14..18)?;
+    while !remaining.is_empty() {
+        let head = remaining.get(..27)?;
+        if &head[..5] != b"OggS\0" || &head[14..18] != serial {
+            return None;
+        }
+        let n = usize::from(head[26]);
+        let laces = remaining.get(27..27 + n)?;
+        remaining = remaining.get(27 + n..)?;
+        for &length in laces {
+            let (segment, rest) = remaining.split_at_checked(usize::from(length))?;
+            remaining = rest;
+            if packet.len() + segment.len() > 256 * 1024 {
+                return None;
+            }
+            packet.extend_from_slice(segment);
+            if length != 255 {
+                if !first {
+                    return Some(packet);
+                }
+                if !packet.starts_with(b"\x01vorbis") {
+                    return None;
+                }
+                first = false;
+                packet.clear();
+            }
+        }
+    }
+    None
+}
+
+fn comment_loop(packet: &[u8], frames: u64) -> Option<mixer::LoopPoint> {
+    fn word(src: &mut &[u8]) -> Option<usize> {
+        let (len, rest) = src.split_at_checked(4)?;
+        *src = rest;
+        Some(u32::from_le_bytes(len.try_into().ok()?) as usize)
+    }
+    let mut tail = packet.strip_prefix(b"\x03vorbis")?;
+    let vendor_bytes = word(&mut tail)?;
+    tail = tail.get(vendor_bytes..)?;
+    let count = word(&mut tail)?;
+    let (mut start, mut end, mut length) = (None, None, None);
+    for _ in 0..count {
+        let n = word(&mut tail)?;
+        let (comment, rest) = tail.split_at_checked(n)?;
+        tail = rest;
+        let Some((key, value)) = std::str::from_utf8(comment).ok().and_then(|s| s.split_once('=')) else { continue };
+        if key.eq_ignore_ascii_case("LOOPSTART") {
+            start = value.parse::<u64>().ok();
+        } else if key.eq_ignore_ascii_case("LOOPEND") {
+            // Most LUCA tags specify the last included sample. Both -1
+            // and the final Ogg granule also occur as end-of-stream.
+            end = match value {
+                "-1" => Some(frames),
+                _ => match value.parse::<u64>().ok()? {
+                    n if n == frames => Some(frames),
+                    n if n < frames => Some(n + 1),
+                    _ => return None,
+                },
+            };
+        } else if key.eq_ignore_ascii_case("LOOPLENGTH") {
+            length = Some(value.parse::<u64>().ok()?);
+        }
+    }
+    let start = start?;
+    let end = match (end, length) {
+        (Some(end), _) => end,
+        (_, Some(length)) => start.checked_add(length)?,
+        _ => frames,
+    };
+    (end <= frames).then(|| mixer::LoopPoint::new(start, end).ok()).flatten()
+}
+
+pub fn embedded_loop(bytes: &[u8]) -> Option<mixer::LoopPoint> {
+    let (_, stream) = split_container(bytes).ok()?;
+    let frames = ogg_total_frames(stream)?;
+    comment_loop(&vorbis_comments(stream)?, frames)
+}
+
+/// Find the last complete page of the original logical stream. A byte
+/// sequence inside the compressed payload must not supply a frame count.
 fn find_last_page(bytes: &[u8]) -> Option<usize> {
-    const CAPTURE: &[u8; 4] = b"OggS";
-    bytes
-        .windows(CAPTURE.len())
-        .rposition(|window| window == CAPTURE)
+    let serial=bytes.get(14..18)?;
+    let mut end=bytes.len();
+    while let Some(pos)=memchr::memmem::rfind(&bytes[..end],b"OggS\0") {
+        let tail=&bytes[pos..];
+        if tail.get(14..18)==Some(serial) && let Some(n)=tail.get(26).copied()
+            && let Some(laces)=tail.get(27..27+usize::from(n)) {
+            let len=27+laces.len()+laces.iter().map(|&n|usize::from(n)).sum::<usize>();
+            if tail.len()==len {return Some(pos);}
+        }
+        end=pos;
+    }
+    None
 }
 
 fn map_error(error: SymphoniaError) -> LucaError {
@@ -468,7 +568,7 @@ mod tests {
         page.push(0); // stream structure version
         page.push(4); // header type: end of stream
         page.extend_from_slice(&1_234u64.to_le_bytes());
-        page.extend_from_slice(&[0; 10]);
+        page.extend_from_slice(&[0; 13]);
 
         assert_eq!(ogg_total_frames(&page), Some(1_234));
         assert_eq!(ogg_total_frames(b"no pages here"), None);
@@ -476,5 +576,31 @@ mod tests {
         let mut negative = page.clone();
         negative[6..14].copy_from_slice(&(-1i64).to_le_bytes());
         assert_eq!(ogg_total_frames(&negative), None);
+        page[26]=1;
+        page.push(5);
+        page.extend_from_slice(b"OggS\0");
+        assert_eq!(ogg_total_frames(&page), Some(1_234));
+        page.pop();
+        assert_eq!(ogg_total_frames(&page), None);
+    }
+
+    #[test]
+    fn inclusive_loop_end_and_both_eof_forms_preserve_the_start() {
+        let point=|end:&str|{
+            let mut b=b"\x03vorbis".to_vec();
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&2u32.to_le_bytes());
+            for text in ["LOOPSTART=29".to_owned(),format!("LOOPEND={end}")] {
+                b.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                b.extend_from_slice(text.as_bytes());
+            }
+            comment_loop(&b,100)
+        };
+        for v in ["-1","99","100"] {
+            assert_eq!(point(v),Some(mixer::LoopPoint{start:29,end:100}));
+        }
+        assert_eq!(point("98"),Some(mixer::LoopPoint{start:29,end:99}));
+        assert!(point("101").is_none());
+        assert!(point("28").is_none());
     }
 }

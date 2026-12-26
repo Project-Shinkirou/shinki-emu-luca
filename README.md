@@ -1,11 +1,11 @@
 # shinki-emu-luca
 
 First-party ShinkiEMU core for the LUCA System engine family. The plugin
-identifier is `shinki.emu.luca`, the family identifier is `luca`, and the core
+identifier is `shinki.emu.luca`, the family identifier is `luca-system`, and the core
 implements Core ABI v4 with CPU frame and 48 kHz stereo PCM capabilities. It
 is loaded by CoreKit v4 hosts (Manager and the headless runner) through the v4
 `CoreApi` layout, standard extension tables and host directory service. It
-recognises structurally valid `.pak` packages as `luca.pak`.
+recognises structurally valid `.pak` packages as `luca-system.pak`.
 
 The implementation is split between the engine crate
 `Source/Families/shinki-emu-luca` and the dynamic library wrapper
@@ -14,6 +14,11 @@ The implementation is split between the engine crate
 for crate-level build and test notes and
 [docs/en/cores/shinki-emu-luca.md](docs/en/cores/shinki-emu-luca.md) for
 format, behavior and limitation details.
+
+The [story audit](docs/coverage/story.md) describes the tested builds,
+route coverage, provisional effects and isolated headless checks. The
+audit uses a separate save root and an explicit clocked null audio device.
+No game data is included.
 
 ## Layout
 
@@ -61,16 +66,22 @@ cargo clippy --locked --workspace --all-targets --features shinki-emu-luca/fixtu
 
 The library test run includes a repository generality check that rejects
 legacy discovery heuristics, fixed presentation colour literals and absolute
-host paths. Tests that need a real game directory stay in
-`tests/luca_asset_gated.rs` and cover read-only format/sample decoding. Point
-`SHINKI_LUCA_GAME` at a game root and run them explicitly:
+host paths. Two opt-in fixtures require external files. The CZ2 test
+reads an encoded block and its plain counterpart. The movie test exercises
+the decoder and the paced mixer until EOF. It accepts only null audio.
 
 ```sh
-cargo test --locked -p shinki-emu-luca --test luca_asset_gated -- --ignored --nocapture
+SHINKI_LUCA_CZ2_PAIR="$PAIR_DIR" cargo test --locked --release -p shinki-emu-luca --features fixtures --lib external_cz2_block_matches_original_bytes -- --ignored
+SHINKI_LUCA_AUDIO_DEVICE=nullaudiodevice SHINKI_LUCA_MOVIE_SAMPLE="$MOVIE_FILE" cargo test --locked --release -p shinki-emu-luca --features fixtures --lib external_movie_plays_to_eof_on_clocked_null_audio -- --ignored --nocapture
 ```
 
-Without that environment variable the ignored tests print a skip reason and
-pass.
+For the interactive tests use a copy of the game, an empty test save
+directory and a fresh output directory. The [story audit](docs/coverage/story.md)
+covers input plans, different editions and known limitations.
+
+```sh
+cargo run --release --locked -p shinki-emu-luca --example story_controls -- --audio-device nullaudiodevice "$GAME_COPY" "$EMPTY_SAVE_ROOT" "$OUTPUT"
+```
 
 ## Probe tool
 
@@ -91,8 +102,9 @@ Standalone core builds are produced for:
   `aarch64-apple-darwin`)
 - Android arm64 and x64 (`aarch64-linux-android`, `x86_64-linux-android`)
 
-OpenHarmony arm64 is bundled as a library inside a signed Manager HAP rather
-than shipped as a standalone core package. iOS frameworks are not built.
+iOS and OpenHarmony arm64 builds are inputs for signed host assembly. They
+require a matching host build. The release archives alone do not establish
+device compatibility. Web hosts are outside this native build matrix.
 
 ## License
 

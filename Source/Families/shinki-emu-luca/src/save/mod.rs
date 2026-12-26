@@ -14,6 +14,7 @@
 //! and carry the runtime title; every discovered root stays read-only.
 
 pub mod format;
+pub mod continuation;
 pub mod manager;
 pub mod native;
 pub mod system;

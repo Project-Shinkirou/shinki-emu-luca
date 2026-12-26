@@ -90,8 +90,8 @@ pub struct CzHeader {
     pub height: u16,
     pub depth: u16,
     pub flags: u16,
-    /// Canvas placement for headers of at least 36 bytes; `None` for shorter
-    /// headers and for values outside a usable canvas.
+    /// Cropped 28-byte sprites use a top-left origin. The 36-byte form
+    /// carries an additional explicit anchor.
     pub placement: Option<CzPlacement>,
 }
 
@@ -129,10 +129,25 @@ impl CzHeader {
             )));
         }
 
-        // Only the recorded 36-byte layout defines placement fields. Other
-        // header lengths, including longer ones whose internal layout is not
-        // mapped, are preserved by length and skipped by the decoder.
-        let placement = if header_len == 36 {
+        let placement = if header_len == 28 && version != CzVersion::Cz2 {
+            let left = word(bytes, 16)?;
+            let top = word(bytes, 18)?;
+            let width = word(bytes, 20)?;
+            let height = word(bytes, 22)?;
+            let canvas_w = word(bytes, 24)?;
+            let canvas_h = word(bytes, 26)?;
+            let stored_w = word(bytes, 8)?;
+            let stored_h = word(bytes, 10)?;
+            // Trimming may keep up to seven padding pixels in the encoded
+            // rectangle. Require positive dimensions inside the full canvas.
+            (width != 0 && height != 0
+                && stored_w.checked_sub(width).is_some_and(|pad| pad < 8)
+                && stored_h.checked_sub(height).is_some_and(|pad| pad < 8)
+                && left.checked_add(width).is_some_and(|r| r <= canvas_w)
+                && top.checked_add(height).is_some_and(|b| b <= canvas_h))
+                .then_some(CzPlacement { left, top, width: canvas_w, height: canvas_h,
+                    anchor_x: 0, anchor_y: 0 })
+        } else if header_len == 36 {
             let placement = CzPlacement {
                 left: word(bytes, 16)?,
                 top: word(bytes, 18)?,
@@ -232,6 +247,19 @@ mod tests {
 
     /// The 36-byte header places the art inside a padded canvas and names the
     /// anchor point; shorter headers have no such block.
+    #[test]
+    fn cropped_short_header_validates_padding_and_bounds() {
+        let mut raw = cz_header(CzKind::Cz3, 104, 120);
+        for (at, value) in [(16, 34u16), (18, 42), (20, 101), (22, 120), (24, 500), (26, 200)] {
+            raw[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        let info = parse_header(&raw).unwrap().placement.unwrap();
+        assert_eq!((info.left, info.top, info.width, info.height), (34, 42, 500, 200));
+        assert_eq!((info.anchor_x, info.anchor_y), (0, 0));
+        raw[18..20].copy_from_slice(&100u16.to_le_bytes());
+        assert!(parse_header(&raw).unwrap().placement.is_none());
+    }
+
     #[test]
     fn long_headers_carry_canvas_placement() {
         let mut bytes = cz_header(CzKind::Cz4, 672, 1060);

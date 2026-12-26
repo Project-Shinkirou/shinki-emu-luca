@@ -19,7 +19,7 @@ use crate::error::LucaError;
 use crate::exe::EngineProfile;
 use crate::param::{SystemFileKind, SystemScan};
 use crate::profile::{ResourceIndex, VariantCatalog, VariantRequest};
-use crate::profile_model::{BehaviorProfile, RuntimeModel, UiLayoutModel};
+use crate::profile_model::{RuntimeModel, UiLayoutModel};
 use crate::text::render::FontFace;
 
 /// Engine fallback base width when no resolution-tagged asset is available.
@@ -286,6 +286,8 @@ pub struct AudioConfig {
     /// System sound volume (`System Sounds` row).
     pub system: u8,
     pub voice_policy: VoiceInterrupt,
+    /// Independent from how simultaneous voice commands are mixed.
+    pub stop_on_page: bool,
 }
 
 impl Default for AudioConfig {
@@ -297,6 +299,7 @@ impl Default for AudioConfig {
             voice: DEFAULT_VOLUME,
             system: DEFAULT_VOLUME,
             voice_policy: VoiceInterrupt::Interrupt,
+            stop_on_page: false,
         }
     }
 }
@@ -306,16 +309,24 @@ impl Default for AudioConfig {
 pub struct ReadingConfig {
     /// Wait after the line reveal completes before auto mode advances.
     pub auto_wait_micros: u64,
+    pub per_character_micros:u64,
     /// Minimum interval between lines while skip mode advances.
     pub skip_interval_micros: u64,
     /// Whether skip mode also advances unread lines outside a skip scope.
     pub skip_unread: bool,
 }
 
+impl ReadingConfig{
+    pub(crate) fn auto_delay(&self,characters:usize)->u64{
+        self.auto_wait_micros.saturating_add(self.per_character_micros.saturating_mul(characters as u64))
+    }
+}
+
 impl Default for ReadingConfig {
     fn default() -> Self {
         Self {
             auto_wait_micros: DEFAULT_AUTO_WAIT_MICROS,
+            per_character_micros:0,
             skip_interval_micros: DEFAULT_SKIP_INTERVAL_MICROS,
             skip_unread: false,
         }
@@ -323,7 +334,8 @@ impl Default for ReadingConfig {
 }
 
 /// Decoded options-screen values backed by the A/B initializers.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
 pub struct OptionsConfig {
     pub window_mode: String,
     pub font_style: String,
@@ -655,6 +667,10 @@ pub struct ConfigIssue {
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlobalConfig {
     pub language: String,
+    /// Host startup overrides survive a preferences reset and stay out of
+    /// the game's native configuration files.
+    pub font_fallback: bool,
+    pub skip_movies: bool,
     pub font_family: Option<String>,
     pub save_root: String,
     pub screen: ScreenConfig,
@@ -704,6 +720,8 @@ impl GlobalConfig {
         let height = height.max(1);
         Self {
             language: "default".to_string(),
+            font_fallback:true,
+            skip_movies:false,
             font_family: None,
             save_root: String::new(),
             screen: ScreenConfig {
@@ -731,7 +749,7 @@ impl GlobalConfig {
     /// resources.
     pub fn engine_defaults(profile: Option<&EngineProfile>, index: &ResourceIndex) -> Self {
         let mut diagnostics = ConfigDiagnostics::default();
-        let behavior = BehaviorProfile::from_env().ok().flatten();
+        let behavior = profile.and_then(EngineProfile::behavior);
         let runtime_model = behavior
             .as_ref()
             .and_then(|behavior| behavior.runtime_model.clone());
@@ -835,6 +853,8 @@ impl GlobalConfig {
         }
         Self {
             language,
+            font_fallback:true,
+            skip_movies:false,
             font_family: None,
             save_root: String::new(),
             screen: ScreenConfig {
@@ -847,7 +867,7 @@ impl GlobalConfig {
             text,
             audio: AudioConfig::default(),
             reading: ReadingConfig::default(),
-            options: OptionsConfig::default(),
+            options: runtime_model.as_ref().and_then(|r|r.options.clone()).unwrap_or_default(),
             layout,
             message,
             task: crate::task::TaskCompatConfig::default(),
@@ -1093,13 +1113,48 @@ impl GlobalConfig {
             .and_then(|model| model.font_hint(&language))
             .map(str::to_owned)
             .or_else(|| (language == "zc").then(|| "zc".to_string()));
-        FontFace::load_body_for_language(
+        let family=self.font_family.as_deref().or_else(||self.runtime_model.as_ref()?
+            .font_styles.get(&self.options.font_style).map(String::as_str));
+        FontFace::load_body_with_options(
             resources,
             &self.text,
             self.screen.base_height,
-            self.font_family.as_deref().or(language_hint.as_deref()),
-            Some(language.as_str()),
+            family,
+            language_hint.as_deref(),
+            self.font_fallback,
         )
+    }
+
+    // Keep the original intervals as calibration. The response between
+    // settings is provisional. Highest speed can reveal a complete span.
+    pub(crate) fn text_delay(&self)->u64{
+        self.text.reveal_micros.saturating_mul(u64::from(17u16.saturating_sub(self.options.text_speed)))/17
+    }
+
+    pub(crate) fn fast_delay(&self,forced:bool)->u64{
+        if forced{return 0}
+        self.reading.skip_interval_micros.saturating_mul(u64::from(8u8.saturating_sub(self.options.fast_forward_speed)))/4
+    }
+
+    fn preference_key(field:&str)->bool {
+        matches!(field,"language"|"font_family")
+            || ["options.","audio.","text.","reading.","message."].iter().any(|prefix|field.starts_with(prefix))
+    }
+
+    /// Preserve only UI preferences in the progress store. A prior launch
+    /// cannot select a directory, an audio device, or a host output extent.
+    pub(crate) fn preferences(&self)->String{
+        self.write_text().lines().filter(|line|line.split_once('=').is_some_and(|(key,_)|
+            Self::preference_key(key) && !self.extra.contains_key(key))).collect::<Vec<_>>().join("\n")
+    }
+
+    pub(crate) fn apply_preferences(&mut self,fields:&str)->bool{
+        if fields.is_empty() || fields.len()>65536 || !fields.lines().all(|line|line.split_once('=')
+            .is_some_and(|(key,_)|Self::preference_key(key))) {return false}
+        let mut candidate=self.clone();
+        if !candidate.read_text(fields).is_empty() || candidate.extra!=self.extra {return false}
+        *self=candidate;
+        true
     }
 
     /// Parse `key=value` configuration text over the current values.
@@ -1211,6 +1266,7 @@ impl GlobalConfig {
             "audio.se" => self.audio.se = parse_volume(value)?,
             "audio.voice" => self.audio.voice = parse_volume(value)?,
             "audio.system" => self.audio.system = parse_volume(value)?,
+            "audio.stop_on_page" => self.audio.stop_on_page = parse_bool(value,key)?,
             "audio.voice_policy" => {
                 self.audio.voice_policy = match value.to_ascii_lowercase().as_str() {
                     "interrupt" => VoiceInterrupt::Interrupt,
@@ -1219,6 +1275,7 @@ impl GlobalConfig {
                     _ => return Err("audio.voice_policy is not interrupt, ignore or mix".to_string()),
                 };
             }
+            "reading.per_character_micros" => self.reading.per_character_micros=parse_delay(value,key)?,
             "reading.auto_wait_micros" => {
                 self.reading.auto_wait_micros = parse_delay(value, key)?;
             }
@@ -1466,6 +1523,8 @@ impl GlobalConfig {
         push("audio.bgm", self.audio.bgm.to_string());
         push("audio.se", self.audio.se.to_string());
         push("audio.voice", self.audio.voice.to_string());
+        push("audio.stop_on_page",self.audio.stop_on_page.to_string());
+        push("reading.per_character_micros",self.reading.per_character_micros.to_string());
         push("audio.system", self.audio.system.to_string());
         push("options.window_mode", self.options.window_mode.clone());
         push("options.font_style", self.options.font_style.clone());
@@ -1875,6 +1934,30 @@ mod tests {
     use super::*;
     use crate::param::{SystemFile, SystemFileKind};
     use crate::save::native::NativeVariant;
+
+    #[test]
+    fn accepted_options_cannot_reconfigure_the_host() {
+        let mut config=GlobalConfig::fallback().with_language("en");
+        config.save_root="not-exported".to_string();
+        config.skip_movies=true;
+        config.font_fallback=false;
+        config.audio.voice=41;
+        config.options.font_style="gothic2".into();
+        config.reading.per_character_micros=42;
+        let preferences=config.preferences();
+        assert!(!preferences.contains("not-exported"));
+        let mut next=GlobalConfig::fallback();
+        assert!(next.apply_preferences(&preferences));
+        assert_eq!(next.audio.voice,41);
+        assert_eq!(next.options.font_style,"gothic2");
+        assert_eq!(next.reading.per_character_micros,42);
+        assert_eq!(next.language,"en");
+        assert!(next.font_fallback && !next.skip_movies && next.save_root.is_empty());
+        let previous=next.clone();
+        assert!(!next.apply_preferences("language=ja\nsave_root=unknown"));
+        assert!(!next.apply_preferences("language=ja\naudio.voice=200"));
+        assert_eq!(next,previous);
+    }
 
     fn config2_scan(mode: u8) -> SystemScan {
         let payload = [0u8, mode, 0, 0, 0, 0];

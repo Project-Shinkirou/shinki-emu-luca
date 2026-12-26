@@ -89,6 +89,13 @@ impl SourceFactory {
         })
     }
 
+    pub(crate) fn indexed(word:u32, bytes:Arc<Vec<u8>>)->Self{
+        Self::new(move || match TrackSource::open_word(bytes,word){
+            Ok(source)=>Box::new(source),
+            Err(_)=>Box::new(Silence),
+        })
+    }
+
     /// A source that ends immediately.
     pub fn silent() -> Self {
         Self::new(|| Box::new(Silence))
@@ -109,6 +116,8 @@ impl Source for Silence {
 
 /// One playback operation handed to the audio worker.
 pub enum AudioCommand {
+    Restore(Option<Box<super::mixer::AudioResume>>),
+    Movie(super::movie::MovieMix),
     PlayBgm {
         source: SourceFactory,
         loop_point: Option<LoopPoint>,
@@ -125,6 +134,15 @@ pub enum AudioCommand {
         channel: usize,
         source: SourceFactory,
     },
+    Effect {
+        channel: usize,
+        source: SourceFactory,
+        region: Option<LoopPoint>,
+        volume: f32,
+        frames: u64,
+    },
+    FadeEffect { channel: usize, frames: u64 },
+    FadeAllEffects { frames: u64 },
     StopSe {
         channel: usize,
     },
@@ -146,8 +164,12 @@ pub enum AudioCommand {
 
 #[derive(Default)]
 struct Stats {
+    snapshot: Option<super::mixer::AudioSnapshot>,
     blocks: u64,
-    last_peak: f32,
+    non_silent: u64,
+    applied: u64,
+    effects: u32,
+    voices: usize,
 }
 
 type SharedError = Arc<Mutex<Option<String>>>;
@@ -162,6 +184,7 @@ pub struct AudioOutput {
     paused: Arc<AtomicBool>,
     closed: bool,
     sender: Option<SyncSender<AudioCommand>>,
+    submitted: u64,
     worker: Option<JoinHandle<()>>,
     error: SharedError,
     stats: Arc<Mutex<Stats>>,
@@ -176,6 +199,7 @@ impl AudioOutput {
             paused: Arc::new(AtomicBool::new(false)),
             closed: false,
             sender: None,
+            submitted: 0,
             worker: None,
             error: Arc::new(Mutex::new(None)),
             stats: Arc::new(Mutex::new(Stats::default())),
@@ -190,6 +214,32 @@ impl AudioOutput {
     /// Whether the audio worker has been started.
     pub fn is_started(&self) -> bool {
         self.sender.is_some()
+    }
+
+    /// The latest block accepted by the output owns the playback cursor.
+    pub(crate) fn snapshot(&self) -> Option<super::mixer::AudioSnapshot> {
+        self.stats.lock().unwrap_or_else(|p|p.into_inner()).snapshot.clone()
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| worker.is_finished())
+            && self.error.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// Mixed PCM blocks and blocks with at least one nonzero sample.
+    pub fn block_counts(&self) -> (u64, u64) {
+        let stats = self.stats.lock().unwrap_or_else(|p| p.into_inner());
+        (stats.blocks, stats.non_silent)
+    }
+
+    /// An in-flight play command must not look like an already completed
+    /// sound. A mask is valid only after the corresponding block was mixed.
+    pub fn playback(&self) -> Option<(u32, usize)> {
+        if self.worker.as_ref().is_some_and(|worker| worker.is_finished()) {
+            return Some((0, 0));
+        }
+        let stats = self.stats.lock().unwrap_or_else(|p| p.into_inner());
+        (stats.applied == self.submitted).then_some((stats.effects, stats.voices))
     }
 
     /// Whether mixing and submission are currently paused.
@@ -223,7 +273,10 @@ impl AudioOutput {
             .as_ref()
             .expect("starting the worker installs a sender");
         match sender.try_send(command) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.submitted = self.submitted.wrapping_add(1);
+                Ok(())
+            }
             Err(TrySendError::Full(_)) => Err(LucaError::Invalid(
                 "audio command queue is full".into(),
             )),
@@ -299,6 +352,10 @@ impl AudioOutput {
     /// Stop the active voice line.
     pub fn stop_voice(&mut self) -> Result<(), LucaError> {
         self.send(AudioCommand::StopVoice)
+    }
+
+    pub(crate) fn play_movie(&mut self, movie: super::movie::MovieMix) -> Result<(), LucaError> {
+        self.send(AudioCommand::Movie(movie))
     }
 
     /// Select the voice interruption policy.
@@ -405,6 +462,13 @@ fn apply(mixer: &mut Mixer, command: AudioCommand) {
         AudioCommand::PlaySeObject { channel, source } => {
             let _ = mixer.play_se_object(channel, source.build());
         }
+        AudioCommand::Effect { channel, source, region, volume, frames } => {
+            mixer.start_effect(channel, source.build(), region, volume, frames);
+        }
+        AudioCommand::FadeEffect { channel, frames } => {
+            mixer.fade_effect(channel, frames);
+        }
+        AudioCommand::FadeAllEffects { frames } => mixer.fade_all_se(frames),
         AudioCommand::StopSe { channel } => {
             let _ = mixer.stop_se(channel);
         }
@@ -416,14 +480,12 @@ fn apply(mixer: &mut Mixer, command: AudioCommand) {
             let _ = mixer.play_voice(source.build());
         }
         AudioCommand::StopVoice => mixer.stop_voice(),
+        AudioCommand::Movie(movie) => mixer.movie = Some(movie),
+        AudioCommand::Restore(snapshot) => mixer.restore_audio(snapshot.map(|v|*v)),
         AudioCommand::SetVoicePolicy(policy) => mixer.set_voice_policy(policy),
         AudioCommand::SetMasterVolume(gain) => mixer.set_master_volume(gain, 0),
         AudioCommand::SetBgmVolume(gain) => mixer.set_bgm_volume(gain, 0),
-        AudioCommand::SetSeVolume(gain) => {
-            for channel in 0..crate::audio::mixer::SE_CHANNELS {
-                let _ = mixer.set_se_volume(channel, gain, 0);
-            }
-        }
+        AudioCommand::SetSeVolume(gain) => mixer.set_output_se_volume(gain, 0),
         AudioCommand::SetVoiceVolume(gain) => mixer.set_voice_volume(gain, 0),
         AudioCommand::ApplyVolume(volume) => mixer.apply_volume(&volume),
     }
@@ -439,12 +501,16 @@ fn worker_main(
 ) {
     let result = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
         let mut mixer = Mixer::new();
+        let mut applied = 0u64;
         let mut block = vec![0.0f32; BLOCK_FRAMES * CHANNELS];
         while !stop.load(Ordering::Acquire) {
             let mut disconnected = false;
             loop {
                 match receiver.try_recv() {
-                    Ok(command) => apply(&mut mixer, command),
+                    Ok(command) => {
+                        apply(&mut mixer, command);
+                        applied = applied.wrapping_add(1);
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         disconnected = true;
@@ -457,7 +523,10 @@ fn worker_main(
             }
             if paused.load(Ordering::Acquire) {
                 match receiver.recv_timeout(Duration::from_millis(10)) {
-                    Ok(command) => apply(&mut mixer, command),
+                    Ok(command) => {
+                        apply(&mut mixer, command);
+                        applied = applied.wrapping_add(1);
+                    }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
@@ -467,15 +536,17 @@ fn worker_main(
             let peak = block
                 .iter()
                 .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-            {
-                let mut stats = stats
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                stats.blocks = stats.blocks.saturating_add(1);
-                stats.last_peak = peak;
-            }
             match output.write(block, &stop) {
-                Ok(Some(recycled)) => block = recycled,
+                Ok(Some(recycled)) => {
+                    if let Some(movie) = &mut mixer.movie { movie.commit(); }
+                    let mut stats=stats.lock().unwrap_or_else(|e|e.into_inner());
+                    stats.blocks=stats.blocks.saturating_add(1);
+                    stats.applied=applied;
+                    (stats.effects,stats.voices)=mixer.active_channels();
+                    stats.snapshot=Some(mixer.audio_snapshot());
+                    if peak>0.0 {stats.non_silent=stats.non_silent.saturating_add(1);}
+                    block = recycled;
+                }
                 Ok(None) => break,
                 Err(cause) => return Err(cause.to_string()),
             }

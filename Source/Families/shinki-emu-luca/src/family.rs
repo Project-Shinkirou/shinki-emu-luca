@@ -18,11 +18,11 @@ use crate::error::LucaError;
 use crate::pak::{HEADER_LEN, INDEX_STRIDE, PakHeader};
 
 /// Engine family ID shared with the host detection table.
-pub const FAMILY_ID: &str = "luca";
+pub const FAMILY_ID: &str = "luca-system";
 /// Plugin ID of this native core.
 pub const PLUGIN_ID: &str = "shinki.emu.luca";
 /// The single format recognised by probing and opening.
-pub const FORMAT: &str = "luca.pak";
+pub const FORMAT: &str = "luca-system.pak";
 /// Configuration field: resource root used instead of automatic detection.
 pub const SCRIPT_ROOT: &str = "script_root";
 /// Configuration field: directory for save files.
@@ -340,9 +340,9 @@ mod tests {
     fn descriptor_matches_manifest() {
         let descriptor = descriptor();
         descriptor.validate().expect("descriptor is valid");
-        assert_eq!(descriptor.family_id, "luca");
+        assert_eq!(descriptor.family_id, "luca-system");
         assert_eq!(descriptor.plugin_id, "shinki.emu.luca");
-        assert_eq!(descriptor.supported_formats, ["luca.pak"]);
+        assert_eq!(descriptor.supported_formats, ["luca-system.pak"]);
         assert_eq!(
             descriptor.capabilities,
             [RuntimeCapability::CpuFrame, RuntimeCapability::PcmAudio]

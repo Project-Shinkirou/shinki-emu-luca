@@ -605,6 +605,23 @@ impl MessageWindowPlan {
         }
         let scale_x = image.width as f32 / dest.width as f32;
         let scale_y = image.height as f32 / dest.height as f32;
+        if image.width == dest.width && image.height == dest.height {
+            // Most frames use their native extent. Avoid bilinear sampling
+            // four identical texels for every pixel of the dialogue window.
+            let tint = layout.tint;
+            let opacity = (alpha * 255.0).round() as u32;
+            for (y, row) in image.pixels.chunks_exact(width * 4).enumerate() {
+                let ty = dest.y.saturating_add(y as i32);
+                if ty < 0 || ty as u32 >= canvas.height { continue; }
+                for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+                    if px[3] == 0 { continue; }
+                    let color = |c: usize| ((u32::from(px[c]) * u32::from(tint[c]) + 127) / 255) as u8;
+                    let a = ((u32::from(px[3]) * opacity + 127) / 255) as u8;
+                    canvas.blend_pixel(dest.x.saturating_add(x as i32), ty, [color(0),color(1),color(2),a]);
+                }
+            }
+            return;
+        }
         for row in 0..dest.height {
             let fy = (row as f32 * scale_y).clamp(0.0, (height - 1) as f32);
             let y0 = fy.floor() as usize;

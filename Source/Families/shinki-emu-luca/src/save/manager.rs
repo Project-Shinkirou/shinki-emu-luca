@@ -60,6 +60,11 @@ pub struct SaveWriteOutcome {
 /// Capture context for one native slot write through the save-data manager.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SaveSlotContext {
+    pub stage:Option<crate::ui::stage::StageSnapshot>,
+    pub continuation:Option<super::continuation::Continuation>,
+    /// Compressed rewind checkpoints, separate from the native body.
+    pub history: Option<Vec<u8>>,
+    pub audio: Option<crate::audio::mixer::AudioSnapshot>,
     pub script_position: Option<NativeScriptPosition>,
     pub script_name: Option<String>,
     /// Version-1 `_build_count` value for the script slot, when available.
@@ -346,7 +351,34 @@ impl SaveDataManager {
     }
 
     pub fn slot_state(&self, slot: u32) -> Option<&SlotCoreState> {
+        // A native slot can be replaced independently, or shadowed by a
+        // different root. Never graft stale variables onto that new body.
+        let native=self.native_slots.get(&slot)?;
+        let summary=self.store.save_slots().get(&slot)?;
+        if native.container.raw.len()!=summary.payload_bytes
+            || native.container.raw_hash!=summary.payload_hash
+        {
+            return None;
+        }
         self.store.slot_state(slot)
+    }
+
+    /// Read only the companion paired with this slot state. A missing,
+    /// replaced or damaged companion must never be attached to a new slot.
+    pub(crate) fn history_bytes(&self, slot: u32, expected: u64) -> Result<Vec<u8>, LucaError> {
+        use std::io::Read;
+        let path = self.directory.join(native::history_name(slot));
+        let meta = fs::symlink_metadata(&path)?;
+        let limit = native::MAX_NATIVE_FILE_BYTES as u64;
+        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > limit {
+            return Err(LucaError::Invalid("invalid rewind companion".into()));
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        fs::File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit || native::fnv1a64(&bytes) != expected {
+            return Err(LucaError::Invalid("rewind companion mismatch".into()));
+        }
+        Ok(bytes)
     }
 
     pub fn slot_states(&self) -> &BTreeMap<u32, SlotCoreState> {
@@ -395,7 +427,7 @@ impl SaveDataManager {
         if native::classify_slot(slot) == native::NativeSlotClass::System {
             return Some(SlotLoadState::System);
         }
-        if self.store.slot_state(slot).is_some() || self.fallback_slots.contains_key(&slot) {
+        if self.slot_state(slot).is_some() || self.fallback_slots.contains_key(&slot) {
             return Some(SlotLoadState::Ready);
         }
         let native = self.native_slots.get(&slot)?;
@@ -486,6 +518,10 @@ impl SaveDataManager {
         context: SaveSlotContext,
     ) -> Result<SaveWriteOutcome, LucaError> {
         let SaveSlotContext {
+            stage,
+            continuation,
+            history,
+            audio,
             script_position,
             script_name,
             script_build_count,
@@ -499,6 +535,22 @@ impl SaveDataManager {
             title,
             trailer,
         } = context;
+        if history.as_ref().is_some_and(|data| data.is_empty() || data.len()>native::MAX_NATIVE_FILE_BYTES) {
+            return Err(LucaError::Invalid("invalid rewind companion size".into()));
+        }
+        if script_depth.is_some_and(|depth|depth>8)
+            || script_frames.as_ref().is_some_and(|frames|frames.len()>8)
+        {
+            return Err(LucaError::Unsupported(
+                "the native slot cannot encode more than eight return frames".into(),
+            ));
+        }
+        if let (Some(depth),Some(frames))=(script_depth,&script_frames)
+            && usize::from(depth)!=frames.len()
+        {
+            return Err(LucaError::Invalid("return stack depth and frame count differ".into()));
+        }
+        let script_depth=script_depth.or_else(||script_frames.as_ref().map(|frames|frames.len()as u16));
         let script_frames = script_frames.map(|frames| {
             let mut slots = [NativeBodyFrame::default(); 8];
             for (target, frame) in slots.iter_mut().zip(frames) {
@@ -584,7 +636,7 @@ impl SaveDataManager {
                     info: Some(info),
                     thumbnail: Some(thumbnail),
                 };
-                native::write_slot(&self.directory, &draft, options)?
+                native::write_slot_components(&self.directory, &draft, options, Some(history.as_deref()))?
             } else {
                 let fallback = native::decode_native_body(
                     existing.container.variant,
@@ -627,7 +679,7 @@ impl SaveDataManager {
                     existing.container.compression,
                     tables,
                 )?;
-                native::write_slot(&self.directory, &draft, options)?
+                native::write_slot_components(&self.directory, &draft, options, Some(history.as_deref()))?
             }
         } else {
             let variant = target_variant;
@@ -641,7 +693,7 @@ impl SaveDataManager {
                 CompressionKind::Lzw,
                 tables,
             )?;
-            let files = native::write_slot(&self.directory, &draft, options)?;
+            let files = native::write_slot_components(&self.directory, &draft, options, Some(history.as_deref()))?;
             if existing_fallback {
                 retire_fallback_file(&self.directory, slot, backup)?;
                 self.fallback_slots.remove(&slot);
@@ -658,6 +710,10 @@ impl SaveDataManager {
         self.store.set_slot_state(
             slot,
             SlotCoreState {
+                stage,
+                continuation,
+                history_hash: history.as_deref().map(native::fnv1a64),
+                audio,
                 state: state.snapshot(),
                 scene: scene.snapshot(),
                 script_position,

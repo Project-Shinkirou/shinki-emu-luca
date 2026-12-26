@@ -19,6 +19,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use std::sync::Arc;
+use super::tables::ScriptTables;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::LucaError;
@@ -657,6 +660,14 @@ pub struct StringVar {
 }
 
 impl StringVar {
+    pub(super) fn from_texts(texts: [String; TEXT_SLOTS]) -> Self {
+        Self { texts, capacities: [None; TEXT_SLOTS] }
+    }
+
+    pub(crate) fn variants(&self) -> &[String; TEXT_SLOTS] {
+        &self.texts
+    }
+
     pub fn text(&self, slot: usize) -> Option<&str> {
         self.texts.get(slot).map(String::as_str)
     }
@@ -680,12 +691,18 @@ pub struct StringVarSnapshot {
 /// state continues the same sequence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateSnapshot {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub spline_tables: BTreeMap<i16, Vec<u8>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shakelist_tables: BTreeMap<i16, Vec<u8>>,
     pub ints: BTreeMap<u16, i32>,
     pub texts: BTreeMap<u16, StringVarSnapshot>,
     pub flags: BTreeSet<u16>,
     pub cg_flags: BTreeSet<u16>,
     pub ar_flags: BTreeMap<u16, Vec<u16>>,
     pub bgm_flags: BTreeSet<u32>,
+    #[serde(default)]
+    pub trophies: BTreeSet<u16>,
     /// A-variant local string-reference pairs keyed by string variable id:
     /// `(script_slot, text_id)`.
     #[serde(default)]
@@ -700,12 +717,17 @@ pub struct StateSnapshot {
 /// table is not required to run them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
+    pub(crate) tables: Arc<ScriptTables>,
     ints: HashMap<u16, i32>,
     texts: HashMap<u16, StringVar>,
     flags: HashSet<u16>,
     cg_flags: HashSet<u16>,
+    pub(crate) cleared_cg: BTreeSet<u16>,
+    pub(crate) cleared_bgm: BTreeSet<u32>,
+    pub(crate) read_override: Option<bool>,
     ar_flags: HashMap<u16, Vec<u16>>,
     bgm_flags: HashSet<u32>,
+    pub(crate) trophies: BTreeSet<u16>,
     pairs: BTreeMap<u16, (u16, u16)>,
     spline_tables: BTreeMap<i16, Vec<u8>>,
     shakelist_tables: BTreeMap<i16, Vec<u8>>,
@@ -731,18 +753,34 @@ impl State {
             texts: HashMap::new(),
             flags: HashSet::new(),
             cg_flags: HashSet::new(),
+            cleared_cg: BTreeSet::new(),
+            cleared_bgm: BTreeSet::new(),
+            read_override: None,
             ar_flags: HashMap::new(),
             bgm_flags: HashSet::new(),
+            trophies: BTreeSet::new(),
             pairs: BTreeMap::new(),
+            tables: Arc::default(),
             spline_tables: BTreeMap::new(),
             shakelist_tables: BTreeMap::new(),
             rng: seed | 1,
         }
     }
 
+    /// Attach declarations from the mounted game, including after loading an
+    /// older save without capacities. Existing mutable texts stay intact.
+    pub(crate) fn bind_tables(&mut self, tables: Arc<ScriptTables>) {
+        for (&id, &limits) in &tables.capacities {
+            self.allocate(id, limits);
+        }
+        self.tables = tables;
+    }
+
     /// Collect every mutable container into a serializable snapshot.
     pub fn snapshot(&self) -> StateSnapshot {
         StateSnapshot {
+            spline_tables: self.spline_tables.clone(),
+            shakelist_tables: self.shakelist_tables.clone(),
             ints: self.ints.iter().map(|(id, value)| (*id, *value)).collect(),
             texts: self
                 .texts
@@ -765,6 +803,7 @@ impl State {
                 .map(|(id, values)| (*id, values.clone()))
                 .collect(),
             bgm_flags: self.bgm_flags.iter().copied().collect(),
+            trophies: self.trophies.clone(),
             pairs: self.pairs.clone(),
             rng: self.rng,
         }
@@ -789,17 +828,27 @@ impl State {
                 .collect(),
             flags: snapshot.flags.into_iter().collect(),
             cg_flags: snapshot.cg_flags.into_iter().collect(),
+            cleared_cg: BTreeSet::new(),
+            cleared_bgm: BTreeSet::new(),
+            read_override: None,
             ar_flags: snapshot.ar_flags.into_iter().collect(),
             bgm_flags: snapshot.bgm_flags.into_iter().collect(),
+            trophies: snapshot.trophies,
             pairs: snapshot.pairs.into_iter().collect(),
-            spline_tables: BTreeMap::new(),
-            shakelist_tables: BTreeMap::new(),
+            tables: Arc::default(),
+            spline_tables: snapshot.spline_tables,
+            shakelist_tables: snapshot.shakelist_tables,
             rng: snapshot.rng,
         }
     }
 
     /// Integer value of `id`; an unset variable reads as zero.
     pub fn int(&self, id: u16) -> i32 {
+        if let Some((&counter, flags)) = self.tables.completion_counter.split_first()
+            && id == counter
+        {
+            return flags.iter().filter(|flag|self.ints.get(*flag).is_some_and(|v| *v != 0)).count() as i32;
+        }
         self.ints.get(&id).copied().unwrap_or(0)
     }
 
@@ -815,12 +864,17 @@ impl State {
 
     /// A string variable, if `VARSTR_ALLOC` or a text assignment created it.
     pub fn string(&self, id: u16) -> Option<&StringVar> {
+        if let Some(key) = self.pairs.get(&id)
+            && let Some(value) = self.tables.strings.get(key)
+        {
+            return Some(value);
+        }
         self.texts.get(&id)
     }
 
     /// Text of one slot of a string variable.
     pub fn text(&self, id: u16, slot: usize) -> Option<&str> {
-        self.texts.get(&id).and_then(|var| var.text(slot))
+        self.string(id).and_then(|var| var.text(slot))
     }
 
     /// Give a string variable three capacities in characters. Re-allocating
@@ -900,7 +954,13 @@ impl State {
     }
 
     pub fn set_cg_flag(&mut self, id: u16) {
+        self.cleared_cg.remove(&id);
         self.cg_flags.insert(id);
+    }
+
+    pub fn clear_cg_flag(&mut self, id: u16) {
+        self.cg_flags.remove(&id);
+        self.cleared_cg.insert(id);
     }
 
     /// Whether `ARFLAGSET` recorded `id`.
@@ -923,7 +983,17 @@ impl State {
     }
 
     pub fn set_bgm_flag(&mut self, id: u32) {
+        self.cleared_bgm.remove(&id);
         self.bgm_flags.insert(id);
+    }
+
+    pub fn clear_bgm_flag(&mut self, id: u32) {
+        self.bgm_flags.remove(&id);
+        self.cleared_bgm.insert(id);
+    }
+
+    pub(crate) fn unlocks(&self) -> (impl Iterator<Item=u16> + '_, impl Iterator<Item=u32> + '_) {
+        (self.cg_flags.iter().copied(), self.bgm_flags.iter().copied())
     }
     pub fn clear_flag(&mut self, id: u16) {
         self.flags.remove(&id);
@@ -949,7 +1019,7 @@ impl State {
         }
         let span = i64::from(upper) - i64::from(lower) + 1;
         let draw = i64::try_from(self.next_u64() % (span as u64)).unwrap_or(0);
-        Ok(lower + i32::try_from(draw).unwrap_or(0))
+        Ok((i64::from(lower) + draw) as i32)
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -1018,6 +1088,7 @@ impl State {
                 | Sem::SaveThumbnail
                 | Sem::SplineSet
                 | Sem::ShakelistSet
+                | Sem::ScissorTriangleListSet
         ) {
             return Ok(Applied::NotHandled);
         }
@@ -1036,18 +1107,16 @@ impl State {
         let body = &instruction.params[fixed_bytes..];
 
         match semantic {
-            // EQU and EQUV read the same operand shape; for EQUV the shape is
-            // assumed by name, not observed in the reference (§4.7.5).
-            Sem::Eq => self.equ_second_variant(body),
+            Sem::Eq => self.assign(body, Assignment::Set),
             Sem::NoOp => Ok(Applied::Handled),
             Sem::Equn => self.equn_second_variant(body),
-            Sem::Add => self.arithmetic_second_variant(body, Assignment::Add),
-            Sem::Sub => self.arithmetic_second_variant(body, Assignment::Sub),
-            Sem::Mul => self.arithmetic_second_variant(body, Assignment::Mul),
-            Sem::Div => self.arithmetic_second_variant(body, Assignment::Div),
-            Sem::Mod => self.arithmetic_second_variant(body, Assignment::Mod),
-            Sem::And => self.arithmetic_second_variant(body, Assignment::And),
-            Sem::Or => self.arithmetic_second_variant(body, Assignment::Or),
+            Sem::Add => self.assign(body, Assignment::Add),
+            Sem::Sub => self.assign(body, Assignment::Sub),
+            Sem::Mul => self.assign(body, Assignment::Mul),
+            Sem::Div => self.assign(body, Assignment::Div),
+            Sem::Mod => self.assign(body, Assignment::Mod),
+            Sem::And => self.assign(body, Assignment::And),
+            Sem::Or => self.assign(body, Assignment::Or),
             Sem::Random => self.random_instruction(body),
             Sem::VarStr if profile.is_second_recorded_variant() => self.varstr_second(body),
             Sem::VarStr => self.varstr(body, script_slot),
@@ -1073,7 +1142,12 @@ impl State {
                         Ok(Applied::Handled)
                     }
                 } else {
-                    Ok(Applied::Unrecorded("A TROPHY callback semantics are open"))
+                    if self.tables.extension.is_some() && body.len()==2 {
+                        self.trophies.insert(u16::from_le_bytes([body[0],body[1]]));
+                        Ok(Applied::Handled)
+                    } else {
+                        Ok(Applied::Unrecorded("A TROPHY callback semantics are open"))
+                    }
                 }
             }
             Sem::VibPlay => {
@@ -1110,6 +1184,10 @@ impl State {
             }
             Sem::SplineSet => self.store_table(body, true),
             Sem::ShakelistSet => self.store_table(body, false),
+            Sem::ScissorTriangleListSet => {
+                Arc::make_mut(&mut self.tables).define_triangles(body)?;
+                Ok(Applied::Handled)
+            }
             _ => Ok(Applied::NotHandled),
         }
     }
@@ -1128,6 +1206,7 @@ impl State {
         if spline {
             self.spline_tables.insert(index, payload);
         } else {
+            Arc::make_mut(&mut self.tables).define_shake(body)?;
             self.shakelist_tables.insert(index, payload);
         }
         Ok(Applied::Handled)
@@ -1175,9 +1254,9 @@ impl State {
         Ok(Applied::Handled)
     }
 
-    /// B binary arithmetic: base (optional expression only for ADD/SUB/AND/OR),
-    /// RHS expression, signed offset. Target zero is still written.
-    fn arithmetic_second_variant(
+    /// Compact assignments carry a signed immediate after 0x7ffe or a
+    /// length-prefixed expression. The extended form appends a signed offset.
+    fn assign(
         &mut self,
         body: &[u8],
         assignment: Assignment,
@@ -1190,7 +1269,7 @@ impl State {
         let signed = raw_base.cast_signed();
         let base_branch = matches!(
             assignment,
-            Assignment::Add | Assignment::Sub | Assignment::And | Assignment::Or
+            Assignment::Set | Assignment::Add | Assignment::Sub | Assignment::And | Assignment::Or
         );
         let (base, rest) = if signed >= 0 || !base_branch {
             (i32::from(raw_base), rest)
@@ -1212,22 +1291,23 @@ impl State {
             };
             (base, tail)
         };
-        let Some((rhs, rest)) = split_expression(rest)? else {
-            return Ok(Applied::Unrecorded(
-                "arithmetic RHS is not an inline expression",
-            ));
+        let (operand, tail) = if let Some(raw) = rest.strip_prefix(&0x7ffe_u16.to_le_bytes()) {
+            let Some((word, tail)) = split_word(raw) else {
+                return Err(LucaError::Invalid("missing assignment immediate".into()));
+            };
+            (Operand::Constant(i32::from(word.cast_signed())), tail)
+        } else if let Some((rhs, tail)) = split_expression(rest)? {
+            (Operand::Expression(rhs), tail)
+        } else {
+            return Ok(Applied::Unrecorded("unknown assignment operand"));
         };
-        let Some((offset, rest)) = split_word(rest) else {
-            return Err(LucaError::Invalid(
-                "arithmetic carries no offset word".to_string(),
-            ));
+        let offset = match tail {
+            [] => 0,
+            [lo, hi] => i16::from_le_bytes([*lo, *hi]),
+            [_] => return Err(LucaError::Invalid("partial assignment offset".into())),
+            _ => return Ok(Applied::Unrecorded("bytes after assignment offset")),
         };
-        if !rest.is_empty() {
-            return Ok(Applied::Unrecorded(
-                "arithmetic carries bytes after the offset word",
-            ));
-        }
-        let Some(destination) = base.checked_add(i32::from(offset.cast_signed())) else {
+        let Some(destination) = base.checked_add(i32::from(offset)) else {
             return Err(LucaError::Invalid(
                 "arithmetic destination leaves the 32-bit range".to_string(),
             ));
@@ -1237,14 +1317,22 @@ impl State {
                 "arithmetic destination {destination} is outside the 16-bit range"
             )));
         };
-        let Some(value) = self.evaluate(rhs)? else {
+        let Some(value) = (match operand {
+            Operand::Constant(value) => Some(value),
+            Operand::Expression(rhs) => self.assignment_expression(rhs)?,
+        }) else {
             return Ok(Applied::Unrecorded(
                 "arithmetic RHS calls an engine function this layer does not own",
             ));
         };
+        if matches!(assignment, Assignment::Set) && index == 0 {
+            // Expressions with side effects still execute for the discard slot.
+            return Ok(Applied::Handled);
+        }
         let current = self.int(index);
         let overflow = || LucaError::Invalid("arithmetic leaves the 32-bit range".to_string());
         let next = match assignment {
+            Assignment::Set => value,
             Assignment::Add => current.checked_add(value).ok_or_else(overflow)?,
             Assignment::Sub => current.checked_sub(value).ok_or_else(overflow)?,
             Assignment::Mul => current.checked_mul(value).ok_or_else(overflow)?,
@@ -1269,66 +1357,32 @@ impl State {
         Ok(Applied::Handled)
     }
 
-    /// B `EQU`: base (`i16`, optionally resolved from an expression when
-    /// negative), RHS expression, signed offset. Target zero is a no-op.
-    fn equ_second_variant(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
-        let Some((raw_base, rest)) = split_word(body) else {
-            return Err(LucaError::Invalid("EQU carries no base word".to_string()));
-        };
-        let signed = raw_base.cast_signed();
-        let (base, rest) = if signed >= 0 {
-            (i32::from(raw_base), rest)
-        } else {
-            let Some((expression, tail)) = split_expression(rest)? else {
-                return Ok(Applied::Unrecorded(
-                    "EQU negative base has no inline expression",
-                ));
+    fn assignment_expression(&mut self, expr: &[u8]) -> Result<Option<i32>, LucaError> {
+        let text = std::str::from_utf8(expr)
+            .map_err(|_| LucaError::Invalid("expression is not UTF-8".into()))?.trim();
+        if text.starts_with('@') {
+            let mut parser = Expr::new(text, self);
+            let (name, args) = match parser.call() {
+                Ok(value) => value,
+                Err(ExprError::Unresolved) => return Ok(None),
+                Err(ExprError::Message(error)) => return Err(LucaError::Invalid(error.into())),
             };
-            let Some(value) = self.evaluate(expression)? else {
-                return Ok(Applied::Unrecorded(
-                    "EQU base expression calls an engine function this layer does not own",
-                ));
-            };
-            let Some(base) = value.checked_sub(i32::from(signed)) else {
-                return Err(LucaError::Invalid(
-                    "EQU base expression leaves the 32-bit range".to_string(),
-                ));
-            };
-            (base, tail)
-        };
-        let Some((rhs, rest)) = split_expression(rest)? else {
-            return Ok(Applied::Unrecorded(
-                "EQU RHS is not an inline expression",
-            ));
-        };
-        let Some((offset, rest)) = split_word(rest) else {
-            return Err(LucaError::Invalid("EQU carries no offset word".to_string()));
-        };
-        if !rest.is_empty() {
-            return Ok(Applied::Unrecorded(
-                "EQU carries bytes after the offset word",
-            ));
+            parser.skip_space();
+            // Only a complete call on the RHS can change state. In particular
+            // never execute a prefix of an invalid arithmetic expression.
+            if parser.pos == parser.bytes.len() {
+                if name == "math.rand" {
+                    let [lower, upper] = args.as_slice() else {
+                        return Err(LucaError::Invalid("math.rand needs two bounds".into()));
+                    };
+                    return self.random(*lower, *upper).map(Some);
+                }
+                if let Some(ext) = self.tables.extension {
+                    return Ok(ext.assign(self, name, &args));
+                }
+            }
         }
-        let Some(destination) = base.checked_add(i32::from(offset.cast_signed())) else {
-            return Err(LucaError::Invalid(
-                "EQU destination leaves the 32-bit range".to_string(),
-            ));
-        };
-        if destination == 0 {
-            return Ok(Applied::Handled);
-        }
-        let Ok(index) = u16::try_from(destination) else {
-            return Err(LucaError::Invalid(format!(
-                "EQU destination {destination} is outside the 16-bit range"
-            )));
-        };
-        let Some(value) = self.evaluate(rhs)? else {
-            return Ok(Applied::Unrecorded(
-                "EQU RHS calls an engine function this layer does not own",
-            ));
-        };
-        self.set_int(index, value);
-        Ok(Applied::Handled)
+        self.evaluate(expr)
     }
 
     /// `FLAGCLR`: three signed `i16` operands (start, end inclusive, value).
@@ -1785,57 +1839,7 @@ impl State {
     /// A `VARSTR_SET`: signed-i16-count label, `i16` slot (`0xc9..=0x27c0`)
     /// and three length-prefixed UTF-16 message bodies.
     fn varstr_set(&mut self, body: &[u8]) -> Result<Applied, LucaError> {
-        let Some((count_bytes, rest)) = body.split_at_checked(2) else {
-            return Err(LucaError::Invalid(
-                "VARSTR_SET carries no label count".to_string(),
-            ));
-        };
-        let count = i16::from_le_bytes([count_bytes[0], count_bytes[1]]);
-        let rest = match count {
-            0 => rest,
-            n if n > 0 => {
-                let bytes_needed = usize::from(n as u16) * 2 + 2;
-                let Some((_, tail)) = rest.split_at_checked(bytes_needed) else {
-                    return Ok(Applied::Unrecorded(
-                        "VARSTR_SET UTF-16 label is truncated",
-                    ));
-                };
-                tail
-            }
-            n => {
-                let Some((_, tail)) = rest.split_at_checked(usize::from(n.unsigned_abs()) + 1) else {
-                    return Ok(Applied::Unrecorded(
-                        "VARSTR_SET narrow label is truncated",
-                    ));
-                };
-                tail
-            }
-        };
-        let Some((id, mut rest)) = split_word(rest) else {
-            return Err(LucaError::Invalid(
-                "VARSTR_SET carries no variable word".to_string(),
-            ));
-        };
-        if !(0x00c9..0x00c9 + 10_000).contains(&id) {
-            return Ok(Applied::Unrecorded(
-                "VARSTR_SET slot is outside the recorded range",
-            ));
-        }
-        let mut texts: [String; TEXT_SLOTS] = Default::default();
-        for text in &mut texts {
-            let Some((bytes, tail)) = split_text(rest)? else {
-                return Ok(Applied::Unrecorded(
-                    "VARSTR_SET text is not length prefixed",
-                ));
-            };
-            *text = decode_utf16(bytes)?;
-            rest = tail;
-        }
-        if !rest.is_empty() {
-            return Ok(Applied::Unrecorded(
-                "VARSTR_SET carries bytes past the recorded texts",
-            ));
-        }
+        let (_, id, texts) = super::tables::text_entry(body)?;
         self.set_text(id, texts)?;
         Ok(Applied::Handled)
     }
@@ -2077,7 +2081,14 @@ impl State {
 
 /// The arithmetic operations that share the `variable, operand` shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operand<'a> {
+    Constant(i32),
+    Expression(&'a [u8]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Assignment {
+    Set,
     Add,
     Sub,
     Mul,
@@ -2119,7 +2130,7 @@ pub(crate) fn fixed_body(instruction: &OwnedInstruction) -> Result<&[u8], LucaEr
     })
 }
 
-fn split_word(bytes: &[u8]) -> Option<(u16, &[u8])> {
+pub(super) fn split_word(bytes: &[u8]) -> Option<(u16, &[u8])> {
     let (head, tail) = bytes.split_at_checked(2)?;
     Some((u16::from_le_bytes([head[0], head[1]]), tail))
 }
@@ -2202,8 +2213,7 @@ pub(crate) fn decode_utf16(bytes: &[u8]) -> Result<String, LucaError> {
 
 /// Errors of the expression parser.
 enum ExprError {
-    /// The expression reads a construct whose value this layer does not
-    /// determine: an engine call, an indexed variable or a string comparison.
+    /// The expression reads an engine function with no registered provider.
     Unresolved,
     /// The expression is not a closed arithmetic expression.
     Message(&'static str),
@@ -2211,23 +2221,25 @@ enum ExprError {
 
 /// A recursive-descent parser for the recorded expression grammar: decimal
 /// literals, `#`-prefixed variable numbers, parentheses, unary minus, the
-/// arithmetic, bitwise, logical and comparison operators. Function calls
-/// such as `@math.rand(...)`, indexed variables and string comparisons are
-/// parsed but report [`ExprError::Unresolved`].
-struct Expr<'a> {
+/// arithmetic, bitwise, logical and comparison operators. Indexed reads use
+/// the same consecutive variable slots as indexed writes. String tests use
+/// the first script slot regardless of the UI language.
+struct Expr<'a, 'state> {
     bytes: &'a [u8],
     pos: usize,
-    state: &'a State,
-    unresolved: bool,
+    state: &'state State,
+    depth: u8,
+    syntax_only: bool,
 }
 
-impl<'a> Expr<'a> {
-    fn new(text: &'a str, state: &'a State) -> Self {
+impl<'a, 'state> Expr<'a, 'state> {
+    fn new(text: &'a str, state: &'state State) -> Self {
         Self {
             bytes: text.as_bytes(),
             pos: 0,
             state,
-            unresolved: false,
+            depth: 0,
+            syntax_only: false,
         }
     }
 
@@ -2236,9 +2248,6 @@ impl<'a> Expr<'a> {
         self.skip_space();
         if self.pos != self.bytes.len() {
             return Err(ExprError::Message("trailing characters"));
-        }
-        if self.unresolved {
-            return Err(ExprError::Unresolved);
         }
         Ok(value)
     }
@@ -2268,7 +2277,10 @@ impl<'a> Expr<'a> {
         loop {
             self.skip_space();
             if self.take(b"||") {
+                let saved = self.syntax_only;
+                self.syntax_only |= value != 0;
                 let right = self.logical_and()?;
+                self.syntax_only = saved;
                 value = i32::from(value != 0 || right != 0);
             } else {
                 return Ok(value);
@@ -2283,7 +2295,10 @@ impl<'a> Expr<'a> {
         loop {
             self.skip_space();
             if self.take(b"&&") {
+                let saved = self.syntax_only;
+                self.syntax_only |= value == 0;
                 let right = self.bit_or()?;
+                self.syntax_only = saved;
                 value = i32::from(value != 0 && right != 0);
             } else {
                 return Ok(value);
@@ -2353,9 +2368,15 @@ impl<'a> Expr<'a> {
         loop {
             self.skip_space();
             if self.take(b"+") {
-                value = value.checked_add(self.factor()?).ok_or(ExprError::Message("overflow"))?;
+                let right = self.factor()?;
+                if !self.syntax_only {
+                    value = value.checked_add(right).ok_or(ExprError::Message("overflow"))?;
+                }
             } else if self.take(b"-") {
-                value = value.checked_sub(self.factor()?).ok_or(ExprError::Message("overflow"))?;
+                let right = self.factor()?;
+                if !self.syntax_only {
+                    value = value.checked_sub(right).ok_or(ExprError::Message("overflow"))?;
+                }
             } else {
                 return Ok(value);
             }
@@ -2367,9 +2388,13 @@ impl<'a> Expr<'a> {
         loop {
             self.skip_space();
             if self.take(b"*") {
-                value = value.checked_mul(self.unary()?).ok_or(ExprError::Message("overflow"))?;
+                let right = self.unary()?;
+                if !self.syntax_only {
+                    value = value.checked_mul(right).ok_or(ExprError::Message("overflow"))?;
+                }
             } else if self.take(b"/") {
                 let divisor = self.unary()?;
+                if self.syntax_only {continue;}
                 if divisor == 0 {
                     return Err(ExprError::Message("division by zero"));
                 }
@@ -2378,6 +2403,7 @@ impl<'a> Expr<'a> {
                     .ok_or(ExprError::Message("overflow"))?;
             } else if self.take(b"%") {
                 let divisor = self.unary()?;
+                if self.syntax_only {continue;}
                 if divisor == 0 {
                     return Err(ExprError::Message("modulo by zero"));
                 }
@@ -2391,17 +2417,58 @@ impl<'a> Expr<'a> {
     }
 
     fn unary(&mut self) -> Result<i32, ExprError> {
+        if self.depth >= 64 {
+            return Err(ExprError::Message("expression nesting limit"));
+        }
+        self.depth += 1;
+        let result = self.unary_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn unary_inner(&mut self) -> Result<i32, ExprError> {
         self.skip_space();
         if self.take(b"-") {
-            return self
-                .unary()?
-                .checked_neg()
-                .ok_or(ExprError::Message("overflow"));
+            let value = self.unary()?;
+            if self.syntax_only {return Ok(0);}
+            return value.checked_neg().ok_or(ExprError::Message("overflow"));
         }
         if self.take(b"+") {
             return self.unary();
         }
+        if self.take(b"!") {
+            return self.unary().map(|n| i32::from(n == 0));
+        }
         self.atom()
+    }
+
+    /// The registry includes UTF-8 names, dotted names and bare zero-argument
+    /// accessors. Parse nested arguments through the normal expression grammar.
+    fn call(&mut self) -> Result<(&'a str, Vec<i32>), ExprError> {
+        if !self.take(b"@") { return Err(ExprError::Message("expected a native call")); }
+        let begin = self.pos;
+        while self.peek().is_some_and(|b| b.is_ascii_alphanumeric()
+            || matches!(b, b'_' | b'.') || b >= 0x80)
+        {
+            self.pos += 1;
+        }
+        if self.pos == begin { return Err(ExprError::Message("empty native name")); }
+        let name = std::str::from_utf8(&self.bytes[begin..self.pos])
+            .map_err(|_| ExprError::Message("invalid native function name"))?;
+        let mut args = Vec::new();
+        self.skip_space();
+        if self.take(b"(") {
+            self.skip_space();
+            if !self.take(b")") {
+                loop {
+                    args.push(self.logical_or()?);
+                    self.skip_space();
+                    if self.take(b")") { break; }
+                    if !self.take(b",") { return Err(ExprError::Message("missing native argument delimiter")); }
+                }
+            }
+        }
+        Ok((name, args))
     }
 
     fn atom(&mut self) -> Result<i32, ExprError> {
@@ -2423,53 +2490,69 @@ impl<'a> Expr<'a> {
                 self.skip_space();
                 if self.peek() == Some(b'[') {
                     self.pos += 1;
-                    self.logical_or()?;
+                    let subscript = self.logical_or()?;
                     self.skip_space();
                     if !self.take(b"]") {
                         return Err(ExprError::Message("missing closing bracket"));
                     }
-                    // The subscripted storage is not modelled here, so the
-                    // value is not computed and the caller counts it instead.
-                    self.unresolved = true;
-                    Ok(0)
+                    if self.syntax_only {return Ok(0);}
+                    let index = i32::from(id).checked_add(subscript)
+                        .and_then(|id| u16::try_from(id).ok())
+                        .ok_or(ExprError::Message("indexed variable outside 16-bit range"))?;
+                    Ok(self.state.int(index))
                 } else {
                     Ok(self.state.int(id))
                 }
             }
             Some(b'$') => {
                 self.pos += 1;
-                let _id = self.number()?;
+                let id = u16::try_from(self.number()?)
+                    .map_err(|_| ExprError::Message("string variable above 65535"))?;
                 self.skip_space();
-                if !(self.take(b"==") || self.take(b"!=")) {
+                let equal = self.take(b"==");
+                if !equal && !self.take(b"!=") {
                     return Err(ExprError::Message("string variable without a comparison"));
                 }
                 self.skip_space();
-                self.string_literal()?;
-                // String variable values are not modelled here.
-                self.unresolved = true;
-                Ok(0)
+                let literal = self.string_literal()?;
+                Ok(i32::from((self.state.text(id, 0).unwrap_or("") == literal) == equal))
             }
             Some(byte) if byte.is_ascii_digit() => self.number(),
-            Some(b'@') => Err(ExprError::Unresolved),
+            Some(b'@') => {
+                let (name, args) = self.call()?;
+                if self.syntax_only {return Ok(0);}
+                self.state.tables.extension
+                    .and_then(|ext| ext.query(self.state, name, &args))
+                    .ok_or(ExprError::Unresolved)
+            }
             Some(_) => Err(ExprError::Message("unsupported token")),
             None => Err(ExprError::Message("expression ends before a value")),
         }
     }
 
     /// Consume a double-quoted string literal, validating its terminator.
-    fn string_literal(&mut self) -> Result<(), ExprError> {
-        if self.peek() != Some(b'"') {
+    fn string_literal(&mut self) -> Result<String, ExprError> {
+        if !self.take(b"\"") {
             return Err(ExprError::Message("expected a string literal"));
         }
-        let mut at = self.pos + 1;
-        while at < self.bytes.len() {
-            match self.bytes[at] {
-                b'\\' => at += 2,
-                b'"' => {
-                    self.pos = at + 1;
-                    return Ok(());
+        let mut bytes = Vec::new();
+        while let Some(ch) = self.peek() {
+            self.pos += 1;
+            match ch {
+                b'\\' => {
+                    let escaped = self.peek().ok_or(ExprError::Message("missing escape"))?;
+                    self.pos += 1;
+                    bytes.push(match escaped {
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        other => other,
+                    });
                 }
-                _ => at += 1,
+                b'"' => {
+                    return String::from_utf8(bytes).map_err(|_| ExprError::Message("invalid UTF-8"));
+                }
+                byte => bytes.push(byte),
             }
         }
         Err(ExprError::Message("unterminated string literal"))
@@ -2501,6 +2584,101 @@ mod tests {
             .find(|entry| entry.name == name)
             .unwrap_or_else(|| panic!("recorded opcode {name}"))
             .opcode
+    }
+
+    fn variable_op(state: &mut State, op: &str, body: &[u8]) -> Result<Applied, LucaError> {
+        let instruction = decode(&[Instr::new(opcode_named(op), 0, body.to_vec())]);
+        state.apply(&instruction[0])
+    }
+
+    #[test]
+    fn compact_assignments_accept_signed_constants_and_unpadded_expressions() {
+        let mut state = State::new();
+        for (op, value, expected) in [("EQU", -3i16, -3), ("ADD", 8, 5), ("SUB", 2, 3)] {
+            let mut body = vec![42, 0, 0xfe, 0x7f];
+            body.extend(value.to_le_bytes());
+            assert_eq!(variable_op(&mut state, op, &body).unwrap(), Applied::Handled);
+            assert_eq!(state.int(42), expected);
+        }
+        let mut expr = vec![44, 0, 0xfb, 0xff];
+        expr.extend(b"#42+5\0");
+        assert_eq!(variable_op(&mut state, "EQU", &expr).unwrap(), Applied::Handled);
+        assert_eq!(state.int(44), 8);
+        expr.push(0);
+        assert!(variable_op(&mut state, "EQU", &expr).is_err());
+        assert!(variable_op(&mut state, "ADD", &[42, 0, 0xfe, 0x7f]).is_err());
+        assert_eq!(state.int(42), 3);
+    }
+
+    #[test]
+    fn indexed_reads_and_literal_tests_follow_script_values() {
+        let mut state = State::new();
+        state.set_int(1, 3);
+        state.set_int(43, 9);
+        state.set_text(105, ["八月".into(), "August".into(), "8月".into()]).unwrap();
+        assert_eq!(state.evaluate(b"#40[#1] == 9").unwrap(), Some(1));
+        assert_eq!(state.evaluate(b"#44[-1]").unwrap(), Some(9));
+        assert!(state.evaluate(b"#65534[2]").is_err());
+        assert!(state.evaluate(b"#1[-2]").is_err());
+        assert!(state.evaluate(&[b'('; 128]).is_err());
+        assert_eq!(state.evaluate(r#"($105=="八月")"#.as_bytes()).unwrap(), Some(1));
+        assert_eq!(state.evaluate(br#"$105!="August""#).unwrap(), Some(1));
+        assert_eq!(state.evaluate(br#"$105=="August""#).unwrap(), Some(0));
+        assert!(state.evaluate(br#"$105=="unfinished"#).is_err());
+    }
+
+    #[test]
+    fn logical_short_circuit_still_checks_syntax() {
+        let state = State::new();
+        assert_eq!(state.evaluate(b"1 || (@missing(#8) && 3/0)").unwrap(), Some(1));
+        assert_eq!(state.evaluate(b"0 && @missing() || 3==3").unwrap(), Some(1));
+        assert_eq!(state.evaluate(b"0 && (#65535[2] + 1) || 0").unwrap(), Some(0));
+        assert_eq!(state.evaluate(b"0 || @missing()").unwrap(), None);
+        assert!(state.evaluate(b"1 || @missing(2, )").is_err());
+        assert!(state.evaluate(b"1 && 3/0").is_err());
+    }
+
+    #[test]
+    fn native_calls_bind_names_handle_nested_arguments_and_isolate_mutations() {
+        let mut state = State::new();
+        let mut declarations = ScriptTables::default();
+        let mut data = Vec::new();
+        for (i,name) in ["game_place", "player_id[0]", "player_id[1]",
+            "player_id[2]", "player_id[3]", "battle_character_record_win_count[0]"]
+            .into_iter().enumerate() {
+            data.extend_from_slice(&(i as u16+10).to_le_bytes());
+            data.extend_from_slice(name.as_bytes());
+            data.push(0);
+        }
+        declarations.bind_extension(crate::extensions::Extension::Island, &data).unwrap();
+        state.bind_tables(Arc::new(declarations));
+        state.set_int(15, 4);
+        assert_eq!(state.evaluate("(@勝利回数(1)==4)".as_bytes()).unwrap(),Some(1));
+        assert_eq!(state.evaluate("(@勝利回数(2)==4)".as_bytes()).unwrap(),None);
+        let set=b"@set_RB_table_tennis_player_id(1, 0, #15 + 1)";
+        assert_eq!(state.evaluate(set).unwrap(), None);
+        assert_eq!(state.assignment_expression(set).unwrap(), Some(5));
+        assert_eq!(state.assignment_expression(
+            b"@set_RB_table_tennis_game_place(@get_RB_table_tennis_player_id(1,0))"
+        ).unwrap(), Some(5));
+        assert_eq!(state.evaluate(b"@get_RB_table_tennis_game_place==5").unwrap(),Some(1));
+        assert_eq!(state.evaluate(b"@get_RB_table_tennis_game_place()").unwrap(),Some(5));
+        assert!(state.assignment_expression(b"@set_RB_table_tennis_game_place(3,").is_err());
+        assert_eq!(state.int(10),5);
+    }
+
+    #[test]
+    fn random_expressions_evaluate_both_bounds_and_resume_from_save() {
+        let mut state = State::with_seed(789);
+        state.set_int(41, 12);
+        state.set_int(42, 18);
+        let saved = state.snapshot();
+        let draw = state.assignment_expression(b"@math.rand(#41,#42-1)").unwrap().unwrap();
+        assert!((12..18).contains(&draw));
+        assert_eq!(draw, State::from_snapshot(saved).random(12, 17).unwrap());
+        assert!(state.assignment_expression(b"@math.rand(99,1)").is_err());
+        assert!(state.assignment_expression(b"@math.rand(8)").is_err());
+        assert_eq!(state.assignment_expression(b"@unregistered()").unwrap(), None);
     }
 
     fn decode(instrs: &[Instr]) -> Vec<OwnedInstruction> {

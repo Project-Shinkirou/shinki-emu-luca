@@ -297,8 +297,10 @@ pub struct ProfileDiagnostics {
 }
 
 /// Engine facts extracted from one executable image.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EngineProfile {
+    pub(crate) primary:super::packages::Packages,
+    behavior: Option<std::sync::Arc<crate::profile_model::BehaviorProfile>>,
     version: Option<EngineVersion>,
     product_name: Option<String>,
     native_save_title: Option<String>,
@@ -319,6 +321,10 @@ pub struct EngineProfile {
 }
 
 impl EngineProfile {
+    pub fn behavior(&self) -> Option<&crate::profile_model::BehaviorProfile> {
+        self.behavior.as_deref()
+    }
+
     /// Read the engine profile from an already parsed executable image.
     pub fn from_exe(image: &ExeImage) -> Result<Self, LucaError> {
         let strings = image.ascii_strings(
@@ -398,6 +404,8 @@ impl EngineProfile {
         }
 
         Ok(Self {
+            primary:super::packages::Packages::names(&strings),
+            behavior: crate::profile_model::BehaviorProfile::for_image(image),
             version,
             product_name,
             native_save_title,
@@ -573,6 +581,8 @@ impl EngineProfile {
         native_save_variant: Option<NativeVariant>,
     ) -> Self {
         Self {
+            primary:Default::default(),
+            behavior: None,
             version: None,
             product_name: None,
             native_save_title: None,
@@ -601,6 +611,8 @@ impl EngineProfile {
     #[cfg(any(test, feature = "fixtures"))]
     pub fn fixture_gallery_profile(templates: &[&str]) -> Self {
         Self {
+            primary:Default::default(),
+            behavior: None,
             version: None,
             product_name: None,
             native_save_title: None,
@@ -715,6 +727,8 @@ impl EngineProfile {
             transition_ticks: animation_ticks,
         };
         Self {
+            primary:Default::default(),
+            behavior: None,
             version: None,
             product_name: None,
             native_save_title: None,
@@ -1276,6 +1290,7 @@ fn find_rva_in_data_sections(image: &ExeImage, needle: &[u8]) -> Vec<u32> {
     if needle.is_empty() {
         return found;
     }
+    let finder = memchr::memmem::Finder::new(needle);
     for section in image.sections() {
         if !PROFILE_SECTIONS.contains(&section.name.as_str()) {
             continue;
@@ -1284,10 +1299,11 @@ fn find_rva_in_data_sections(image: &ExeImage, needle: &[u8]) -> Vec<u32> {
         if bytes.len() < needle.len() {
             continue;
         }
-        for (at, window) in bytes.windows(needle.len()).enumerate() {
-            if window == needle {
-                found.push(section.virtual_address.wrapping_add(at as u32));
-            }
+        let mut start = 0;
+        while let Some(offset) = finder.find(&bytes[start..]) {
+            let at = start + offset;
+            found.push(section.virtual_address.wrapping_add(at as u32));
+            start = at + 1; // Overlapping references are legal.
         }
     }
     found
@@ -1621,7 +1637,7 @@ fn template_names(strings: &[String]) -> Vec<String> {
 fn image_contains(bytes: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty()
         && bytes.len() >= needle.len()
-        && bytes.windows(needle.len()).any(|window| window == needle)
+        && memchr::memmem::find(bytes, needle).is_some()
 }
 
 /// Native save container generation supported by the executable. The older

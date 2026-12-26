@@ -8,10 +8,13 @@
 //! diagnostic instead of failing or guessing a duration.
 
 use crate::vm::exec::WAIT_TICKS_PER_SECOND;
+use serde::{Deserialize, Serialize};
 
 /// What kind of screen transition is running.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransitionKind {
+    /// Crossfade between the last presented scene and the next draw.
+    Draw,
     /// `WIPE` with its style and pattern words.
     Wipe { style: u16, pattern: u16 },
     /// `DELAY` hold form; the layout is a synthetic working hypothesis because
@@ -22,13 +25,15 @@ pub enum TransitionKind {
 }
 
 /// One timed screen transition sampled against the injected host clock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transition {
     pub kind: TransitionKind,
     /// Host timestamp at which the transition starts, in microseconds.
     pub start_micros: u64,
     /// Total duration in microseconds. Zero means an immediate switch.
     pub duration_micros: u64,
+    #[serde(default)]
+    elapsed_at_start: u64,
     /// The operands were outside the recorded shapes and were degraded.
     pub degraded: bool,
 }
@@ -44,6 +49,7 @@ impl Transition {
             kind,
             start_micros,
             duration_micros,
+            elapsed_at_start: 0,
             degraded,
         }
     }
@@ -54,7 +60,14 @@ impl Transition {
     }
 
     pub fn end_micros(&self) -> u64 {
-        self.start_micros.saturating_add(self.duration_micros)
+        self.start_micros.saturating_add(self.duration_micros.saturating_sub(self.elapsed_at_start))
+    }
+
+    pub(crate) fn rebase(&mut self, old:u64, new:u64) {
+        let consumed=old.saturating_sub(self.start_micros);
+        let delay=self.start_micros.saturating_sub(old);
+        self.elapsed_at_start=self.elapsed_at_start.saturating_add(consumed).min(self.duration_micros);
+        self.start_micros=new.saturating_add(delay);
     }
 
     /// Linear progress in `0..=1`; an immediate switch is complete at every
@@ -66,10 +79,8 @@ impl Transition {
         if now_micros >= self.end_micros() {
             return 1.0;
         }
-        if now_micros <= self.start_micros {
-            return 0.0;
-        }
-        (now_micros - self.start_micros) as f32 / self.duration_micros as f32
+        self.elapsed_at_start.saturating_add(now_micros.saturating_sub(self.start_micros))
+            as f32 / self.duration_micros as f32
     }
 
     pub fn finished(&self, now_micros: u64) -> bool {

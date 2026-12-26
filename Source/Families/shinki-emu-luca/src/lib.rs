@@ -10,6 +10,7 @@ pub mod cz;
 pub mod discovery;
 pub mod error;
 pub mod exe;
+mod extensions;
 pub mod family;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;

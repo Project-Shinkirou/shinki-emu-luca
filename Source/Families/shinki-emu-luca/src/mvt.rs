@@ -191,9 +191,9 @@ pub(crate) fn bgra_to_rgba(width: u32, height: u32, bgra: &[u8]) -> Result<Image
             bgra.len()
         )));
     }
-    let mut pixels = Vec::with_capacity(expected);
-    for pixel in bgra.as_chunks::<4>().0 {
-        pixels.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+    let mut pixels = vec![0; expected];
+    for (dst, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(bgra.as_chunks::<4>().0) {
+        *dst = [pixel[2], pixel[1], pixel[0], 255];
     }
     Ok(Image {
         width,
@@ -516,6 +516,14 @@ fn map_core(error: CoreError) -> LucaError {
 mod tests {
     use super::*;
     use crate::fixtures::mvt;
+
+    #[test]
+    fn decoded_movie_pixels_are_opaque_even_with_a_reserved_alpha_byte() {
+        let bgra = [3, 2, 1, 0, 7, 6, 5, 5];
+        let frame = bgra_to_rgba(2, 1, &bgra).unwrap();
+        assert_eq!(frame.pixels, [1, 2, 3, 255, 5, 6, 7, 255]);
+        assert!(bgra_to_rgba(2, 2, &bgra).is_err());
+    }
 
     fn fixture_header(width: u16, height: u16, fps: u16) -> MvtHeader {
         MvtHeader {

@@ -8,9 +8,10 @@
 
 use crate::scene::layer::LayerId;
 use crate::vm::exec::WAIT_TICKS_PER_SECOND;
+use serde::{Deserialize, Serialize};
 
 /// Interpolation curve applied to the normalised time of a [`Tween`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Easing {
     /// Identity: `t`.
     #[default]
@@ -56,7 +57,7 @@ pub enum Property {
 }
 
 /// The animation carried by one [`Tween`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TweenKind {
     Move {
         from: [f32; 2],
@@ -102,7 +103,7 @@ pub enum TweenValue {
 }
 
 /// One timed property change.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tween {
     /// Layer acted on, or `None` for scene-wide effects.
     pub layer: Option<LayerId>,
@@ -111,6 +112,9 @@ pub struct Tween {
     pub start_micros: u64,
     /// Total duration in microseconds. Zero applies the final value at once.
     pub duration_micros: u64,
+    /// Time consumed before the current host clock epoch.
+    #[serde(default)]
+    elapsed_at_start: u64,
     pub easing: Easing,
 }
 
@@ -135,12 +139,22 @@ impl Tween {
             kind,
             start_micros,
             duration_micros,
+            elapsed_at_start: 0,
             easing,
         }
     }
 
     pub fn end_micros(&self) -> u64 {
-        self.start_micros.saturating_add(self.duration_micros)
+        self.start_micros.saturating_add(self.duration_micros.saturating_sub(self.elapsed_at_start))
+    }
+
+    /// Carry the original easing curve across clock epochs. Restarting
+    /// interpolation from a saved intermediate value would change velocity.
+    pub(crate) fn rebase(&mut self, old: u64, new: u64) {
+        let delay = self.start_micros.saturating_sub(old);
+        let consumed = old.saturating_sub(self.start_micros);
+        self.elapsed_at_start = self.elapsed_at_start.saturating_add(consumed).min(self.duration_micros);
+        self.start_micros = new.saturating_add(delay);
     }
 
     /// Property changed by this tween; used to replace an older animation of
@@ -167,10 +181,8 @@ impl Tween {
         if now_micros >= end {
             return 1.0;
         }
-        if now_micros <= self.start_micros {
-            return 0.0;
-        }
-        (now_micros - self.start_micros) as f32 / self.duration_micros as f32
+        self.elapsed_at_start.saturating_add(now_micros.saturating_sub(self.start_micros))
+            as f32 / self.duration_micros as f32
     }
 
     /// Eased progress at `now_micros`.
@@ -216,5 +228,29 @@ fn lerp(from: f32, to: f32, p: f32) -> f32 {
     from + (to - from) * p
 }
 
+#[cfg(test)]
+mod timeline_tests {
+    use super::*;
 
+    #[test]
+    fn prior_clock_can_be_larger_than_the_new_epoch() {
+        let original=Tween::new(None,TweenKind::Move{from:[-200.,5.],to:[40.,600.]},
+            900_000_000,4_000_000,Easing::EaseInOut);
+        let mut restored=original;
+        restored.rebase(901_500_000,15);
+        assert_eq!(restored.sample(15),original.sample(901_500_000));
+        assert_eq!(restored.sample(250_015),original.sample(901_750_000));
+        restored.rebase(250_015,0);
+        assert_eq!(restored.sample(250_000),original.sample(902_000_000));
+        assert_eq!(restored.end_micros(),2_250_000);
+    }
 
+    #[test]
+    fn unsampled_delay_is_relative_to_save_time() {
+        let mut delayed=Tween::new(None,TweenKind::Fade{from:0.,to:1.},400,100,Easing::Linear);
+        delayed.rebase(250,10);
+        assert_eq!(delayed.sample(150),TweenValue::Opacity(0.));
+        assert_eq!(delayed.sample(210),TweenValue::Opacity(0.5));
+        assert_eq!(delayed.end_micros(),260);
+    }
+}

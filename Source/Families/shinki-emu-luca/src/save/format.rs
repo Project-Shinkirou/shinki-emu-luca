@@ -58,6 +58,15 @@ struct Metadata {
 /// verified fields and unknown opaque bytes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SlotCoreState {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub stage:Option<crate::ui::stage::StageSnapshot>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub continuation:Option<super::continuation::Continuation>,
+    /// Fingerprint of the optional, core-owned log and rewind companion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_hash: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<crate::audio::mixer::AudioSnapshot>,
     pub state: StateSnapshot,
     pub scene: SceneSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]

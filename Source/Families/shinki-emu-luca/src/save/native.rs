@@ -615,9 +615,7 @@ pub fn script_build_time(resources: &ResourceIndex, script_slot: u32) -> Option<
 /// the loader compares this value with `state+0x2458` before restoring the
 /// script instruction pointer.
 pub fn script_script_handle(resources: &ResourceIndex, script_slot: u32) -> Option<u64> {
-    let name = resources.script_name_for_slot(script_slot, 0)?;
-    let bytes = resources.entry_bytes(&name).ok()?;
-    Some(xxh64(&bytes, 0))
+    resources.script_handle(script_slot)
 }
 
 /// Read the A `_varnum` variable-bank sizes from the script package.
@@ -3119,6 +3117,15 @@ fn parse_savedata_body(
         NativeIssueKind::UnknownCompression,
         "compression tag is neither zero nor LZW",
     ))
+}
+
+/// Script metadata can carry the ordinary LZW block container directly,
+/// without any native save envelope.
+pub(crate) fn unpack_lzw_entry(bytes: &[u8]) -> Result<Vec<u8>, NativeIssue> {
+    if !bytes.starts_with(LZW_TAG) {
+        return Err(NativeIssue::new(NativeIssueKind::BadMagic, "missing LZW entry tag"));
+    }
+    parse_lzw_body(bytes, LZW_TAG.len()).map(|(decoded, _)|decoded)
 }
 
 fn parse_lzw_body(bytes: &[u8], fields_start: usize) -> Result<(Vec<u8>, LzwLayout), NativeIssue> {
@@ -6357,6 +6364,21 @@ pub fn write_slot(
     draft: &NativeSlotWrite,
     options: NativeWriteOptions,
 ) -> Result<NativeWriteOutcome, LucaError> {
+    write_slot_components(directory, draft, options, None)
+}
+
+pub(crate) fn history_name(slot: u32) -> String {
+    format!("data{slot:03}.lucahistory")
+}
+
+/// Native-only callers leave core extensions alone. A manager save includes
+/// the optional rewind companion in preflight, backup and replacement.
+pub(crate) fn write_slot_components(
+    directory: &Path,
+    draft: &NativeSlotWrite,
+    options: NativeWriteOptions,
+    history: Option<Option<&[u8]>>,
+) -> Result<NativeWriteOutcome, LucaError> {
     fs::create_dir_all(directory)?;
     let metadata = fs::symlink_metadata(directory)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -6367,7 +6389,7 @@ pub fn write_slot(
     let encoded = draft
         .encode_slot()
         .map_err(|issue| LucaError::Invalid(format!("native slot encode failed: {issue}")))?;
-    let entries = [
+    let mut entries = vec![
         (encoded.names.data.as_str(), Some(encoded.data.as_slice())),
         (encoded.names.info.as_str(), encoded.info.as_deref()),
         (
@@ -6375,6 +6397,10 @@ pub fn write_slot(
             encoded.thumbnail.as_deref(),
         ),
     ];
+    let companion = history_name(draft.slot);
+    if let Some(payload) = history {
+        entries.push((&companion, payload));
+    }
     let mut existing = Vec::new();
     for (name, _) in &entries {
         match fs::symlink_metadata(directory.join(name)) {
@@ -6506,11 +6532,13 @@ pub fn delete_slot_files(
     let names = NativeSlotFileNames::for_slot(slot)
         .map_err(|issue| LucaError::Invalid(format!("native slot names: {issue}")))?;
     let fallback = format!("data{slot:03}.luca");
+    let history = history_name(slot);
     let candidates = [
         names.data.as_str(),
         names.info.as_str(),
         names.thumbnail.as_str(),
         fallback.as_str(),
+        history.as_str(),
     ];
     delete_checked_files(directory, &candidates, options)
 }
@@ -6565,7 +6593,7 @@ fn is_slot_component_name(name: &str) -> bool {
     if stem.len() < 3 || !stem.bytes().all(|byte| byte.is_ascii_digit()) {
         return false;
     }
-    matches!(extension, "dat" | "info" | "thm" | "luca")
+    matches!(extension, "dat" | "info" | "thm" | "luca" | "lucahistory")
 }
 
 fn delete_checked_files(

@@ -5,7 +5,7 @@ description: Formats, native behavior and limits of LUCA System.
 
 # LUCA System
 
-`plugin_id: shinki.emu.luca` · Engine family: `luca`
+`plugin_id: shinki.emu.luca` · Engine family: `luca-system`
 
 The core is maintained in the standalone repository
 [Project-Shinkirou/shinki-emu-luca](https://github.com/Project-Shinkirou/shinki-emu-luca).
@@ -230,17 +230,24 @@ receipt and package manifest before re-verifying the installed package.
   canvas.
 - Image depths and `CZ` header variants outside the recorded versions are
   rejected with an error.
-- `MVT` containers that do not match the recorded header or WebM payload
-  layout, and WebM streams rejected by the shared decoder, are counted as
-  diagnostics instead of breaking the session.
-- Expression forms with indexed variables or string comparison and several
-  run-time control forms are parsed but not evaluated; conditions fall through
-  and are counted.
-- Unknown opcodes, unrecorded instruction parameter forms, unsupported text
-  markers and unknown transition parameters are counted and reported, not
-  silently treated as success.
-- Glyphs missing from the package font are counted; the bundled CJK fallback
-  is not yet included, and `font_fallback` currently has no effect.
+- Unsupported MVT streams are reported through layer diagnostics. A failure
+  in a blocking story movie reports a script error. The paced audio device
+  drives playback when PCM is present. Video-only tails use host time.
+- Indexed integer expressions, quoted string comparisons, conditional
+  choices and the mapped native calls have individual implementations.
+  An unresolved condition is counted and can change the route.
+- The ordinary opcode and task summaries describe structural coverage.
+  The [story audit](../../coverage/story.md) tracks candidate motion
+  bindings, approximate effects, optional activities and user-input runs
+  separately. It gives instructions for repeating those checks.
+- Glyph fallback draws from other compatible atlases in the resource
+  index. Missing glyphs are counted. No external CJK font ships in the
+  core.
+- The core history companion persists the current window, a choice's
+  authored focus ID and up to 500 history rows. A restored prompt is
+  issued before the first new input. The static script identity and
+  return locations must agree. Unverified history layouts from other
+  save formats remain opaque.
 - Extended native body restoration covers the verified script position,
   string variables and active scene layers (image word, position, scale and
   opacity with metadata-driven composition); integer/flag variables, layer
@@ -257,7 +264,8 @@ receipt and package manifest before re-verifying the installed package.
 - Interactive confirmation shortcuts and fallback chrome without matching
   resources are deterministic provisional layouts and are counted in
   diagnostics.
-- iOS frameworks are not produced.
+- iOS and OpenHarmony arm64 support requires a signed host assembled with
+  the corresponding release input. Device testing is separate from packaging.
 
 See the [core directory](https://project-shinkirou.github.io/en/shinkiemu/cores/)
 for build and release status and the

@@ -414,18 +414,14 @@ impl OptionsSetting {
             Self::WindowTransparency => format!("{:.2}", config.message.window_alpha),
             Self::PreviouslyReadText => config.options.previously_read_mode.clone(),
             Self::ReadTextColor => config.options.read_text_color.clone(),
-            Self::TextSpeed => format!("{} sec/char", config.options.text_speed),
-            Self::WaitTimePerCharacter => config.reading.auto_wait_micros.to_string(),
-            Self::BaseWaitTime => config.reading.skip_interval_micros.to_string(),
+            Self::TextSpeed => config.options.text_speed.to_string(),
+            Self::WaitTimePerCharacter => config.reading.per_character_micros.to_string(),
+            Self::BaseWaitTime => config.reading.auto_wait_micros.to_string(),
             Self::ShortcutMenu => config.options.shortcut_menu.clone(),
             Self::SkipMode => config.options.skip_mode.clone(),
             Self::FastForwardSpeed => config.options.fast_forward_speed.to_string(),
             Self::ChoicesPosition => config.options.choices_position.clone(),
-            Self::VoicePlayback => match config.audio.voice_policy {
-                crate::audio::mixer::VoiceInterrupt::Interrupt => "stop".to_string(),
-                crate::audio::mixer::VoiceInterrupt::Ignore => "no_stop".to_string(),
-                crate::audio::mixer::VoiceInterrupt::Mix => "mix".to_string(),
-            },
+            Self::VoicePlayback => if config.audio.stop_on_page {"stop"}else{"no_stop"}.to_owned(),
             Self::InitialCursorPosition => config.options.initial_cursor_position.clone(),
             Self::ControllerRumble => config.options.controller_rumble.clone(),
             Self::SystemVolume => config.audio.system.to_string(),
@@ -621,16 +617,17 @@ impl OptionsSetting {
             Self::FastForwardSpeed => {
                 adjust_u8(&mut config.options.fast_forward_speed, 0, 8, 1, up)
             }
-            Self::ShortcutMenu => cycle_string(
-                &mut config.options.shortcut_menu,
-                &["all", "previously_read_only", "skip"],
-                up,
-            ),
-            Self::SkipMode => cycle_string(
-                &mut config.options.skip_mode,
-                &["skip", "previously_read_only"],
-                up,
-            ),
+            Self::ShortcutMenu => {
+                let toggled=config.runtime_model.as_ref().and_then(|r|r.options.as_ref())
+                    .is_some_and(|o|matches!(o.shortcut_menu.as_str(),"show"|"hide"));
+                if toggled{cycle_string(&mut config.options.shortcut_menu,&["show","hide"],up)}
+                else{cycle_string(&mut config.options.shortcut_menu,&["all","previously_read_only","skip"],up)}
+            }
+            Self::SkipMode => {
+                let changed=cycle_string(&mut config.options.skip_mode,&["skip","previously_read_only"],up);
+                config.reading.skip_unread=config.options.skip_mode=="skip";
+                changed
+            }
             Self::ChoicesPosition => cycle_string(
                 &mut config.options.choices_position,
                 &["bottom", "center"],
@@ -755,14 +752,14 @@ impl OptionsSetting {
             Self::KeyboardText => reset_keyboard_options(config),
             Self::MouseText => reset_mouse_options(config),
             Self::WaitTimePerCharacter => adjust_u64(
-                &mut config.reading.auto_wait_micros,
+                &mut config.reading.per_character_micros,
                 0,
                 10_000_000,
                 50_000,
                 up,
             ),
             Self::BaseWaitTime => adjust_u64(
-                &mut config.reading.skip_interval_micros,
+                &mut config.reading.auto_wait_micros,
                 0,
                 10_000_000,
                 1_000,
@@ -790,18 +787,7 @@ impl OptionsSetting {
                 true
             }
             Self::VoicePlayback => {
-                let next = match config.audio.voice_policy {
-                    crate::audio::mixer::VoiceInterrupt::Interrupt => {
-                        crate::audio::mixer::VoiceInterrupt::Ignore
-                    }
-                    crate::audio::mixer::VoiceInterrupt::Ignore => {
-                        crate::audio::mixer::VoiceInterrupt::Mix
-                    }
-                    crate::audio::mixer::VoiceInterrupt::Mix => {
-                        crate::audio::mixer::VoiceInterrupt::Interrupt
-                    }
-                };
-                config.audio.voice_policy = next;
+                config.audio.stop_on_page = !config.audio.stop_on_page;
                 true
             }
         }
@@ -870,7 +856,7 @@ fn reset_touch_options(config: &mut GlobalConfig) -> bool {
         config.options.jump_forward.clone(),
         config.options.jump_backward.clone(),
     );
-    let default = crate::config::OptionsConfig::default();
+    let default = config.runtime_model.as_ref().and_then(|r|r.options.clone()).unwrap_or_default();
     config.options.touch_skip = default.touch_skip;
     config.options.touch_rewind = default.touch_rewind;
     config.options.jump_forward = default.jump_forward;
@@ -892,7 +878,7 @@ fn reset_keyboard_options(config: &mut GlobalConfig) -> bool {
         config.options.quick_load.clone(),
         config.options.keyboard_log.clone(),
     );
-    let default = crate::config::OptionsConfig::default();
+    let default = config.runtime_model.as_ref().and_then(|r|r.options.clone()).unwrap_or_default();
     config.options.keyboard_skip = default.keyboard_skip;
     config.options.keyboard_rewind = default.keyboard_rewind;
     config.options.quick_save = default.quick_save;
@@ -919,7 +905,7 @@ fn reset_mouse_options(config: &mut GlobalConfig) -> bool {
         config.options.mouse_gestures.clone(),
         config.options.mouse_snap_pointer.clone(),
     );
-    let default = crate::config::OptionsConfig::default();
+    let default = config.runtime_model.as_ref().and_then(|r|r.options.clone()).unwrap_or_default();
     config.options.mouse_hide_window = default.mouse_hide_window;
     config.options.mouse_system_menu = default.mouse_system_menu;
     config.options.mouse_wheel_button = default.mouse_wheel_button;
@@ -1151,7 +1137,7 @@ impl OptionsState {
             "ArrowLeft" | "KeyA" => Some(OptionsAction::Left),
             "ArrowRight" | "KeyD" => Some(OptionsAction::Right),
             "Enter" | "NumpadEnter" | "Space" | "KeyZ" => Some(OptionsAction::Confirm),
-            "Escape" | "Backspace" => Some(OptionsAction::Cancel),
+            "Escape" | "Backspace" | "KeyX" => Some(OptionsAction::Cancel),
             "Tab" | "PageDown" => Some(OptionsAction::PageNext),
             "PageUp" => Some(OptionsAction::PagePrev),
             _ => None,
@@ -2090,6 +2076,52 @@ mod tests {
         let mut config = config();
         assert!(OptionsSetting::MasterVolume.adjust(&mut config, -1));
         assert!(config.audio.master < crate::config::DEFAULT_VOLUME);
+    }
+
+    #[test]
+    fn resetting_device_bindings_uses_the_attached_profile_and_preserves_other_devices() {
+        let mut c=config();
+        let mapped=crate::config::OptionsConfig {
+            touch_skip:"skip".into(),keyboard_skip:"c_key".into(),
+            mouse_wheel_up:"message_log".into(),..Default::default()
+        };
+        c.runtime_model=Some(crate::profile_model::RuntimeModel{
+            options:Some(mapped), ..Default::default()
+        });
+        assert!(reset_touch_options(&mut c));
+        assert_eq!(c.options.touch_skip,"skip");
+        assert_eq!(c.options.keyboard_skip,"disable");
+        assert!(reset_keyboard_options(&mut c));
+        assert_eq!(c.options.keyboard_skip,"c_key");
+        assert!(reset_mouse_options(&mut c));
+        assert_eq!(c.options.mouse_wheel_up,"message_log");
+        assert!(!reset_touch_options(&mut c));
+    }
+
+    #[test]
+    fn automatic_and_fast_reading_clocks_are_independent() {
+        let mut config=config();
+        let before=config.reading;
+        let baseline=config.text_delay();
+        assert!(OptionsSetting::TextSpeed.adjust(&mut config,1));
+        assert!(config.text_delay()<baseline);
+        assert!(OptionsSetting::BaseWaitTime.adjust(&mut config,1));
+        assert!(config.reading.auto_delay(0)>before.auto_wait_micros);
+        assert!(OptionsSetting::WaitTimePerCharacter.adjust(&mut config,1));
+        assert_eq!(config.reading.auto_delay(3)-config.reading.auto_delay(0),
+                   3*config.reading.per_character_micros);
+        assert_eq!(config.fast_delay(false),before.skip_interval_micros);
+        assert!(OptionsSetting::FastForwardSpeed.adjust(&mut config,1));
+        assert!(config.fast_delay(false)<before.skip_interval_micros);
+        assert_eq!(config.fast_delay(true),0);
+        let old_policy=config.audio.voice_policy;
+        assert!(OptionsSetting::VoicePlayback.adjust(&mut config,1));
+        assert_eq!(config.audio.voice_policy,old_policy);
+        let mut copy=GlobalConfig::fallback();
+        assert!(copy.read_text(&config.write_text()).is_empty());
+        assert_eq!(copy.audio.stop_on_page,config.audio.stop_on_page);
+        assert_eq!(copy.reading,config.reading);
+        assert_eq!(copy.text_delay(),config.text_delay());
     }
 
     #[test]

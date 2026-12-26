@@ -158,6 +158,25 @@ impl MetricsTable {
         self.records.len()
     }
 
+    /// Append another same-size grid. Its local ids remain valid after
+    /// subtracting the returned base. Record zero means no glyph in that grid.
+    pub(crate) fn join(&mut self, other:&Self, replace:bool)->Option<u16>{
+        if (self.size,self.line_height)!=(other.size,other.line_height)
+            || self.records.len().checked_add(other.records.len())?>CODEPOINT_SLOTS
+        {return None}
+        let first=u16::try_from(self.records.len()).ok()?;
+        let mut found=false;
+        for (index,&new) in other.codes.iter().enumerate() {
+            if new==0 || (!replace && self.codes[index]!=0){continue}
+            self.codes[index]=first+new;
+            self.advances[index]=other.advances[index];
+            found=true;
+        }
+        if !found{return None}
+        self.records.extend_from_slice(&other.records);
+        Some(first)
+    }
+
     /// Record id of a codepoint, or `None` for codepoints outside the BMP.
     ///
     /// `0` is the fallback record, so a mapped codepoint always has a record.

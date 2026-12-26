@@ -23,6 +23,7 @@ use super::palette;
 /// top-left pixel. Headers that carry a 36-byte placement block
 /// (`tasks/LUCA-SPEC.md` §3.1) define the anchor inside a padded canvas, so
 /// the image hangs at `(left - anchor_x, top - anchor_y)` from the position.
+/// The cropped 28-byte variant uses the same calculation with a zero anchor.
 /// Images without that block use `[0, 0]`: their position is their top-left
 /// corner. The offset is an integer pixel delta; the canvas converts it to its
 /// float geometry.
@@ -32,7 +33,7 @@ pub struct Image {
     pub height: u32,
     pub pixels: Vec<u8>,
     pub anchor: [i32; 2],
-    /// Canvas block of a 36-byte header as `[canvas_w, canvas_h]`. Character
+    /// Canvas block of a sprite header as `[canvas_w, canvas_h]`. Character
     /// sprites and their expression parts share one canvas; the part is
     /// smaller than the canvas while the body fills most of its height.
     pub canvas: Option<[u32; 2]>,
@@ -52,7 +53,7 @@ impl Image {
     }
 }
 
-/// Canvas size from a 36-byte placement block, if present.
+/// Canvas size from a validated placement block, if present.
 fn canvas_size(header: &CzHeader) -> Option<[u32; 2]> {
     header
         .placement
@@ -580,6 +581,25 @@ fn overflow() -> LucaError {
 
 #[cfg(test)]
 mod tests {
+    /// An independent packed/raw fixture pair. No game files are embedded.
+    #[test]
+    #[ignore = "set SHINKI_LUCA_CZ2_PAIR to a directory with a .lzw and matching .bin"]
+    fn external_cz2_block_matches_original_bytes() {
+        let root = std::env::var_os("SHINKI_LUCA_CZ2_PAIR").expect("fixture directory");
+        let mut checked = 0;
+        for file in std::fs::read_dir(root).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "lzw") {
+                continue;
+            }
+            let packed = std::fs::read(&path).unwrap();
+            let raw = std::fs::read(path.with_extension("bin")).unwrap();
+            let decoded = super::decode_bit_codes(&packed, raw.len()).unwrap();
+            assert!(decoded == raw, "decompressed fixture differs");
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
     use super::*;
     use crate::fixtures::{CzKind, cz_header};
 

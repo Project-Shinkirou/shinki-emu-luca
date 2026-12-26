@@ -159,6 +159,8 @@ pub struct Layer {
     /// `SEPIA` amount (`+0x6D` / `+0x96`).
     #[serde(default)]
     pub sepia: u8,
+    #[serde(default)]
+    pub additive: [i16; 3],
     /// `SATURATION` raw f16 level (`+0x66`).
     #[serde(default)]
     pub saturation: u16,
@@ -207,6 +209,14 @@ pub struct Layer {
     /// with placement fields puts its canvas anchor there.
     pub position: [f32; 2],
     pub scale: [f32; 2],
+    /// Fixed point of SCALE in the layer's unscaled coordinate system.
+    #[serde(default)]
+    pub scale_origin: [f32; 2],
+    /// Event CG camera bounds belong to the addressed layer.
+    #[serde(default)]
+    pub event_scroll: bool,
+    #[serde(skip)]
+    pub(crate) shake_offset: [f32; 2],
     pub rotation: f32,
     pub opacity: f32,
     pub blend: BlendMode,
@@ -241,6 +251,7 @@ impl Layer {
             nega: 0,
             nega_enabled: false,
             sepia: 0,
+            additive: [0; 3],
             saturation: 0,
             saturation_enabled: false,
             contrast: 0,
@@ -257,6 +268,9 @@ impl Layer {
             base: None,
             position: [0.0, 0.0],
             scale: [1.0, 1.0],
+            scale_origin: [0.0; 2],
+            event_scroll: false,
+            shake_offset: [0.0; 2],
             rotation: 0.0,
             opacity: 1.0,
             blend: BlendMode::Normal,
@@ -265,20 +279,48 @@ impl Layer {
     }
 }
 
-/// Persistent scene state: layers plus the values a scroll or shake tween left
-/// on the scene. Active tweens and transitions are transient effects and are
-/// not part of a save.
+/// Persistent layers and their in-progress property animations. Transition
+/// source pixels remain in the presentation cache, outside the save.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SceneSnapshot {
+    #[serde(default)]
+    following:Option<BackgroundMotion>,
+    #[serde(default)]
+    ambient:super::ambient::Ambient,
+    #[serde(default)]
+    cycles:super::frames::Cycles,
+    #[serde(default)]
+    motion:super::motion::Motion,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    transition: Option<Transition>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    previous: Option<Box<SceneSnapshot>>,
+    #[serde(default)]
+    tweens: Vec<Tween>,
+    #[serde(default)]
+    sampled_at: u64,
     pub layers: Vec<Layer>,
     pub scroll: f32,
     pub displacement: [f32; 2],
+    #[serde(default)]
+    backdrops: [BackdropSlot; BACKDROP_SLOTS],
+    #[serde(default)]
+    sepia_color: Option<[u8; 9]>,
 }
 
-/// Persistent position of one backdrop slot.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct BackdropSlot {
-    position: [f32; 2],
+/// The short image form carries a parent as one byte. Geometric image
+/// loads carry that same selector in a word. A parent can be configured
+/// before its first child is loaded.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct BackdropSlot {
+    pub position: [f32; 2],
+    pub opacity: Option<f32>,
+    #[serde(skip)]
+    pub shake_offset: [f32;2],
+    pub sepia: u8,
+    pub rect: [u16; 4],
+    pub triangles: Vec<[[i16; 2]; 3]>,
 }
 
 /// Backdrop slots selected by a signed-negative handle group byte (`+0xae0`
@@ -318,14 +360,29 @@ pub struct DrawState {
     pub ctrl: i16,
 }
 
+/// A background movement owner can refresh its tracked images before
+/// enabling automatic release on a subsequent image change.
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
+struct BackgroundMotion {
+    auto_end:bool,
+    handles:BTreeMap<LayerId,u16>,
+}
+
 /// Scene layers keyed by handle.
 ///
 /// Layers are stored by identity so lookup and removal never depend on
 /// insertion order; draw order is derived from `priority` on request.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
+    following:Option<BackgroundMotion>,
+    pub(crate) ambient:super::ambient::Ambient,
+    pub(crate) cycles:super::frames::Cycles,
+    pub(crate) motion:super::motion::Motion,
+    sampled_at: u64,
+    pub(crate) previous: Option<Box<SceneSnapshot>>,
     layers: BTreeMap<LayerId, Layer>,
     backdrops: [BackdropSlot; BACKDROP_SLOTS],
+    pub(crate) sepia_color: Option<[u8; 9]>,
     tweens: Vec<Tween>,
     transition: Option<Transition>,
     draw: Option<DrawState>,
@@ -361,14 +418,42 @@ impl Scene {
     }
 
     pub fn remove(&mut self, id: LayerId) -> Option<Layer> {
+        self.release_background(id);
+        self.cycles.stop(id);
+        self.motion.stop(id);
         self.tweens.retain(|tween| tween.layer != Some(id));
         self.layers.remove(&id)
     }
 
+    pub(crate) fn swap_layers(&mut self, first:LayerId, second:LayerId) {
+        if first == second {return;}
+        let a=self.layers.remove(&first);
+        if let Some(mut b)=self.layers.remove(&second) {
+            b.id=first;
+            self.layers.insert(first,b);
+        }
+        if let Some(mut a)=a {
+            a.id=second;
+            self.layers.insert(second,a);
+        }
+        for tween in &mut self.tweens {
+            if tween.layer==Some(first) {tween.layer=Some(second);}
+            else if tween.layer==Some(second) {tween.layer=Some(first);}
+        }
+        self.motion.swap(first,second);
+        self.cycles.swap(first,second);
+    }
+
     pub fn clear(&mut self) {
+        self.following=None;
+        self.ambient=Default::default();
+        self.cycles=Default::default();
+        self.motion=Default::default();
+        self.previous=None;
         self.tweens.retain(|tween| tween.layer.is_none());
         self.layers.clear();
-        self.backdrops = [BackdropSlot::default(); BACKDROP_SLOTS];
+        self.backdrops = Default::default();
+        self.sepia_color = None;
         self.draw = None;
         self.color_bg = None;
     }
@@ -392,6 +477,15 @@ impl Scene {
     /// Whether `id` addresses a signed-negative backdrop slot.
     pub(crate) fn is_backdrop(&self, id: LayerId) -> bool {
         backdrop_index(id).is_some()
+    }
+
+    pub(crate) fn backdrop_mut(&mut self, id: LayerId) -> Option<&mut BackdropSlot> {
+        self.backdrops.get_mut(backdrop_index(id)?)
+    }
+
+    pub(crate) fn parent(&self, layer: &Layer) -> Option<&BackdropSlot> {
+        let id = layer.image_tag.or_else(||layer.image_trailer.map(u16::from)).unwrap_or(0);
+        self.backdrops.get(usize::from(id))
     }
 
     /// Current position of a layer or backdrop slot; unknown slots are at
@@ -419,14 +513,24 @@ impl Scene {
     /// Snapshot the persistent layer state for a save file.
     pub fn snapshot(&self) -> SceneSnapshot {
         SceneSnapshot {
+            following:self.following.clone(),
+            ambient:self.ambient.clone(),
+            cycles:self.cycles.clone(),
+            motion:self.motion.clone(),
+            tweens: self.tweens.clone(),
+            sampled_at: if self.tweens.is_empty() && self.transition.is_none() {0} else {self.sampled_at},
+            transition: self.transition,
+            previous: self.previous.clone(),
             layers: self.layers.values().cloned().collect(),
             scroll: self.scroll,
             displacement: self.displacement,
+            backdrops: self.backdrops.clone(),
+            sepia_color: self.sepia_color,
         }
     }
 
-    /// Rebuild a scene from a snapshot; transient tweens and transitions start
-    /// empty.
+    /// Rebuild the saved time domain. The VM rebases this to its own clock
+    /// once the complete load is ready.
     pub fn from_snapshot(snapshot: SceneSnapshot) -> Self {
         Self {
             layers: snapshot
@@ -434,14 +538,32 @@ impl Scene {
                 .into_iter()
                 .map(|layer| (layer.id, layer))
                 .collect(),
-            backdrops: [BackdropSlot::default(); BACKDROP_SLOTS],
-            tweens: Vec::new(),
-            transition: None,
+            backdrops: snapshot.backdrops,
+            sepia_color: snapshot.sepia_color,
+            sampled_at: snapshot.sampled_at,
+            motion:snapshot.motion,
+            cycles:snapshot.cycles,
+            ambient:snapshot.ambient,
+            following:snapshot.following,
+            tweens: snapshot.tweens,
+            transition: snapshot.transition,
+            previous: snapshot.previous,
             draw: None,
             color_bg: None,
             scroll: snapshot.scroll,
             displacement: snapshot.displacement,
         }
+    }
+
+    /// Store only one source scene. A sequence of overlapping wipes must
+    /// not form an ever-growing history of snapshots.
+    pub(crate) fn frozen_frame(&self)->SceneSnapshot {
+        let mut snapshot=self.snapshot();
+        snapshot.tweens.clear();
+        snapshot.transition=None;
+        snapshot.previous=None;
+        snapshot.sampled_at=0;
+        snapshot
     }
 
     /// Layers in handle order.
@@ -473,9 +595,9 @@ impl Scene {
                 };
                 references
                     .into_iter()
-                    .map(|image| TextureRequest {
+                    .map(move |image| TextureRequest {
                         layer: layer.id,
-                        image,
+                        image: self.cycles.visible_word(layer.id,image),
                     })
             })
             .collect()
@@ -489,7 +611,15 @@ impl Scene {
     /// Reset one layer the way `INIT` does: hide it, drop its overlay and
     /// cancel its active tweens while keeping the base image for reuse.
     pub(crate) fn init(&mut self, id: LayerId) {
+        self.release_background(id);
+        self.cycles.stop(id);
+        self.motion.stop(id);
+        if let Some(group) = self.backdrop_mut(id) {
+            *group=Default::default();
+        }
         if let Some(layer) = self.layers.get_mut(&id) {
+            layer.shake_offset=[0.0;2];
+            layer.event_scroll=false;
             layer.visible = false;
             layer.update_image = None;
             layer.sub_images.clear();
@@ -504,6 +634,10 @@ impl Scene {
         let mut affected = Vec::new();
         for layer in self.layers.values_mut() {
             if predicate(layer) {
+                self.motion.stop(layer.id);
+                self.cycles.stop(layer.id);
+                layer.shake_offset=[0.0;2];
+                layer.event_scroll=false;
                 layer.visible = false;
                 layer.update_image = None;
                 layer.sub_images.clear();
@@ -513,6 +647,39 @@ impl Scene {
         }
         self.tweens
             .retain(|tween| tween.layer.is_none_or(|id| !affected.contains(&id)));
+        for id in affected {self.release_background(id);}
+    }
+
+    pub(crate) fn track_background(&mut self,group:u8,slot:u8,auto_end:bool){
+        let handles=self.layers.values()
+            .filter(|layer|layer.visible && layer.id.low()==group &&
+                (slot==u8::MAX || layer.id.high()==slot) &&
+                self.tweens.iter().any(|t|t.layer==Some(layer.id) &&
+                    t.property()==crate::scene::tween::Property::Position))
+            .filter_map(|l|Some((l.id,l.image?))).collect::<BTreeMap<_,_>>();
+        self.following=(!handles.is_empty()).then_some(BackgroundMotion{auto_end,handles});
+    }
+
+    fn release_background(&mut self,id:LayerId){
+        if let Some(tracked)=&mut self.following {
+            tracked.handles.remove(&id);
+            if tracked.handles.is_empty(){self.following=None;}
+        }
+    }
+
+    /// Keep the existing position and clock on refreshes of the same image.
+    /// With auto-end active, an image replacement owns its new coordinates.
+    pub(crate) fn retain_background_motion(&mut self,id:LayerId,image:u16)->bool{
+        let Some(tracked)=self.following.as_ref() else{return false;};
+        let Some(&old)=tracked.handles.get(&id)else{return false;};
+        if (tracked.auto_end && old!=image)
+            || !self.tweens.iter().any(|t|t.layer==Some(id) &&
+                t.property()==crate::scene::tween::Property::Position)
+        {
+            self.release_background(id);
+            return false;
+        }
+        true
     }
 
     /// Show or hide the layer with `id`; returns whether it was present.
@@ -529,6 +696,16 @@ impl Scene {
     /// Drop active tweens matching `predicate`.
     pub(crate) fn cancel_tweens(&mut self, predicate: impl Fn(&Tween) -> bool) {
         self.tweens.retain(|tween| !predicate(tween));
+    }
+
+    pub(crate) fn stop_motion(&mut self, id:LayerId) {
+        self.motion.stop(id);
+        self.cancel_tweens(|t| t.layer == Some(id));
+        if let Some(slot) = self.backdrop_mut(id) {
+            slot.shake_offset=[0.0;2];
+        } else if let Some(layer) = self.layer_mut(id) {
+            layer.shake_offset=[0.0;2];
+        }
     }
 
     /// Active timed effects, in the order they were started.
@@ -560,6 +737,7 @@ impl Scene {
 
     /// Replace the active screen transition.
     pub(crate) fn start_transition(&mut self, transition: Transition) {
+        self.previous=None;
         self.transition = Some(transition);
     }
 
@@ -575,6 +753,10 @@ impl Scene {
     /// Sample every active tween at the host timestamp `now_micros`, apply the
     /// values to the addressed layers and drop tweens whose end was reached.
     pub fn sample(&mut self, now_micros: u64) {
+        self.ambient.advance(now_micros.saturating_sub(self.sampled_at));
+        self.cycles.advance(now_micros.saturating_sub(self.sampled_at));
+        self.motion.advance(now_micros.saturating_sub(self.sampled_at));
+        self.sampled_at = now_micros;
         let mut displacement = [0.0f32; 2];
         let mut scroll = self.scroll;
         let mut index = 0usize;
@@ -593,15 +775,38 @@ impl Scene {
             .is_some_and(|transition| transition.finished(now_micros))
         {
             self.transition = None;
+            self.previous = None;
         }
         self.displacement = displacement;
         self.scroll = scroll;
+    }
+
+    pub(crate) fn resume_at(&mut self, now:u64) {
+        if let Some(transition)=self.transition.as_mut() {
+            transition.rebase(self.sampled_at,now);
+        }
+        for tween in &mut self.tweens {
+            tween.rebase(self.sampled_at, now);
+        }
+        self.sampled_at=now;
+        self.sample(now);
+    }
+
+    /// The clock itself is not a texture change. Only sampled render state
+    /// invalidates the scene backing store between frames.
+    pub(crate) fn same_pixels(&self, other:&Self) -> bool {
+        self.ambient.view()==other.ambient.view() &&
+        self.cycles.same_frames(&other.cycles) &&
+            self.layers==other.layers && self.backdrops==other.backdrops && self.motion==other.motion &&
+            self.sepia_color==other.sepia_color && self.color_bg==other.color_bg &&
+            self.draw==other.draw && self.scroll==other.scroll && self.displacement==other.displacement
     }
 
     /// Jump every active tween straight to its final value and clear the
     /// active list and any screen transition, as required when the script hits
     /// `FFSTOP`.
     pub fn finish_tweens(&mut self) {
+        self.motion.finish();
         let tweens = std::mem::take(&mut self.tweens);
         let mut displacement = [0.0f32; 2];
         let mut scroll = self.scroll;
@@ -612,6 +817,7 @@ impl Scene {
         self.displacement = displacement;
         self.scroll = scroll;
         self.transition = None;
+        self.previous=None;
     }
 
     fn apply_tween_value(
@@ -632,8 +838,12 @@ impl Scene {
                 }
             }
             TweenValue::Opacity(opacity) => {
-                if let Some(layer) = layer_id.and_then(|id| self.layers.get_mut(&id)) {
-                    layer.opacity = opacity;
+                if let Some(id) = layer_id {
+                    if let Some(parent)=self.backdrop_mut(id){
+                        parent.opacity=Some(opacity);
+                    } else if let Some(layer) = self.layers.get_mut(&id) {
+                        layer.opacity = opacity;
+                    }
                 }
             }
             TweenValue::Scale(scale) => {
@@ -647,13 +857,23 @@ impl Scene {
                 }
             }
             TweenValue::Displacement(offset) => {
-                displacement[0] += offset[0];
-                displacement[1] += offset[1];
+                if let Some(id)=layer_id {
+                    if let Some(slot)=self.backdrop_mut(id) {
+                        slot.shake_offset=offset;
+                    } else if let Some(layer)=self.layer_mut(id) {
+                        layer.shake_offset=offset;
+                    }
+                } else {
+                    displacement[0] += offset[0];
+                    displacement[1] += offset[1];
+                }
             }
             TweenValue::Scroll(offset) => {
                 *scroll = offset;
             }
-            TweenValue::CustomMove(_) => {}
+            TweenValue::CustomMove(id) => {
+                if let Some(layer)=layer_id {self.motion.pose(layer,id,None);}
+            }
         }
     }
 }

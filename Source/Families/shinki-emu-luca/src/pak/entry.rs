@@ -41,7 +41,21 @@ impl<R: Read + Seek> Pak<R> {
         let mut header_bytes = [0u8; HEADER_LEN];
         reader.read_exact(&mut header_bytes)?;
         let header = PakHeader::parse(&header_bytes)?;
-        let index = PakIndex::read(&mut reader, header)?;
+        let end = u64::from(header.data_offset);
+        if end < HEADER_LEN as u64 || (len != 0 && end > len) {
+            return Err(LucaError::Invalid("package index exceeds file".into()));
+        }
+        // A name table can contain hundreds of thousands of bytes. Buffer
+        // exactly the pre-payload area, keeping the original reader for
+        // random access. Large indexes can still use the streaming parser.
+        let index = if end <= 16 * 1024 * 1024 {
+            let mut bytes = vec![0; end as usize];
+            bytes[..HEADER_LEN].copy_from_slice(&header_bytes);
+            reader.read_exact(&mut bytes[HEADER_LEN..])?;
+            PakIndex::read(&mut io::Cursor::new(bytes), header)?
+        } else {
+            PakIndex::read(&mut reader, header)?
+        };
 
         Ok(Self {
             reader: RefCell::new(reader),

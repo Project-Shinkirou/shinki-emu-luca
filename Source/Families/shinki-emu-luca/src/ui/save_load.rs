@@ -1575,7 +1575,7 @@ impl SaveLoadState {
         let action = if self.confirm.is_some() {
             match key {
                 "Enter" | "NumpadEnter" | "Space" => Some(SaveLoadAction::Confirm),
-                "Escape" | "Backspace" => Some(SaveLoadAction::Cancel),
+                "Escape" | "Backspace" | "KeyX" => Some(SaveLoadAction::Cancel),
                 _ => None,
             }
         } else {
@@ -1585,8 +1585,8 @@ impl SaveLoadState {
                 "ArrowUp" | "KeyW" => Some(SaveLoadAction::Up),
                 "ArrowDown" | "KeyS" => Some(SaveLoadAction::Down),
                 "Enter" | "NumpadEnter" | "Space" => Some(SaveLoadAction::Confirm),
-                "Escape" | "Backspace" => Some(SaveLoadAction::Cancel),
-                "Delete" | "KeyX" => Some(SaveLoadAction::Delete),
+                "Escape" | "Backspace" | "KeyX" => Some(SaveLoadAction::Cancel),
+                "Delete" => Some(SaveLoadAction::Delete),
                 "PageDown" => Some(SaveLoadAction::NextPage),
                 "PageUp" => Some(SaveLoadAction::PrevPage),
                 "Tab" => Some(SaveLoadAction::ToggleMode),

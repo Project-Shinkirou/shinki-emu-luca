@@ -132,6 +132,9 @@ impl PakIndex {
 
         let count = header.entry_count as usize;
         let index_at = HEADER_LEN + pre as usize * 4;
+        if count > (header.data_offset as usize).saturating_sub(index_at) / INDEX_STRIDE {
+            return Err(LucaError::Invalid("entry index exceeds data offset".into()));
+        }
         reader.seek(SeekFrom::Start(HEADER_LEN as u64))?;
 
         let mut pre_words = Vec::with_capacity(pre as usize);

@@ -94,7 +94,11 @@ pub fn apply_with(
                     "SETCGFLAG operand form is not recorded",
                 ));
             }
-            state.set_cg_flag(id);
+            if body.len() == 3 && !profile.is_second_recorded_variant() {
+                state.clear_cg_flag(id);
+            } else {
+                state.set_cg_flag(id);
+            }
             Ok(Decoded::Applied)
         }
         Sem::Setbgmflag => {
@@ -108,7 +112,11 @@ pub fn apply_with(
                     "SETBGMFLAG operand form is not recorded",
                 ));
             }
-            state.set_bgm_flag(id);
+            if body.len() == 5 && !profile.is_second_recorded_variant() {
+                state.clear_bgm_flag(id);
+            } else {
+                state.set_bgm_flag(id);
+            }
             Ok(Decoded::Applied)
         }
         _ => unreachable!("the match above accepts only flag and lifecycle semantics"),
@@ -123,6 +131,9 @@ fn apply_arflagset(body: &[u8], state: &mut State) -> Result<Decoded, LucaError>
         ));
     }
     let id = u16::from_le_bytes(words[0]);
+    if let [[0,0], [enabled @ 0..=1,0]] = words {
+        state.read_override = Some(*enabled!=0);
+    }
     let values = words[1..]
         .iter()
         .map(|word| u16::from_le_bytes(*word))

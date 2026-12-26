@@ -207,6 +207,7 @@ impl VariantCatalog {
 pub enum AudioWordKind {
     Music,
     Se,
+    Voice,
     Other,
 }
 
@@ -215,6 +216,7 @@ impl AudioWordKind {
         match self {
             Self::Music => "music",
             Self::Se => "se",
+            Self::Voice => "voice",
             Self::Other => "other",
         }
     }
@@ -365,6 +367,24 @@ impl MovieVariantPolicy {
 struct Location {
     source: usize,
     entry: usize,
+}
+
+struct ScriptDirectory {
+    boundaries: Vec<usize>,
+    handle:u64,
+}
+
+impl ScriptDirectory {
+    fn instruction_at(&self,offset:usize)->Option<usize>{
+        self.boundaries.binary_search(&offset).ok()
+    }
+}
+type ScriptDirectories = HashMap<(usize,usize),Option<Arc<ScriptDirectory>>>;
+
+#[derive(Clone, Copy, Debug)]
+enum Visual {
+    Still(Location),
+    Animated(Location, crate::mvt::MvtHeader),
 }
 
 /// An opened package backed either by a disk file or by copied embedded bytes.
@@ -552,7 +572,14 @@ pub struct ResourceIndex {
     qualified: HashMap<String, Vec<Location>>,
     /// Bare entry names and their logical variant forms, in insertion order.
     bare: HashMap<String, Vec<Location>>,
+    // Index only explicit language variants. General filename lookup
+    // retains the package's case and exact script spelling.
+    localized_visuals: HashMap<String, Vec<Location>>,
     cache: Mutex<ImageCache>,
+    /// Source order and language request are immutable for this index.
+    /// Keep negative hits too, so rendering never probes an absent word every frame.
+    visuals: Mutex<HashMap<u16, Option<Visual>>>,
+    script_dirs: Mutex<ScriptDirectories>,
     /// Cached image composition classes keyed by script image word.
     sprite_classes: Mutex<HashMap<u16, ImageClass>>,
     /// Per-package metadata tables built from the header descriptors.
@@ -673,6 +700,9 @@ impl ResourceIndex {
 
         let mut files = Vec::new();
         collect_files(root, root, 0, &mut files)?;
+        if let Some(image)=exe {
+            crate::exe::packages::Packages::image(image).filter(&mut files);
+        }
         files.sort_by(|left, right| {
             is_locale_patch_path(root, left)
                 .cmp(&is_locale_patch_path(root, right))
@@ -683,8 +713,11 @@ impl ResourceIndex {
             sources: Vec::new(),
             qualified: HashMap::new(),
             bare: HashMap::new(),
+            localized_visuals: HashMap::new(),
             cache: Mutex::new(ImageCache::new(capacity_bytes)),
             sprite_classes: Mutex::new(HashMap::new()),
+            visuals: Mutex::new(HashMap::new()),
+            script_dirs: Mutex::new(HashMap::new()),
             image_tables: Mutex::new(HashMap::new()),
             movie_policy,
             request,
@@ -739,6 +772,26 @@ impl ResourceIndex {
         let mut names: Vec<String> = self.bare.keys().cloned().collect();
         names.sort();
         names
+    }
+
+    /// Resolve each numbered strip inside its own package. Empty entries,
+    /// changed prefixes and gaps break runs instead of crossing into a new set.
+    pub(crate) fn animation_strips(&self,package:&str,hz:u16)
+        ->BTreeMap<u16,crate::scene::frames::Strip>
+    {
+        let mut strips=BTreeMap::new();
+        for source in &self.sources {
+            let Source::Pak{name,pak,..}=source else{continue;};
+            if !name.rsplit('/').next().unwrap_or(name).eq_ignore_ascii_case(package) {continue;}
+            let rows=(0..pak.entry_count()).filter_map(|i|{
+                let entry=pak.entry_meta(i)?;
+                if entry.length==0{return None;}
+                let word=pak.header().id_start.checked_add(u32::try_from(i).ok()?)?;
+                Some((u16::try_from(word).ok()?,entry.name.as_deref()?))
+            });
+            strips.extend(crate::scene::frames::discover(rows,hz));
+        }
+        strips
     }
 
     /// Readable named entries paired with their canonical package name, in
@@ -993,32 +1046,26 @@ impl ResourceIndex {
         u16::try_from(word).ok()
     }
 
-    /// Qualified name of the readable package entry addressed by an image
-    /// word, or `None` when no named package entry occupies that word.
-    pub fn qualified_name_of_word(&self, word: u16) -> Option<String> {
-        let word = u32::from(word);
-        for item in &self.sources {
-            let Source::Pak { name, pak, .. } = item else {
-                continue;
-            };
-            let start = pak.header().id_start;
-            if word < start {
-                continue;
-            }
-            let Ok(entry) = usize::try_from(word - start) else {
-                continue;
-            };
-            if entry >= pak.entry_count()
-                || pak.entry_meta(entry).is_none_or(|meta| meta.length == 0)
-            {
-                continue;
-            }
-            let Some(entry_name) = pak.entry_name(entry) else {
-                continue;
-            };
-            return Some(format!("{name}/{entry_name}"));
-        }
-        None
+    /// Resolve the same visual candidate as the renderer. A word can also
+    /// occur in unrelated font, sound or script tables.
+    pub fn qualified_name_of_word(&self,word:u16)->Option<String>{
+        let (Visual::Still(slot)|Visual::Animated(slot,_))=self.visual(word)?;
+        let Source::Pak{name,pak,..}=self.sources.get(slot.source)? else{return None};
+        Some(format!("{name}/{}",pak.entry_name(slot.entry)?))
+    }
+
+    pub(crate) fn localized_image(&self, base:u16, suffix:&str)->Option<u16> {
+        let (source,entry)=self.image_location(base)?;
+        let Source::Pak{pak,..}=self.sources.get(source)? else{return None};
+        let mut key=pak.entry_name(entry)?.to_ascii_lowercase();
+        key.push_str(suffix);
+        let candidates=self.localized_visuals.get(&key)?;
+        candidates.iter().filter_map(|loc|{
+            let Source::Pak{pak,traits,..}=self.sources.get(loc.source)? else{return None};
+            let word=u16::try_from(pak.header().id_start.checked_add(u32::try_from(loc.entry).ok()?)?).ok()?;
+            if self.image_location(word)?!=(loc.source,loc.entry){return None}
+            Some(((loc.source==source,variant_score(traits,&self.request)),word))
+        }).max_by_key(|(score,_)|*score).map(|(_,word)|word)
     }
 
     /// Resolve an audio-domain word to the package entry that carries an Ogg
@@ -1045,7 +1092,7 @@ impl ResourceIndex {
             let Source::Pak { name, pak, .. } = item else {
                 continue;
             };
-            if audio_kind_of(name) == AudioWordKind::Other {
+            if !matches!(audio_kind_of(name), AudioWordKind::Music | AudioWordKind::Se) {
                 continue;
             }
             let start = pak.header().id_start;
@@ -1062,6 +1109,21 @@ impl ResourceIndex {
         let (source, entry) = self.audio_location(word)?;
         let item = self.sources.get(source)?;
         item.entry_bytes(entry).ok()
+    }
+
+    /// The same low ID can refer to both a system effect and a spoken line.
+    /// An unnamed audio package is a fallback only for an unknown category.
+    pub fn audio_bytes_for(&self, word: u32, kind: AudioWordKind) -> Option<Vec<u8>> {
+        // SE may explicitly play a voiced asset. Resolve its own bank first
+        // so overlapping UI sound IDs are never mistaken for spoken lines.
+        let (source, entry) = self.audio_location_for(word, Some(kind)).or_else(|| {
+            if kind == AudioWordKind::Se {
+                self.audio_location_for(word, Some(AudioWordKind::Voice))
+            } else {
+                None
+            }
+        })?;
+        self.sources.get(source)?.entry_bytes(entry).ok()
     }
 
     /// Enumerate every non-empty Ogg entry of packages in one audio category,
@@ -1113,8 +1175,13 @@ impl ResourceIndex {
     }
 
     fn audio_location(&self, word: u32) -> Option<(usize, usize)> {
-        for (source, item) in self.sources.iter().enumerate() {
-            let Source::Pak { pak, .. } = item else {
+        self.audio_location_for(word, None)
+    }
+
+    fn audio_location_for(&self, word: u32, kind: Option<AudioWordKind>) -> Option<(usize, usize)> {
+        let mut other = None;
+        for (source, item) in self.sources.iter().enumerate().rev() {
+            let Source::Pak { pak, name, .. } = item else {
                 continue;
             };
             let start = pak.header().id_start;
@@ -1134,10 +1201,16 @@ impl ResourceIndex {
             };
             let prefix = &prefix[..filled];
             if prefix.starts_with(b"OggS") || prefix.starts_with(b"OGGPAK\0") {
-                return Some((source, entry));
+                let actual = audio_kind_of(name);
+                if kind.is_none_or(|wanted| wanted == actual) {
+                    return Some((source, entry));
+                }
+                if actual == AudioWordKind::Other {
+                    other.get_or_insert((source, entry));
+                }
             }
         }
-        None
+        other
     }
 
     /// Size of a named image without decoding its pixel payload.
@@ -1191,8 +1264,37 @@ impl ResourceIndex {
 
     /// Locate the readable package entry behind a script-visible image word.
     fn image_location(&self, id: u16) -> Option<(usize, usize)> {
+        match self.visual(id)? {
+            Visual::Still(location) => Some((location.source, location.entry)),
+            Visual::Animated(..) => None,
+        }
+    }
+
+    fn visual(&self, id: u16) -> Option<Visual> {
+        let mut cache = self.visuals.lock().unwrap_or_else(|p| p.into_inner());
+        *cache.entry(id).or_insert_with(|| self.find_visual(id))
+    }
+
+    pub(crate) fn animated_header(&self, id: u16) -> Option<crate::mvt::MvtHeader> {
+        match self.visual(id)? {
+            Visual::Animated(_, header) => Some(header),
+            Visual::Still(_) => None,
+        }
+    }
+
+    pub(crate) fn animated_bytes(&self, id: u16) -> Result<Vec<u8>, LucaError> {
+        let Some(Visual::Animated(location, header)) = self.visual(id) else {
+            return Err(LucaError::NotFound);
+        };
+        if header.payload_len > 256 * 1024 * 1024 {
+            return Err(LucaError::Invalid("animated layer payload exceeds budget".into()));
+        }
+        self.sources[location.source].entry_bytes(location.entry)
+    }
+
+    fn find_visual(&self, id: u16) -> Option<Visual> {
         let id = u32::from(id);
-        let mut best: Option<(u32, usize, usize)> = None;
+        let mut best: Option<(u32, Visual)> = None;
         for (source, item) in self.sources.iter().enumerate() {
             let Source::Pak {
                 name,
@@ -1240,18 +1342,26 @@ impl ResourceIndex {
             let Ok(filled) = pak.read_prefix(entry, &mut prefix) else {
                 continue;
             };
-            // Embedded packages can carry non-image resources in an id range
-            // that overlaps an image domain. Only a parseable CZ header is an
-            // image candidate for a script image word.
-            if cz::CzHeader::parse(&prefix[..filled]).is_err() {
+            // A movie used by IMAGELOAD occupies the same word namespace as
+            // a CZ image. A loose movie or an audio/font entry never does.
+            let location = Location { source, entry };
+            let visual = if cz::CzHeader::parse(&prefix[..filled]).is_ok() {
+                Visual::Still(location)
+            } else if let Ok(header) = crate::mvt::MvtHeader::parse(&prefix[..filled])
+                && pak.entry_meta(entry).is_some_and(|meta| {
+                    header.payload_len.checked_add(crate::mvt::HEADER_LEN as u32) == Some(meta.length)
+                })
+            {
+                Visual::Animated(location, header)
+            } else {
                 continue;
-            }
+            };
             let score = variant_score(traits, &self.request);
-            if best.is_none_or(|(current, _, _)| score >= current) {
-                best = Some((score, source, entry));
+            if best.is_none_or(|(current, _)| score >= current) {
+                best = Some((score, visual));
             }
         }
-        best.map(|(_, source, entry)| (source, entry))
+        best.map(|(_, visual)| visual)
     }
 
     /// Decode one image addressed by its script-visible image word.
@@ -1489,13 +1599,30 @@ impl ResourceIndex {
             .is_some()
     }
 
-    fn decoded_script_at(&self, location: Location) -> Option<crate::script::Script> {
-        let bytes = self.sources.get(location.source)?.entry_bytes(location.entry).ok()?;
-        let length = u32::try_from(bytes.len()).ok()?;
-        if !looks_like_script(&bytes, length) {
-            return None;
-        }
-        crate::script::decode(&bytes).ok()
+    /// Native frame reconstruction repeatedly asks for the same caller.
+    /// Check the format prefix before reading a candidate. Image, video
+    /// and audio packs reuse the same slot numbers as scripts.
+    fn decoded_script_at(&self, location: Location) -> Option<Arc<ScriptDirectory>> {
+        let mut cache=self.script_dirs.lock().unwrap_or_else(|e|e.into_inner());
+        cache.entry((location.source,location.entry)).or_insert_with(|| {
+            let Source::Pak{pak,..}=self.sources.get(location.source)? else{return None;};
+            let n=pak.entry_meta(location.entry)?.length;
+            let mut head=[0;4];
+            if n<4 || pak.read_prefix(location.entry,&mut head).ok()?!=4 ||
+                crate::pak::format::EntryFormat::from_magic(&head).is_some(){return None;}
+            let bytes=pak.entry_bytes(location.entry).ok()?;
+            if !looks_like_script(&bytes,n){return None;}
+            let script=crate::script::decode(&bytes).ok()?;
+            Some(Arc::new(ScriptDirectory{
+                boundaries:script.instructions().iter().map(|row|row.pos).collect(),
+                handle:crate::save::native::xxh64(&bytes,0),
+            }))
+        }).clone()
+    }
+
+    pub(crate) fn script_handle(&self,slot:u32)->Option<u64>{
+        let name=self.script_name_for_slot(slot,0)?;
+        self.decoded_script_at(self.locate(&name).ok()?).map(|meta|meta.handle)
     }
 
     /// Read the raw bytes of any named entry without format checks.
@@ -1754,6 +1881,9 @@ impl ResourceIndex {
     ) {
         for (entry, name, readable) in entries {
             let location = Location { source, entry };
+            if readable && let Some(key) = localized_key(&name) {
+                push_candidate(&mut self.localized_visuals,key,location);
+            }
             let entry_forms = name_forms(&name, catalog);
             let mut keys = Vec::new();
             for package in package_keys {
@@ -1773,13 +1903,38 @@ impl ResourceIndex {
     }
 }
 
+fn localized_key(name:&str)->Option<String>{
+    let mut key=name.to_ascii_lowercase();
+    if !key.ends_with("en") && !key.ends_with("zc") {return None}
+    let start=key.len()-2;
+    let separators=key[..start].bytes().rev().take_while(|&v|v==b'_').count();
+    if separators>=start || separators>3 {return None}
+    key.replace_range(start-separators..start,"");
+    Some(key)
+}
+
+#[cfg(test)]
+#[test]
+fn localized_suffixes_are_bounded_and_ascii_case_insensitive(){
+    for name in ["ItemZC","item_zc","ITEM__zc","Item___Zc"] {
+        assert_eq!(localized_key(name).as_deref(),Some("itemzc"));
+    }
+    assert_eq!(localized_key("配色_A__en").as_deref(),Some("配色_aen"));
+    for name in ["__en","menu","name____zc","zc","icon_en_2"] {
+        assert_eq!(localized_key(name),None);
+    }
+}
+
 fn audio_kind_of(package: &str) -> AudioWordKind {
     let lower = package.to_ascii_lowercase();
     let tokens: Vec<&str> = lower
         .split(|ch: char| !ch.is_ascii_alphanumeric())
         .filter(|token| !token.is_empty())
         .collect();
-    if tokens.iter().any(|token| *token == "music" || *token == "bgm") {
+    if tokens.iter().any(|token| token.strip_prefix("voice")
+        .is_some_and(|suffix| suffix.bytes().all(|b| b.is_ascii_digit()))) {
+        AudioWordKind::Voice
+    } else if tokens.iter().any(|token| *token == "music" || *token == "bgm") {
         AudioWordKind::Music
     } else if tokens.iter().any(|token| {
         *token == "se" || *token == "sound" || token.ends_with("se") && token.len() > 2

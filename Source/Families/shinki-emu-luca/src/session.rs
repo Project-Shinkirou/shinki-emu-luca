@@ -12,6 +12,10 @@
 //! pixels are immutable and shared with the host through a CPU lease, so
 //! releasing a lease never touches session state and stays valid after close.
 
+mod controls;
+mod history;
+mod question;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -24,7 +28,6 @@ use serde_json::{Value, json};
 use shinki_emu_abi as abi;
 use shinki_emu_sdk::native::{NativeFailure, lease_cpu};
 
-use crate::audio::mixer::LoopPoint;
 use crate::audio::output::{AudioCommand, AudioDevice, AudioOutput, SourceFactory};
 use crate::config::GlobalConfig;
 use crate::cz::Image;
@@ -33,9 +36,10 @@ use crate::error::LucaError;
 use crate::exe::EngineProfile;
 use crate::mvt::{MvtDecoder, MvtFrame, MvtLoop};
 use crate::oracle::behavior_trace::TraceSink;
-use crate::profile::ResourceIndex;
-use crate::profile_model::{BehaviorProfile, DateCardModel, PrologueDialogModel};
+use crate::profile::{AudioWordKind, ResourceIndex};
+use crate::profile_model::{DateCardModel, PrologueDialogModel};
 use crate::ui::{DateEyeCatchState, PrologueDialogState};
+use crate::ui::scenario_map::ScenarioMap;
 
 /// Placement anchor for an image word when its decoded size matches the
 /// header canvas. Headerless frames return `None` so the layer retains a
@@ -239,9 +243,35 @@ impl RuntimeFailure {
     }
 }
 
+/// Aggregate evidence retained across a scripted return to the title.
+/// This distinguishes a real END from a player-initiated menu transition.
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize)]
+pub struct Terminal {
+    pub slot:u32,
+    pub offset:u32,
+    pub instructions:usize,
+    pub unimplemented:usize,
+    pub unresolved:usize,
+    pub reasons:BTreeMap<&'static str,usize>,
+    pub missing_voice:usize,
+    pub media_failures:u64,
+    pub message_count:usize,
+    pub choice_count:usize,
+    pub movie_count:usize,
+    pub playback: Vec<crate::scene::movie::Playback>,
+    pub missing_textures: BTreeSet<u16>,
+    pub surface_backdrops: BTreeSet<u16>,
+    pub script_sites:usize,
+    #[serde(skip)]
+    pub sites:Arc<[(u32,usize)]>,
+}
+
 /// What bounded VM steps returned while the scenario was running.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VmOutcomeCounts {
+    pub terminal: Option<Terminal>,
+    pub missing_textures: BTreeSet<u16>,
+    pub surface_backdrops: BTreeSet<u16>,
     pub ended: usize,
     pub budget_exhausted: usize,
     pub waiting: usize,
@@ -341,12 +371,16 @@ pub struct RuntimeDiagnostics {
     pub select_focus: usize,
     pub select_state_count: usize,
     pub audio_started: bool,
+    pub pcm_blocks: u64,
+    pub non_silent_blocks: u64,
     pub render: Option<RenderStats>,
     pub title_items: usize,
     pub ui: Option<UiDiagnostics>,
     pub title_animation_frames: u64,
     pub title_movie_frames: u64,
     pub title_movie_unsupported: usize,
+    pub animated_layer_frames: u64,
+    pub animated_layer_failures: u64,
     pub title_audio_source: Option<&'static str>,
     pub title_menu_action: Option<String>,
     pub title_menu_actions: BTreeMap<String, usize>,
@@ -569,22 +603,37 @@ impl Clock for SharedClock {
     }
 }
 
-/// Texture source that resolves scene words through the resource index and
-/// falls back to the active script movie's image surface (65000/65001).
+/// A surface can also occur before a movie, after EOF or as a standalone
+/// matte. Only use the profile's static backdrop when no texture is active.
 struct SceneTextures<'a> {
-    resources: &'a Mutex<ResourceIndex>,
+    resources: &'a ResourceIndex,
+    animated: &'a crate::scene::animated::AnimatedLayers,
     movie: &'a crate::scene::movie::MovieStage,
+    backdrops: Option<&'a BTreeMap<u16, u16>>,
+    missing: std::cell::RefCell<&'a mut BTreeSet<u16>>,
+    used_backdrops: std::cell::RefCell<&'a mut BTreeSet<u16>>,
 }
 
 impl TextureSource for SceneTextures<'_> {
     fn resolve(&self, image: u16) -> Option<Arc<Image>> {
-        let index = self
-            .resources
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        index
-            .image_by_id(image)
+        let resolved = self.resources.image_by_id(image)
+            .or_else(|| self.animated.resolve(image))
             .or_else(|| self.movie.resolve(image))
+            .or_else(|| {
+                let pixels = self.resources.image_by_id(*self.backdrops?.get(&image)?)?;
+                self.used_backdrops.borrow_mut().insert(image);
+                Some(pixels)
+            });
+        if resolved.is_none() && self.resources.animated_header(image).is_none()
+            && !self.movie.player().is_some_and(|p|p.target_image()==Some(image))
+        {
+            self.missing.borrow_mut().insert(image);
+        }
+        resolved
+    }
+
+    fn display_extent(&self, image: u16) -> Option<[u32; 2]> {
+        self.animated.display_extent(image)
     }
 }
 
@@ -627,7 +676,7 @@ pub fn boot_script(root: &Path) -> Option<BootScript> {
 struct Published {
     generation: u64,
     timestamp_ns: u64,
-    pixels: Arc<Vec<u8>>,
+    image: Arc<Image>,
 }
 
 /// Largest 60 Hz tick whose `frame_micros` does not exceed `now_micros`.
@@ -650,6 +699,8 @@ enum PendingWait {
 /// Topmost input-consuming overlay, in draw order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OverlaySurface {
+    Records,
+    Question,
     Language,
     Manual,
     SystemMenu,
@@ -702,7 +753,7 @@ fn system_menu_pointer_target(
 
 /// One message line currently shown in the window.
 struct MessageView {
-    key: (u32, usize),
+    key: ReadKey,
     was_seen: bool,
     seen_marked: bool,
     speaker: Option<String>,
@@ -719,6 +770,7 @@ struct MessageView {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ManualRuntime {
     page: usize,
+    hover: Option<usize>,
     moves: usize,
     closes: usize,
 }
@@ -738,7 +790,11 @@ enum AudioIntent {
     Se {
         channel: Option<u8>,
         word: u32,
+        looping: bool,
+        gain: u16,
+        frames: u64,
     },
+    FadeSe { channel: u8, frames: u64 },
     Voice { voice_id: u16 },
     VoiceStop,
     SeStop(SeStop),
@@ -754,7 +810,7 @@ fn bgm_fade_frames(duration: Option<u16>) -> u64 {
 
 fn bgm_audio_intent(bgm: &Bgm) -> Option<AudioIntent> {
     let fade_frames = bgm_fade_frames(bgm.duration);
-    if bgm.is_control() {
+    if bgm.is_control() || (bgm.op0.is_none() && bgm.id.is_none()) {
         Some(AudioIntent::BgmStop { fade_frames })
     } else {
         bgm.id.map(|word| AudioIntent::Bgm {
@@ -766,13 +822,28 @@ fn bgm_audio_intent(bgm: &Bgm) -> Option<AudioIntent> {
 }
 
 fn se_audio_intent(se: &Se) -> Option<AudioIntent> {
-    let word = se.id?;
+    let word = se.id.unwrap_or_default();
     if word == 0 {
-        return None;
+        let Some(channel) = se.channel else {
+            return Some(AudioIntent::StopAllSe);
+        };
+        let duration = match se.tail.as_slice() {
+            [low, high, ..] => u16::from_le_bytes([*low, *high]),
+            _ => 0,
+        };
+        return Some(AudioIntent::FadeSe { channel, frames: ticks_to_frames(u64::from(duration)) });
     }
+    let (gain, duration) = match se.tail.as_slice() {
+        [_, lo, hi, _, t0, t1] =>
+            (u16::from_le_bytes([*lo, *hi]), u16::from_le_bytes([*t0, *t1])),
+        _ => (0x3c00, 0),
+    };
     Some(AudioIntent::Se {
         channel: se.channel,
         word,
+        looping: se.tail.first().is_some_and(|flags| flags & 2 != 0),
+        gain,
+        frames: ticks_to_frames(u64::from(duration)),
     })
 }
 
@@ -827,15 +898,41 @@ fn se_stop_channels(
     )
 }
 
+/// Match declared message addresses across instantiations, but never
+/// confuse a script instance id with a package slot or a byte offset with a tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ReadKey {
+    Declared(u16, u16),
+    Package(u32, usize),
+    Instance(u32, usize),
+}
+
+impl ReadKey {
+    fn of(event: &Event) -> Self {
+        match (u16::try_from(event.script_slot), event.flag_tag) {
+            (Ok(slot), Some(tag)) if slot != 0 && tag < 0x4000 => Self::Declared(slot, tag),
+            _ if event.script_slot != 0 => Self::Package(event.script_slot, event.pos),
+            _ => Self::Instance(event.script, event.pos),
+        }
+    }
+}
+
 /// Reading modes, read history and skip-scope nesting.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ReadingRuntime {
     auto: bool,
     skip: bool,
+    held: u8,
+    jump: bool,
+    hidden_at: Option<u64>,
     skip_scope_depth: usize,
     auto_ready_at: Option<u64>,
     skip_ready_at: Option<u64>,
-    seen: BTreeSet<(u32, usize)>,
+    seen: BTreeSet<ReadKey>,
+    pending_read: BTreeSet<(u16, u16)>,
+    choices:BTreeSet<(u16,u16,u16)>,
+    read_override: Option<bool>,
+    all_read: bool,
     auto_advances: usize,
     skip_advances: usize,
     skip_blocked: usize,
@@ -888,6 +985,8 @@ impl WindowFade {
 
 /// One active choice menu with its asset-derived layout.
 struct SelectView {
+    tag:Option<(u16,u16)>,
+    original: crate::vm::message::Select,
     menu: SelectMenu,
     layout: SelectLayout,
     script: u32,
@@ -900,11 +999,12 @@ struct BacklogDrag {
     grab_offset: i32,
 }
 
-const MAX_BACKLOG_ENTRIES: usize = 4096;
+const MAX_BACKLOG_ENTRIES: usize = 500;
 
 /// Recorded message-log history and the backlog view state.
 #[derive(Clone, Debug, Default)]
 struct BacklogRuntime {
+    marks: VecDeque<history::Mark>,
     entries: Vec<BacklogEntry>,
     scroll: usize,
     focus: Option<usize>,
@@ -936,6 +1036,7 @@ struct Interface {
     select_plan: SelectPlan,
     backlog_plan: BacklogPlan,
     backlog: BacklogRuntime,
+    subtitles: crate::ui::display::Subtitles,
     processed_events: usize,
     message: Option<MessageView>,
     window_visible: bool,
@@ -947,6 +1048,9 @@ struct Interface {
     forced_frame: Option<usize>,
     now_micros: u64,
     select: Option<SelectView>,
+    // Only for the matching reissued SELECT. The authored alternative ID
+    // survives hidden rows and a different text language.
+    restore_focus: Option<(u16, u16, usize)>,
     pending: PendingWait,
     reading: ReadingRuntime,
     voice: VoiceRuntime,
@@ -977,6 +1081,7 @@ impl Interface {
             select_plan,
             backlog_plan,
             backlog: BacklogRuntime::default(),
+            subtitles: Default::default(),
             processed_events: 0,
             message: None,
             window_visible: false,
@@ -988,6 +1093,7 @@ impl Interface {
             forced_frame: None,
             now_micros: 0,
             select: None,
+            restore_focus: None,
             pending: PendingWait::None,
             reading: ReadingRuntime::default(),
             voice: VoiceRuntime::default(),
@@ -1014,6 +1120,7 @@ impl Interface {
         self.forced_frame = None;
         self.now_micros = 0;
         self.select = None;
+        self.restore_focus = None;
         self.pending = PendingWait::None;
         self.reading = ReadingRuntime::default();
         self.voice = VoiceRuntime::default();
@@ -1022,6 +1129,7 @@ impl Interface {
         self.hud_requests.clear();
         self.hud_blocked = 0;
         self.backlog = BacklogRuntime::default();
+        self.subtitles=Default::default();
         self.audio_queue.clear();
         self.selector_gate = SelectorDispatchGate::default();
     }
@@ -1111,11 +1219,11 @@ impl Interface {
     }
 
     fn confirm_or_pointer(&self, input: &QueuedInput) -> bool {
-        let confirm = is_confirm_input(input);
+        let confirm = is_confirm_input(input) || is_key(input, "ArrowRight");
         let click = input.kind == abi::INPUT_POINTER_BUTTON
             && input.button == abi::BUTTON_PRIMARY
             && self.base_pointer(input).is_some();
-        let wheel = input.kind == abi::INPUT_WHEEL && input.y > 0.0;
+        let wheel = input.kind == abi::INPUT_WHEEL && input.y < 0.0;
         confirm || click || wheel
     }
 
@@ -1135,10 +1243,10 @@ impl Interface {
             return true;
         }
         if !view.feed.finished() {
-            view.feed.finish();
+            view.feed.reveal_span();
             self.reading.auto_ready_at = None;
             self.reading.skip_ready_at = None;
-            self.mark_seen();
+            if view.feed.finished() { self.mark_seen(); }
             return true;
         }
         false
@@ -1169,7 +1277,7 @@ impl Interface {
         };
         let default_state = State::default();
         let state = state.unwrap_or(&default_state);
-        let substituted = substitute_variables(&raw, state);
+        let substituted = substitute_variables(&raw, state, language);
         let resolved = crate::text::markup::expand_conditions(&substituted, state);
         let document = layout::parse(&resolved);
         let speaker_width = document
@@ -1180,18 +1288,12 @@ impl Interface {
         let window_layout = self
             .message_window
             .layout(&self.config, speaker_width, self.forced_frame);
-        let wrapped = layout::wrap_with_ruby_at(
-            &document,
-            font.metrics(),
-            window_layout.text_width,
-            font.size(),
-            font.ruby_size(),
-        );
+        let wrapped = font.wrap(&document, window_layout.text_width);
         let was_finished = self
             .message
             .as_ref()
             .is_some_and(|view| view.feed.finished());
-        let mut feed = TextFeed::new(&wrapped, self.config.text.reveal_micros);
+        let mut feed = TextFeed::new(&wrapped, self.config.text_delay());
         if was_finished {
             feed.finish();
         } else {
@@ -1235,12 +1337,6 @@ impl Interface {
         )
     }
 
-    fn prepare_backlog_document(&self, raw: &str, state: &State) -> layout::Document {
-        let substituted = substitute_variables(raw, state);
-        let resolved = crate::text::markup::expand_conditions(&substituted, state);
-        layout::parse(&resolved)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn push_backlog_entry(
         &mut self,
@@ -1256,6 +1352,7 @@ impl Interface {
         let speaker = speaker.filter(|name| !name.trim().is_empty());
         if self.backlog.entries.len() >= MAX_BACKLOG_ENTRIES {
             self.backlog.entries.remove(0);
+            self.backlog.evict_mark();
             self.backlog.focus = self.backlog.focus.and_then(|index| index.checked_sub(1));
             self.backlog.pending_log = self
                 .backlog
@@ -1291,13 +1388,7 @@ impl Interface {
         log_header: Option<u16>,
     ) -> Option<usize> {
         let wrapped = if let Some(font) = &self.font {
-            layout::wrap_with_ruby_at(
-                document,
-                font.metrics(),
-                self.backlog_plan.wrap_width(&self.config),
-                font.size(),
-                font.ruby_size(),
-            )
+            font.wrap(document, self.backlog_plan.wrap_width(&self.config))
         } else {
             Layout {
                 line_height: 1,
@@ -1331,12 +1422,14 @@ impl Interface {
         if raw.trim().is_empty() {
             return None;
         }
-        let document = self.prepare_backlog_document(raw, state);
+        let expanded = substitute_variables(raw, state, &self.config.language);
+        let resolved = crate::text::markup::expand_conditions(&expanded, state);
+        let document = layout::parse(&resolved);
         let speaker = document.speaker.clone();
         self.append_backlog(
             kind,
             speaker,
-            raw.to_string(),
+            resolved,
             &document,
             voice_id,
             script,
@@ -1375,20 +1468,23 @@ impl Interface {
         self.backlog.open = false;
         self.backlog.drag = None;
         if let Some(opened) = self.backlog.opened_at.take() {
-            let delta = now_micros.saturating_sub(opened);
-            if delta > 0 {
-                if let Some(view) = self.message.as_mut() {
-                    view.feed.delay(delta);
-                }
-                if let Some(fade) = self.fade.as_mut() {
-                    fade.start_micros = fade.start_micros.saturating_add(delta);
-                }
-                if let Some(ready) = self.reading.auto_ready_at.as_mut() {
-                    *ready = ready.saturating_add(delta);
-                }
-                if let Some(ready) = self.reading.skip_ready_at.as_mut() {
-                    *ready = ready.saturating_add(delta);
-                }
+            self.delay_reading(now_micros.saturating_sub(opened));
+        }
+    }
+
+    fn delay_reading(&mut self, delta: u64) {
+        if delta > 0 {
+            if let Some(view) = self.message.as_mut() {
+                view.feed.delay(delta);
+            }
+            if let Some(fade) = self.fade.as_mut() {
+                fade.start_micros = fade.start_micros.saturating_add(delta);
+            }
+            if let Some(ready) = self.reading.auto_ready_at.as_mut() {
+                *ready = ready.saturating_add(delta);
+            }
+            if let Some(ready) = self.reading.skip_ready_at.as_mut() {
+                *ready = ready.saturating_add(delta);
             }
         }
     }
@@ -1407,25 +1503,56 @@ impl Interface {
     }
 
     fn hud_visible(&self) -> bool {
-        self.window_visible
-            && self.pending != PendingWait::Select
+        let active=if self.pending==PendingWait::Select {
+            self.select_plan.keep_shortcuts()
+        }else{self.window_visible};
+        active && self.config.options.shortcut_menu!="hide"
             && self.hud.has_surface()
-            && (self.config.options.jump_forward != "disable"
+            && (self.hud.has_buttons()
+                || self.config.options.jump_forward != "disable"
                 || self.config.options.jump_backward != "disable")
     }
 
     fn refresh_select_layout(&mut self) {
         if let Some(view) = self.select.as_mut() {
             view.layout = self.select_plan.layout(&self.config, &view.menu);
+            if let Some((slot,tag))=view.tag
+                && let Some(color)=self.select_plan.read_color(&self.config,true)
+            {
+                for (item,layout) in view.menu.items.iter().zip(view.layout.items.iter_mut()) {
+                    if self.reading.all_read || u16::try_from(item.choice).ok()
+                        .is_some_and(|choice|self.reading.choices.contains(&(slot,tag,choice)))
+                    { layout.text_color=color; }
+                }
+            }
             self.select_plan.apply_rects(&view.layout, &mut view.menu);
         }
+    }
+
+    fn reload_choice_text(&mut self, state: &State) {
+        let (Some(view), Some(font)) = (self.select.as_mut(), self.font.as_ref()) else {
+            return;
+        };
+        let selected = view.menu.items.get(view.menu.focus).map(|item| item.choice);
+        let labels = select_slot_text(&view.original.texts, &self.config.language);
+        let mut menu = SelectMenu::localized(
+            &view.original, labels, state, font.metrics(),
+            self.select_plan.wrap_width(&self.config), font.ruby_size(),
+        );
+        menu.focus = menu.items.iter().position(|item| Some(item.choice) == selected).unwrap_or(0);
+        view.menu = menu;
     }
 
     fn mark_seen(&mut self) {
         let Some(key) = self.message.as_ref().map(|view| view.key) else {
             return;
         };
-        self.reading.seen.insert(key);
+        if self.reading.seen.insert(key)
+            && !self.reading.all_read
+            && let ReadKey::Declared(slot, tag) = key
+        {
+            self.reading.pending_read.insert((slot, tag));
+        }
         if let Some(view) = self.message.as_mut() {
             view.seen_marked = true;
         }
@@ -1461,6 +1588,12 @@ impl Interface {
                 self.voice.started = self.voice.started.saturating_add(1);
                 self.audio_queue.push(AudioIntent::Voice { voice_id });
             }
+        }
+    }
+
+    fn page_advanced(&mut self) {
+        if self.config.audio.stop_on_page && self.voice.active!=0 {
+            self.stop_voice();
         }
     }
 
@@ -1500,6 +1633,10 @@ impl Interface {
     }
 
     fn activate_hud(&mut self, action: HudAction, now_micros: u64) {
+        if self.pending==PendingWait::Select && action==HudAction::Voice {
+            self.hud_blocked=self.hud_blocked.saturating_add(1);
+            return;
+        }
         if let Some(trace) = self.trace.as_ref() {
             trace.emit(
                 "ui_action",
@@ -1569,15 +1706,36 @@ impl Interface {
 
     /// Take the events the VM appended since the last call and turn them into
     /// window, menu and suspension state.
-    fn consume(&mut self, vm: &mut Vm, now_micros: u64) {
+    fn consume(&mut self, vm: &mut Vm, now_micros: u64, resources:Option<&Mutex<ResourceIndex>>) {
         self.now_micros = now_micros;
+        if let Some(enabled) = vm.state_mut().read_override.take() {
+            self.reading.seen.clear();
+            self.reading.choices.clear();
+            self.reading.pending_read.clear();
+            self.reading.all_read=enabled;
+            self.reading.read_override=Some(enabled);
+        }
         let events: Vec<Event> = vm.events()[self.processed_events..].to_vec();
         self.processed_events = vm.events().len();
         for event in events {
             let (script, pos) = (event.script, event.pos);
             let key = (script, pos);
+            let read_key = ReadKey::of(&event);
+            let texts=match &event.kind {
+                EventKind::Message(line)=>Some(&line.texts),
+                EventKind::LogBegin(log)=>Some(&log.texts),
+                _=>None,
+            };
+            if let (Some(texts),Some(font),Some(resources))=(texts,self.font.as_mut(),resources) {
+                let raw=select_slot_text(texts,&self.config.language);
+                if raw.contains("$S") {
+                    let index=resources.lock().unwrap_or_else(|e|e.into_inner());
+                    font.prepare_inline(raw,&index,&self.config.language);
+                }
+            }
             match event.kind {
                 EventKind::Message(message) => {
+                    self.restore_focus = None;
                     let raw = select_message_text(&message, &self.config.language).to_string();
                     self.reading.auto_ready_at = None;
                     self.reading.skip_ready_at = None;
@@ -1595,7 +1753,7 @@ impl Interface {
                     self.fade = None;
                     self.show_elements();
                     if let Some(font) = &self.font {
-                        let substituted = substitute_variables(&raw, vm.state());
+                        let substituted = substitute_variables(&raw, vm.state(), &self.config.language);
                         let resolved =
                             crate::text::markup::expand_conditions(&substituted, vm.state());
                         let document = layout::parse(&resolved);
@@ -1609,29 +1767,17 @@ impl Interface {
                             speaker_width,
                             self.forced_frame,
                         );
-                        let wrapped = layout::wrap_with_ruby_at(
-                            &document,
-                            font.metrics(),
-                            window_layout.text_width,
-                            font.size(),
-                            font.ruby_size(),
-                        );
+                        let wrapped = font.wrap(&document, window_layout.text_width);
                         let mut feed =
-                            TextFeed::new(&wrapped, self.config.text.reveal_micros);
+                            TextFeed::new(&wrapped, self.config.text_delay());
                         feed.start(now_micros);
                         let voice_id = message.voice_id;
-                        let was_seen = self.reading.seen.contains(&key);
-                        let backlog_layout = layout::wrap_with_ruby_at(
-                            &document,
-                            font.metrics(),
-                            self.backlog_plan.wrap_width(&self.config),
-                            font.size(),
-                            font.ruby_size(),
-                        );
+                        let was_seen = self.reading.all_read || self.reading.seen.contains(&read_key);
+                        let backlog_layout = font.wrap(&document, self.backlog_plan.wrap_width(&self.config));
                         let backlog_speaker = document.speaker.clone();
-                        let backlog_text = raw.clone();
+                        let backlog_text = resolved;
                         self.message = Some(MessageView {
-                            key,
+                            key: read_key,
                             was_seen,
                             seen_marked: false,
                             speaker: document.speaker,
@@ -1737,43 +1883,42 @@ impl Interface {
                     self.reading.skip_ready_at = None;
                 }
                 EventKind::Select(select) => {
+                    self.reading.held = 0;
+                    self.reading.jump = false;
                     self.reading.auto = false;
                     self.reading.skip = false;
                     self.reading.auto_ready_at = None;
                     self.reading.skip_ready_at = None;
-                    if let Some(font) = &self.font {
+                    let labels = select_slot_text(&select.texts, &self.config.language);
+                    let mut menu = if let Some(font) = &self.font {
                         let width = self.select_plan.wrap_width(&self.config);
-                        let mut menu = SelectMenu::build_with_state(
+                        SelectMenu::localized(
                             &select,
+                            labels,
                             vm.state(),
                             font.metrics(),
                             width,
                             font.ruby_size(),
-                        );
-                        let layout = self.select_plan.layout(&self.config, &menu);
-                        self.select_plan.apply_rects(&layout, &mut menu);
-                        self.select = Some(SelectView {
-                            menu,
-                            layout,
-                            script: key.0,
-                            pos: key.1,
-                        });
-                        self.pending = PendingWait::Select;
+                        )
                     } else {
-                        // No metrics means no menu can be laid out; take the
-                        // first choice so the script cannot deadlock.
-                        vm.state_mut().set_int(select.variable, 0);
-                        self.record_backlog_raw(
-                            BacklogKind::Choice,
-                            "",
-                            0,
-                            key.0,
-                            key.1,
-                            None,
-                            vm.state(),
-                        );
-                        let _ = vm.acknowledge();
+                        SelectMenu::without_metrics(&select,labels,vm.state())
+                    };
+                    let tag = u16::try_from(event.script_slot).ok()
+                        .zip(event.flag_tag.filter(|n|n>>14==1));
+                    if let Some((slot, saved_tag, choice)) = self.restore_focus.take()
+                        && tag == Some((slot, saved_tag))
+                        && let Some(index) = menu.items.iter().position(|item| item.choice == choice)
+                    {
+                        menu.focus = index;
                     }
+                    let layout = self.select_plan.layout(&self.config, &menu);
+                    self.select_plan.apply_rects(&layout, &mut menu);
+                    self.select = Some(SelectView {
+                        tag,
+                        original: select, menu, layout, script: key.0, pos: key.1,
+                    });
+                    self.refresh_select_layout();
+                    self.pending = PendingWait::Select;
                 }
                 EventKind::LogBegin(log) => {
                     let raw = select_slot_text(&log.texts, &self.config.language).to_string();
@@ -1787,6 +1932,16 @@ impl Interface {
                         vm.state(),
                     );
                     self.backlog.pending_log = index;
+                    if let Some(line)=index.and_then(|i|self.backlog.entries.get(i))
+                        && self.subtitles.show(&line.text,self.font.as_ref(),self.config.screen.base_width)
+                    {
+                        // This text is drawn on the subtitle plane and retained
+                        // in the log. The regular message HUD must stay hidden.
+                        self.window_visible=false;
+                        self.message=None;
+                        self.fade=None;
+                        continue;
+                    }
                     if !raw.trim().is_empty() {
                         self.reading.auto_ready_at = None;
                         self.reading.skip_ready_at = None;
@@ -1795,7 +1950,7 @@ impl Interface {
                         self.fade = None;
                         self.show_elements();
                         if let Some(font) = &self.font {
-                            let substituted = substitute_variables(&raw, vm.state());
+                            let substituted = substitute_variables(&raw, vm.state(), &self.config.language);
                             let resolved = crate::text::markup::expand_conditions(
                                 &substituted,
                                 vm.state(),
@@ -1807,19 +1962,13 @@ impl Interface {
                                 0,
                                 forced_frame,
                             );
-                            let wrapped = layout::wrap_with_ruby_at(
-                                &document,
-                                font.metrics(),
-                                window_layout.text_width,
-                                font.size(),
-                                font.ruby_size(),
-                            );
+                            let wrapped = font.wrap(&document, window_layout.text_width);
                             let mut feed =
-                                TextFeed::new(&wrapped, self.config.text.reveal_micros);
+                                TextFeed::new(&wrapped, self.config.text_delay());
                             feed.start(now_micros);
-                            let was_seen = self.reading.seen.contains(&key);
+                            let was_seen = self.reading.all_read || self.reading.seen.contains(&read_key);
                             self.message = Some(MessageView {
-                                key,
+                                key: read_key,
                                 was_seen,
                                 seen_marked: false,
                                 speaker: document.speaker,
@@ -1847,10 +1996,7 @@ impl Interface {
                         entry.log_end_code = Some(log.code);
                     }
                     if vm.auto_skip_cleanup_before_log_end(key.0, key.1) {
-                        self.reading.auto = false;
-                        self.reading.skip = false;
-                        self.reading.auto_ready_at = None;
-                        self.reading.skip_ready_at = None;
+                        self.reading.stop_modes();
                     }
                 }
                 EventKind::Audio(command) => {
@@ -1912,7 +2058,7 @@ impl Interface {
     /// Advance the reveal clock, reading modes and any window fade.
     fn tick(&mut self, mut vm: Option<&mut Vm>, now_micros: u64) {
         self.now_micros = now_micros;
-        if self.backlog.open {
+        if self.backlog.open || self.reading.hidden_at.is_some() {
             return;
         }
         self.advance_elements(now_micros);
@@ -1935,6 +2081,14 @@ impl Interface {
             && !view.feed.finished()
         {
             view.feed.tick(now_micros);
+            if self.reading.auto && view.feed.paused() {
+                let deadline = self.reading.auto_ready_at.get_or_insert_with(||
+                    now_micros.saturating_add(self.config.reading.auto_wait_micros));
+                if now_micros>=*deadline {
+                    view.feed.resume(now_micros);
+                    self.reading.auto_ready_at=None;
+                }
+            }
         }
         let feed_finished = self
             .message
@@ -1948,13 +2102,14 @@ impl Interface {
                 .message
                 .as_ref()
                 .is_some_and(|view| view.was_seen);
-            let skip_eligible = was_seen
-                || self.config.reading.skip_unread
-                || self.reading.skip_scope_depth > 0;
+            let skip_eligible = was_seen || (!self.reading.jump && (
+                self.config.reading.skip_unread || self.reading.skip_scope_depth > 0));
             let mut acknowledge = false;
-            if self.reading.skip {
-                if !skip_eligible {
+            if self.reading.skipping() {
+                if !skip_eligible && !self.reading.force_skip() {
                     self.reading.skip = false;
+                    self.reading.held = 0;
+                    self.reading.jump = false;
                     self.reading.skip_blocked = self.reading.skip_blocked.saturating_add(1);
                     self.reading.skip_ready_at = None;
                 } else {
@@ -1971,7 +2126,7 @@ impl Interface {
                     if self.reading.skip_ready_at.is_none() {
                         self.reading.skip_ready_at = Some(
                             now_micros
-                                .saturating_add(self.config.reading.skip_interval_micros),
+                                .saturating_add(self.config.fast_delay(self.reading.force_skip())),
                         );
                     }
                     if self
@@ -1992,13 +2147,14 @@ impl Interface {
                 if finished {
                     if self.reading.auto_ready_at.is_none() {
                         self.reading.auto_ready_at = Some(
-                            now_micros.saturating_add(self.config.reading.auto_wait_micros),
+                            now_micros.saturating_add(self.config.reading.auto_delay(self.message.as_ref().map_or(0,|v|v.layout.characters))),
                         );
                     }
                     if self
                         .reading
                         .auto_ready_at
                         .is_some_and(|ready| now_micros >= ready)
+                        && self.voice.active == 0
                     {
                         acknowledge = true;
                         self.reading.auto_advances =
@@ -2007,6 +2163,7 @@ impl Interface {
                 }
             }
             if acknowledge {
+                self.page_advanced();
                 self.mark_seen();
                 self.reading.auto_ready_at = None;
                 self.reading.skip_ready_at = None;
@@ -2175,8 +2332,8 @@ impl Interface {
                     self.scroll_backlog_by(1);
                 }
             }
-            abi::INPUT_KEY => {
-                if is_key(input, "Escape") || is_key(input, "Backspace") {
+            abi::INPUT_KEY if input.pressed => {
+                if is_key(input, "Escape") || is_key(input, "Backspace") || is_key(input, "KeyX") || is_key(input, "KeyM") {
                     self.panel = None;
                     self.close_backlog(now_micros);
                 } else if is_key(input, "ArrowUp") || is_key(input, "KeyW") {
@@ -2213,11 +2370,20 @@ impl Interface {
             self.handle_backlog_input(input, now_micros);
             return;
         }
-        if !input.pressed || input.repeat {
+        if input.kind==abi::INPUT_POINTER_MOVE && self.pending==PendingWait::Select
+            && let Some((x,y))=self.base_pointer_u32(input)
+            && let Some(view)=self.select.as_mut()
+            && let Some(index)=view.menu.hit_test(x,y)
+            && view.menu.focus!=index
+        {
+            view.menu.focus=index;
+            self.refresh_select_layout();
             return;
         }
-        if self.window_visible
-            && self.pending != PendingWait::Select
+        if (!input.pressed && input.kind != abi::INPUT_WHEEL) || input.repeat {
+            return;
+        }
+        if self.hud_visible()
             && input.kind == abi::INPUT_POINTER_BUTTON
             && input.button == abi::BUTTON_PRIMARY
             && let Some((x, y)) = self.base_pointer(input)
@@ -2276,11 +2442,11 @@ impl Interface {
                 }
             }
             PendingWait::Message => {
-                let confirm = is_confirm_input(input);
+                let confirm = is_confirm_input(input) || is_key(input, "ArrowRight");
                 let click = input.kind == abi::INPUT_POINTER_BUTTON
                     && input.button == abi::BUTTON_PRIMARY
                     && self.base_pointer(input).is_some();
-                let wheel = input.kind == abi::INPUT_WHEEL && input.y > 0.0;
+                let wheel = input.kind == abi::INPUT_WHEEL && input.y < 0.0;
                 if !(confirm || click || wheel) {
                     return;
                 }
@@ -2292,13 +2458,14 @@ impl Interface {
                         return;
                     }
                     if !view.feed.finished() {
-                        view.feed.finish();
+                        view.feed.reveal_span();
                         self.reading.auto_ready_at = None;
                         self.reading.skip_ready_at = None;
-                        self.mark_seen();
+                        if view.feed.finished() { self.mark_seen(); }
                         return;
                     }
                 }
+                self.page_advanced();
                 self.mark_seen();
                 self.reading.auto_ready_at = None;
                 self.reading.skip_ready_at = None;
@@ -2320,6 +2487,7 @@ impl Interface {
                 } else if is_confirm_input(input) {
                     Some(SelectAction::Confirm)
                 } else if is_key(input, "Escape")
+                    || is_key(input, "KeyX")
                     || is_key(input, "Backspace")
                     || (input.kind == abi::INPUT_POINTER_BUTTON
                         && input.button == abi::BUTTON_SECONDARY)
@@ -2415,7 +2583,12 @@ impl Interface {
                         let chosen = view.menu.items.get(index).map(|item| item.text.clone());
                         let (script, pos) = (view.script, view.pos);
                         if let Some(vm) = vm.as_deref_mut() {
-                            let _ = view.menu.commit(vm.state_mut());
+                            if let Some(choice)=view.menu.commit(vm.state_mut())
+                                && let Some((slot,tag))=view.tag
+                                && let Ok(choice)=u16::try_from(choice)
+                            {
+                                self.reading.choices.insert((slot,tag,choice));
+                            }
                             let _ = vm.acknowledge();
                         }
                         self.select = None;
@@ -2444,7 +2617,9 @@ impl Interface {
 
     /// Paint the message window and choice menu over the rendered scene.
     fn render(&self, canvas: &mut canvas::Canvas) {
-        if self.window_visible {
+        if self.reading.hidden_at.is_some() {return;}
+        self.subtitles.draw(canvas,self.font.as_ref());
+        if self.window_visible && !(self.select.is_some() && self.select_plan.hide_dialogue()) {
             if let Some(view) = &self.message {
                 self.message_window
                     .draw_window(canvas, &view.window, self.window_alpha);
@@ -2468,7 +2643,8 @@ impl Interface {
                         view.window.text_y,
                         view.feed.revealed(),
                         self.window_alpha,
-                        view.window.text_color,
+                        (view.was_seen.then(||self.select_plan.read_color(&self.config,false)))
+                            .flatten().unwrap_or(view.window.text_color),
                         shadow,
                     );
                     if view.feed.finished() {
@@ -2479,7 +2655,7 @@ impl Interface {
                             self.now_micros.saturating_sub(view.shown_micros),
                         );
                     }
-                    if view.voice_id != 0 {
+                    if view.voice_id != 0 && !self.hud.buttons().iter().any(|b| b.action == HudAction::Voice) {
                         self.message_window.draw_voice_icon(
                             canvas,
                             &view.window,
@@ -2518,8 +2694,9 @@ impl Interface {
                 self.window_alpha,
                 self.now_micros,
                 HudButtonState {
+                    has_voice: self.select.is_none() && self.message.as_ref().is_some_and(|view| view.voice_id != 0),
                     auto: self.reading.auto,
-                    skip: self.reading.skip,
+                    skip: self.reading.skipping(),
                     panel: self.panel,
                 },
             );
@@ -2590,16 +2767,50 @@ fn is_key(input: &QueuedInput, name: &str) -> bool {
     input.kind == abi::INPUT_KEY && input.physical_key == name
 }
 
+fn modal_command(
+    config: &GlobalConfig, input: &QueuedInput, reference: [u16; 2],
+) -> Option<crate::ui::modal::Command> {
+    use crate::ui::modal::Command;
+    if !input_active(input) { return None; }
+    if input.kind == abi::INPUT_POINTER_BUTTON && input.button == abi::BUTTON_SECONDARY
+        && input.pressed && !input.repeat {
+        return Some(Command::Cancel);
+    }
+    if input.kind == abi::INPUT_WHEEL && input.y != 0. {
+        return Some(if input.y > 0. { Command::Up } else { Command::Down });
+    }
+    let click = input.kind == abi::INPUT_POINTER_BUTTON
+        && input.pressed && !input.repeat && input.button == abi::BUTTON_PRIMARY;
+    if click || input.kind == abi::INPUT_POINTER_MOVE {
+        let (x, y) = pointer_to_base(config, input)?;
+        if !x.is_finite() || !y.is_finite() {return None;}
+        return Some(Command::Point {
+            x: (x * f64::from(reference[0]) / f64::from(config.screen.base_width.max(1))).round() as i32,
+            y: (y * f64::from(reference[1]) / f64::from(config.screen.base_height.max(1))).round() as i32,
+            click,
+        });
+    }
+    if !input.pressed || input.kind != abi::INPUT_KEY {return None;}
+    match input.physical_key.as_str() {
+        "KeyW" | "ArrowUp" => Some(Command::Up),
+        "KeyS" | "ArrowDown" => Some(Command::Down),
+        "KeyA" | "ArrowLeft" => Some(Command::Left),
+        "KeyD" | "ArrowRight" => Some(Command::Right),
+        "Escape" | "Backspace" | "KeyX" if !input.repeat => Some(Command::Cancel),
+        _ if is_confirm_input(input) && !input.repeat => Some(Command::Confirm),
+        _ => None,
+    }
+}
+
 fn is_confirm_input(input: &QueuedInput) -> bool {
     matches!(
         input.physical_key.as_str(),
-        "Enter" | "NumpadEnter" | "Space" | "KeyZ" | "KeyX"
+        "Enter" | "NumpadEnter" | "Space"
     ) && input.kind == abi::INPUT_KEY
 }
 
-/// Replace `$(id)` tags with the current integer variable value before
-/// parsing, so the value is measured and revealed like ordinary text.
-fn substitute_variables(raw: &str, state: &State) -> String {
+/// Resolve declared strings and numeric variables before measuring the text.
+fn substitute_variables(raw: &str, state: &State, language: &str) -> String {
     let chars: Vec<char> = raw.chars().collect();
     let mut out = String::with_capacity(raw.len());
     let mut at = 0usize;
@@ -2617,7 +2828,11 @@ fn substitute_variables(raw: &str, state: &State) -> String {
                 && chars.get(cursor) == Some(&')')
                 && let Ok(id) = u16::try_from(id)
             {
-                out.push_str(&state.int(id).to_string());
+                if let Some(var) = state.string(id) {
+                    out.push_str(select_slot_text(var.variants(), language));
+                } else {
+                    out.push_str(&state.int(id).to_string());
+                }
                 at = cursor + 1;
                 continue;
             }
@@ -2781,6 +2996,7 @@ const TITLE_ATTRACT_IDLE_TICKS: u64 = 15_000;
 /// the last routed menu action.
 struct TitleState {
     selection: Option<usize>,
+    entry:Option<(u16,i32)>,
     entered_us: Option<u64>,
     snow: crate::ui::snow::SnowSystem,
     transition_in: bool,
@@ -2796,6 +3012,7 @@ impl TitleState {
     fn new(transition_in: bool, selection: Option<usize>) -> Self {
         Self {
             selection,
+            entry:None,
             entered_us: None,
             snow: crate::ui::snow::SnowSystem::new(),
             transition_in,
@@ -2982,6 +3199,9 @@ fn vm_audio_trace_fields(command: &VmAudioCommand, script: u32, pos: usize) -> V
 
 fn output_audio_trace_fields(command: &AudioCommand) -> Value {
     match command {
+        AudioCommand::Restore(saved) => json!({"command":"restore","snapshot":saved.is_some()}),
+        AudioCommand::Movie(_) => json!({"command":"movie_audio"}),
+        AudioCommand::FadeAllEffects {frames} => json!({"command":"fade_all_effects","frames":frames}),
         AudioCommand::PlayBgm {
             loop_point,
             fade_frames,
@@ -3002,6 +3222,13 @@ fn output_audio_trace_fields(command: &AudioCommand) -> Value {
         AudioCommand::PlaySeObject { channel, .. } => json!({
             "command": "play_se_object",
             "channel": channel,
+        }),
+        AudioCommand::Effect { channel, region, volume, frames, .. } => json!({
+            "command": "start_effect", "channel": channel, "looping": region.is_some(),
+            "volume": volume, "fade_frames": frames,
+        }),
+        AudioCommand::FadeEffect { channel, frames } => json!({
+            "command": "fade_effect", "channel": channel, "fade_frames": frames,
         }),
         AudioCommand::StopSe { channel } => json!({
             "command": "stop_se",
@@ -3061,11 +3288,21 @@ fn vm_step_fields(mut fields: Value, vm: Option<&Vm>) -> Value {
 }
 
 fn is_primary_click(input: &QueuedInput) -> bool {
-    input.kind == abi::INPUT_POINTER_BUTTON && input.button == abi::BUTTON_PRIMARY
+    input.pressed && !input.repeat && input.kind == abi::INPUT_POINTER_BUTTON
+        && input.button == abi::BUTTON_PRIMARY && input_active(input)
 }
 
 fn title_hit(title: &TitleScreen, x: f64, y: f64) -> Option<usize> {
     ui::title::hit_test(title, x, y)
+}
+
+struct PreparedLoad {
+    slot: u32,
+    state: SlotCoreState,
+    history: Option<history::Restored>,
+    stage: crate::ui::stage::Stage,
+    vm: Vm,
+    audio: Option<Box<crate::audio::mixer::AudioResume>>,
 }
 
 struct Pump {
@@ -3076,10 +3313,17 @@ struct Pump {
     task_registry: Option<TaskRegistry>,
     paused: bool,
     finished: bool,
-    inputs: VecDeque<QueuedInput>,
+    devices: controls::Devices,
+    rewind: history::Rewind,
+    pending_mark_audio: bool,
+    question: Option<question::Question>,
+    records:crate::ui::records::Viewer,
+    inputs: VecDeque<controls::Event>,
     input_ignored: usize,
     input_debounced: usize,
     scene: Scene,
+    animated: crate::scene::animated::AnimatedLayers,
+    presentation: crate::scene::presentation::Presentation,
     resources: Option<Arc<Mutex<ResourceIndex>>>,
     config: GlobalConfig,
     pending_boot: Option<BootScript>,
@@ -3114,6 +3358,12 @@ struct Pump {
     save_load: Option<SaveLoadState>,
     save_manager: Option<SaveDataManager>,
     prologue_dialog: Option<PrologueDialogState>,
+    scenario_map: Option<ScenarioMap>,
+    calendar: Option<crate::ui::calendar::Calendar>,
+    panel_task: Option<crate::ui::panel::Panel>,
+    panel_background: Option<crate::ui::panel::Panel>,
+    stage: crate::ui::stage::Stage,
+    stage_skip: bool,
     prologue_model: Option<Arc<PrologueDialogModel>>,
     date_card_model: Option<Arc<DateCardModel>>,
     startup_model: Option<crate::profile_model::StartupModel>,
@@ -3121,6 +3371,7 @@ struct Pump {
     save_trailer_override: Option<[u16; 8]>,
     autosave_indicator: AutosaveIndicator,
     save_ui_saved: usize,
+    progress_dirty: bool,
     save_ui_native_writes: usize,
     save_ui_loaded: usize,
     save_ui_deleted: usize,
@@ -3133,8 +3384,9 @@ struct Pump {
     save_ui_restored: usize,
     save_ui_last_slot: Option<u32>,
     save_ui_loaded_slot: Option<u32>,
-    pending_load: Option<SlotCoreState>,
-    pending_load_frames: Vec<VmScriptFrame>,
+    // The title transition owns a fully validated replacement. The running
+    // VM and UI never see a partially decoded stack or a rejected position.
+    pending_load: Option<Box<PreparedLoad>>,
     last_loaded_state: Option<SlotCoreState>,
     gallery_plan: GalleryPlan,
     gallery: Option<GalleryState>,
@@ -3174,7 +3426,6 @@ struct Pump {
     title_movie_requests: usize,
     boot_template: Option<BootScript>,
     native_config_targets: Vec<PathBuf>,
-    config_save_ticks: u32,
     native_slots: BTreeMap<u32, NativeSlotImport>,
     native_bodies: BTreeMap<u32, NativeBodyState>,
     native_slots_rejected: usize,
@@ -3188,6 +3439,8 @@ struct Pump {
     se_slots: [Option<u32>; AUDIO_SE_OBJECT_SLOTS],
     audio_config_applied: bool,
     published: Option<Published>,
+    // Last unobscured raster independent of subsequent host leases.
+    story_frame:Option<Arc<Image>>,
     next_tick: u64,
     generation: u64,
 }
@@ -3206,10 +3459,17 @@ impl Pump {
             task_registry: None,
             paused: false,
             finished: false,
+            devices: controls::Devices::default(),
+            rewind: history::Rewind::default(),
+            pending_mark_audio: false,
+            question: None,
+            records:Default::default(),
             inputs: VecDeque::new(),
             input_ignored: 0,
             input_debounced: 0,
             scene: Scene::new(),
+            animated: Default::default(),
+            presentation: Default::default(),
             resources: None,
             pending_boot: None,
             ui: None,
@@ -3252,6 +3512,12 @@ impl Pump {
             save_load: None,
             save_manager: None,
             prologue_dialog: None,
+            scenario_map: None,
+            calendar: None,
+            panel_task: None,
+            panel_background:None,
+            stage: Default::default(),
+            stage_skip: false,
             prologue_model: None,
             date_card_model: None,
             startup_model: None,
@@ -3259,6 +3525,7 @@ impl Pump {
             save_trailer_override: None,
             autosave_indicator: AutosaveIndicator::default(),
             save_ui_saved: 0,
+            progress_dirty: false,
             save_ui_native_writes: 0,
             save_ui_loaded: 0,
             save_ui_deleted: 0,
@@ -3272,7 +3539,6 @@ impl Pump {
             save_ui_last_slot: None,
             save_ui_loaded_slot: None,
             pending_load: None,
-            pending_load_frames: Vec::new(),
             last_loaded_state: None,
             gallery_plan: GalleryPlan::empty(),
             gallery: None,
@@ -3312,7 +3578,6 @@ impl Pump {
             title_movie_requests: 0,
             boot_template: None,
             native_config_targets: Vec::new(),
-            config_save_ticks: 0,
             native_slots: BTreeMap::new(),
             native_bodies: BTreeMap::new(),
             native_slots_rejected: 0,
@@ -3326,6 +3591,7 @@ impl Pump {
             se_slots: [None; AUDIO_SE_OBJECT_SLOTS],
             audio_config_applied: false,
             published: None,
+            story_frame:None,
             next_tick: 0,
             generation: 0,
         }
@@ -3380,8 +3646,12 @@ impl Pump {
             let index = resources
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let config =
+            let mut config =
                 config.unwrap_or_else(|| GlobalConfig::engine_defaults(engine, &index));
+            if let Some(root)=self.save_directory.as_deref()
+                && let Ok(Some(fields))=SystemDataStore::confirmed_preferences(root){
+                config.apply_preferences(&fields);
+            }
             let mut ui = UiPack::load_with_config(&index, &config, engine);
             let font = ui.take_body_font();
             let message_window = ui.message_window.clone();
@@ -3443,6 +3713,7 @@ impl Pump {
         self.save_ui_save_root_invalid = 0;
         self.autosave_indicator = AutosaveIndicator::default();
         self.save_ui_saved = 0;
+        self.progress_dirty = false;
         self.save_ui_native_writes = 0;
         self.save_ui_loaded = 0;
         self.save_ui_deleted = 0;
@@ -3456,7 +3727,6 @@ impl Pump {
         self.save_ui_last_slot = None;
         self.save_ui_loaded_slot = None;
         self.pending_load = None;
-        self.pending_load_frames.clear();
         self.last_loaded_state = None;
         self.gallery_plan = gallery_plan;
         self.gallery = None;
@@ -3506,6 +3776,8 @@ impl Pump {
         self.engine = engine.cloned();
         self.task_registry = None;
         self.vm = None;
+        self.animated = Default::default();
+        self.presentation = Default::default();
         self.script_done = false;
         self.outcomes = VmOutcomeCounts::default();
         self.render_stats = None;
@@ -3519,13 +3791,12 @@ impl Pump {
         self.title_unrouted = 0;
         self.title_pending_task = None;
         self.prologue_dialog = None;
-        let behavior = match BehaviorProfile::from_env() {
-            Ok(profile) => profile,
-            Err(error) => {
-                eprintln!("shinki-emu-luca: ignoring invalid behavior profile: {error}");
-                None
-            }
-        };
+        self.scenario_map = None;
+        self.calendar = None;
+        self.panel_task = None;
+        self.stage = Default::default();
+        self.stage_skip = false;
+        let behavior = engine.and_then(EngineProfile::behavior);
         self.date_card_model = behavior
             .as_ref()
             .and_then(|profile| profile.date_card_model.clone())
@@ -3534,7 +3805,7 @@ impl Pump {
             .as_ref()
             .and_then(|profile| profile.prologue_dialog_model.clone())
             .map(Arc::new);
-        self.startup_model = behavior.and_then(|profile| profile.startup_model);
+        self.startup_model = behavior.and_then(|profile| profile.startup_model.clone());
         self.date_eye = None;
         self.title_transition = None;
         self.interface = Interface::new(
@@ -3564,12 +3835,13 @@ impl Pump {
             .title
             .as_ref()
             .is_some_and(|title| title.logo.is_some());
-        let title_item_count = ui.title.as_ref().map_or(0, |title| title.items.len());
         let boot_order_fallback = ui.boot_logo.diagnostics.order_fallback;
         let boot_hold_from_code = ui.boot_logo.diagnostics.hold_from_code;
         let boot_hold_from_data = ui.boot_logo.diagnostics.hold_from_data;
         let boot_timing_fallback = ui.boot_logo.diagnostics.timing_fallback;
         self.ui = Some(ui);
+        self.refresh_title(false);
+        let title_item_count = self.ui.as_ref().and_then(|ui|ui.title.as_ref()).map_or(0,|t|t.items.len());
         if let Some(trace) = self.trace.as_ref() {
             trace.emit(
                 "ui_pack",
@@ -3632,40 +3904,60 @@ impl Pump {
         }
     }
 
-    /// Start the scenario-flow VM on this pump with the stored resources.
-    fn start_game(&mut self) {
-        let (Some(resources), Some(boot)) =
-            (self.resources.clone(), self.pending_boot.take())
-        else {
-            return;
-        };
-        self.task_registry = Some({
-            let index = resources
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.build_task_registry(&index)
-        });
+    fn new_vm(&self, resources: &Arc<Mutex<ResourceIndex>>) -> Result<Vm, LucaError> {
         let clock = SharedClock(Arc::clone(&self.clock));
-        let mut vm = Vm::with_clock(State::with_seed(VM_SEED), clock);
+        let tables = if let Some(current) = &self.vm {
+            Arc::clone(&current.state().tables)
+        } else {
+            let index = resources.lock().unwrap_or_else(|err| err.into_inner());
+            let mut tables = crate::vm::tables::ScriptTables::load(&index, &self.profile)?;
+            if let Some(profile) = self.engine.as_ref().and_then(EngineProfile::behavior) {
+                tables.scissor_first = profile.scissor_first;
+                tables.mask_source_group = profile.mask_source_group;
+                tables.motion_presets.clone_from(&profile.motion_presets);
+                for (package,&hz) in &profile.frame_packages {
+                    tables.strips.extend(index.animation_strips(package,hz));
+                }
+                if let Some(table)=&profile.motion_table {
+                    tables.motion_programs.clone_from(&table.bound);
+                }
+            }
+            if let Some(extension) = self.engine.as_ref()
+                .and_then(EngineProfile::behavior).and_then(|profile|profile.extension)
+            {
+                tables.bind_extension(extension, &index.entry_bytes("_varname")?)?;
+                if let Ok(encoded) = index.entry_bytes("_scr_label") {
+                    tables.read_labels(&encoded)?;
+                }
+                extension.read_labels(&mut tables,&index,&self.profile)?;
+            }
+            if let Some(model) = &self.startup_model
+                && !model.shared_banks.is_empty()
+            {
+                tables.add_shared_banks(&index.entry_bytes("_varnum")?, &model.shared_banks)?;
+                tables.completion_counter.clone_from(&model.completion_counter);
+                tables.live_skip = model.live_skip;
+            }
+            Arc::new(tables)
+        };
+        let mut state = State::with_seed(VM_SEED);
+        state.bind_tables(tables);
+        let mut vm = Vm::with_clock(state, clock);
         vm.set_host_blocking(true);
         vm.set_task_blocking(true);
         vm.set_profile(self.profile.clone());
         vm.set_trace_sink(self.trace.clone());
-        let loader_resources = Arc::clone(&resources);
+        let loader_resources = Arc::clone(resources);
         vm.set_loader(move |name: &str| {
             let index = loader_resources
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             index.script(name)
         });
-        let movie_resources = Arc::clone(&resources);
-        vm.set_movie_loader(move |name: &str| {
-            let index = movie_resources
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            index.movie(name)
-        });
-        let info_resources = Arc::clone(&resources);
+        if !self.config.skip_movies {
+            Self::bind_movie_loader(&mut vm, resources, self.config.language_tag());
+        }
+        let info_resources = Arc::clone(resources);
         vm.set_image_info(move |image: u16| {
             let index = info_resources
                 .lock()
@@ -3686,14 +3978,14 @@ impl Pump {
                 layers: Some(class.layers),
             }
         });
-        let slot_resources = Arc::clone(&resources);
+        let slot_resources = Arc::clone(resources);
         vm.set_script_slot_resolver(move |name: &str| {
             let index = slot_resources
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             index.script_slot(name)
         });
-        let meta_resources = Arc::clone(&resources);
+        let meta_resources = Arc::clone(resources);
         vm.set_script_metadata_resolver(move |slot| {
             let index = meta_resources
                 .lock()
@@ -3703,55 +3995,226 @@ impl Pump {
                 native_save::script_script_handle(&index, slot).unwrap_or(0),
             )
         });
-        let boot_slot = u32::try_from(boot.entry)
-            .ok()
-            .and_then(|entry| entry.checked_add(1))
-            .unwrap_or(0);
-        if let Some((var, value)) = self.startup_model.as_ref().and_then(|startup| {
-            startup
-                .save_present_flag_var
-                .map(|var| (var, startup.save_present_flag_value))
-        }) {
-            self.ensure_save_manager();
-            if !self.save_occupied().is_empty() {
-                vm.state_mut().set_int(var, value);
+        Ok(vm)
+    }
+
+    fn bind_movie_loader(vm:&mut Vm, resources:&Arc<Mutex<ResourceIndex>>, language:String) {
+        let movie_resources = Arc::clone(resources);
+        vm.set_movie_loader(move |name: &str| {
+            let index = movie_resources.lock().unwrap_or_else(|p| p.into_inner());
+            if !language.is_empty() && language != "ja" {
+                match index.movie(&format!("{name}_{language}")) {
+                    Err(LucaError::NotFound) => {}
+                    result => return result,
+                }
+            }
+            index.movie(name)
+        });
+    }
+
+    /// Merge only the profile's shared banks. In particular, selecting a
+    /// save slot or merely detecting one never marks any scene as complete.
+    fn collect_progress(&mut self) {
+        let Some(vm) = self.vm.as_ref() else { return };
+        let store = match self.save_manager.as_mut() {
+            Some(manager) => manager.store_mut(),
+            None => &mut self.voice_fallback_store,
+        };
+        if let Some(read) = self.interface.reading.read_override.take() {
+            store.replace_read_history(read);
+            self.progress_dirty=true;
+        }
+        let pending = &mut self.interface.reading.pending_read;
+        self.progress_dirty |=store.merge_choices(&self.interface.reading.choices);
+        self.progress_dirty |= store.merge_unlocks(vm.state());
+        if !pending.is_empty() {
+            store.merge_read_messages(pending);
+            self.progress_dirty = true;
+        }
+        for (id, value) in vm.state().ints() {
+            if vm.state().tables.shared(id) {
+                self.progress_dirty |= store.set_global(id, value);
             }
         }
-        vm.begin_at(boot_slot, &boot.name, boot.script);
-        if let Some(pending) = self.pending_load.take() {
-            let state = State::from_snapshot(pending.state.clone());
-            let scene = Scene::from_snapshot(pending.scene.clone());
-            let script_name = pending
-                .script_name
-                .clone()
-                .unwrap_or_else(|| boot.name.clone());
-            let frames = std::mem::take(&mut self.pending_load_frames);
-            match vm.restore_snapshot(
-                state,
-                scene.clone(),
-                Some(&script_name),
-                pending.script_position,
-            ) {
-                Ok(()) => {
-                    if let Err(error) = vm.restore_return_stack(&frames) {
-                        self.outcomes.errors = self.outcomes.errors.saturating_add(1);
-                        self.outcomes.last_error = Some(RuntimeFailure::classify(&error));
-                    } else {
-                        self.scene = scene;
-                    }
-                }
-                Err(error) => {
-                    self.outcomes.errors = self.outcomes.errors.saturating_add(1);
-                    self.outcomes.last_error =
-                        Some(RuntimeFailure::classify(&error));
-                }
+    }
+
+    fn persist_progress(&mut self) {
+        self.collect_progress();
+        if self.progress_dirty
+            && let Some(manager) = &self.save_manager
+            && manager.is_writable() && !manager.store_error
+        {
+            match manager.persist_store() {
+                Ok(_) => self.progress_dirty = false,
+                Err(_) => self.save_ui_errors = self.save_ui_errors.saturating_add(1),
+            }
+        }
+    }
+
+    fn activate_vm(&mut self, mut vm: Vm) {
+        self.story_frame=None;
+        self.question=None;
+        self.panel_background=None;
+        self.records=Default::default();
+        self.ensure_save_manager();
+        self.pending_mark_audio=false;
+        self.interface.reset();
+        let store = self.save_manager.as_mut()
+            .map_or(&mut self.voice_fallback_store, |manager| manager.store_mut());
+        if let Some(id)=self.engine.as_ref().and_then(EngineProfile::behavior)
+            .filter(|p|p.compatibility_root.is_some()).and_then(|p|p.exe_sha256.as_deref())
+        {
+            store.select_read_edition(id);
+        }
+        for (&id, &value) in &store.progress().globals {
+            if vm.state().tables.shared(id) {
+                vm.state_mut().set_int(id, value);
+            }
+        }
+        for &word in &store.progress().gallery_unlocked {
+            if let Ok(id) = u16::try_from(word) { vm.state_mut().set_cg_flag(id); }
+        }
+        for &word in &store.progress().music_unlocked { vm.state_mut().set_bgm_flag(word); }
+        for &word in &store.progress().gallery_locked { vm.state_mut().clear_cg_flag(word); }
+        for &word in &store.progress().music_locked { vm.state_mut().clear_bgm_flag(word); }
+        self.interface.reading.all_read=store.progress().all_messages_read;
+        self.interface.reading.choices.extend(store.progress().selected_choices.iter().copied()
+            .filter(|&(slot,tag,_)| tag>>14==1 && vm.state().tables.contains_tag(slot,tag)));
+        vm.state_mut().trophies.extend(store.progress().trophies.iter().copied());
+        for &(slot, tag) in &store.progress().read_messages {
+            if tag < 0x4000 && vm.state().tables.contains_tag(slot, tag) {
+                self.interface.reading.seen.insert(ReadKey::Declared(slot, tag));
             }
         }
         self.vm = Some(vm);
         self.script_done = false;
         self.outcomes = VmOutcomeCounts::default();
         self.render_stats = None;
-        self.interface.reset();
+        self.animated = Default::default();
+        self.presentation = Default::default();
+        self.date_eye = None;
+        self.prologue_dialog = None;
+        self.scenario_map = None;
+        self.calendar = None;
+        self.panel_task = None;
+        self.stage = Default::default();
+        self.stage_skip = false;
+        if let Some(registry) = &mut self.task_registry {
+            registry.reset();
+        }
+    }
+
+    fn stage_snapshot(&self,now:u64)->Option<crate::ui::stage::StageSnapshot>{
+        self.stage.snapshot(now,self.animated.positions(now),self.interface.subtitles.snapshot())
+    }
+
+    fn prepare_stage(&self,vm:&Vm,saved:Option<&crate::ui::stage::StageSnapshot>)->Result<crate::ui::stage::Stage,LucaError>{
+        let Some(stamp)=saved else{return Ok(Default::default());};
+        let index=self.resources.as_ref().ok_or(LucaError::NotFound)?
+            .lock().unwrap_or_else(|err|err.into_inner());
+        crate::ui::stage::Stage::restore(stamp,&index,self.engine.as_ref().and_then(EngineProfile::behavior),
+            vm.state(),&self.config.language,|text|substitute_variables(text,vm.state(),&self.config.language))
+    }
+
+    fn install_stage(&mut self, mut stage:crate::ui::stage::Stage,saved:Option<&crate::ui::stage::StageSnapshot>){
+        stage.rebase(self.clock.now_micros());
+        self.stage=stage;
+        if let Some(stamp)=saved {
+            self.animated=crate::scene::animated::AnimatedLayers::resume(stamp.textures.clone());
+            self.interface.subtitles.restore(stamp.subtitle.clone(),self.interface.font.as_ref(),self.config.screen.base_width);
+        }
+    }
+
+    fn commit_load(&mut self, mut load: PreparedLoad) -> bool {
+        // The history companion deliberately omits the current line. Load
+        // it into the staged VM now so the first input after title-to-game
+        // can open history or focus a choice without seeing a partial scene.
+        let now = self.clock.now_micros();
+        load.vm.scene_mut().resume_at(now);
+        let prompt = if load.vm.at_prompt(false) || load.vm.at_prompt(true) {
+            match load.vm.step(1) {
+                Ok(step @ (StepOutcome::Message | StepOutcome::Select)) => Some(step),
+                _ => {
+                    self.reject_save_load();
+                    return false;
+                }
+            }
+        } else { None };
+        if self.audio.is_started() || load.audio.is_some() {
+            self.ensure_audio_config();
+            if self.audio.send(AudioCommand::Restore(load.audio.take())).is_err() {
+                self.reject_save_load();
+                return false;
+            }
+        }
+        self.collect_progress();
+        self.se_slots = load.state.audio.as_ref()
+            .map_or([None; AUDIO_SE_OBJECT_SLOTS], |audio|audio.channel_words());
+        self.scene = load.vm.scene().clone();
+        let seen = std::mem::take(&mut self.interface.reading.seen);
+        self.cancel_controls();
+        self.activate_vm(load.vm);
+        self.install_stage(load.stage,load.state.stage.as_ref());
+        if let Some(history) = load.history {
+            history.apply(&mut self.interface, self.resources.as_deref());
+        }
+        self.interface.reading.seen.extend(seen.into_iter().filter(|key| matches!(key, ReadKey::Package(..))));
+        if let Some(step) = prompt {
+            self.outcomes.record(step);
+            if let Some(vm) = self.vm.as_mut() {
+                self.interface.consume(vm, now, self.resources.as_deref());
+            }
+            self.remember_prompt();
+        }
+        self.last_loaded_state = Some(load.state);
+        self.save_ui_loaded = self.save_ui_loaded.saturating_add(1);
+        self.save_ui_loaded_slot = Some(load.slot);
+        self.save_ui_last_slot = Some(load.slot);
+        self.save_ui_restored = self.save_ui_restored.saturating_add(1);
+        true
+    }
+
+    /// Start the scenario-flow VM on this pump with the stored resources.
+    fn start_game(&mut self) {
+        self.start_game_at(None)
+    }
+
+    fn start_game_at(&mut self,entry:Option<(u16,i32)>) {
+        let (Some(resources), Some(boot)) =
+            (self.resources.clone(), self.pending_boot.take())
+        else {
+            return;
+        };
+        self.task_registry = Some({
+            let index = resources
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.build_task_registry(&index)
+        });
+        if let Some(load) = self.pending_load.take() {
+            if !self.commit_load(*load) {
+                self.pending_boot=Some(boot);
+                self.return_to_title();
+            }
+            return;
+        }
+        let mut vm = match self.new_vm(&resources) {
+            Ok(vm) => vm,
+            Err(error) => {
+                self.outcomes.errors += 1;
+                self.outcomes.last_error = Some(RuntimeFailure::classify(&error));
+                self.pending_boot = Some(boot);
+                self.script_done = true;
+                return;
+            }
+        };
+        let boot_slot = u32::try_from(boot.entry)
+            .ok()
+            .and_then(|entry| entry.checked_add(1))
+            .unwrap_or(0);
+        vm.begin_at(boot_slot, &boot.name, boot.script);
+        if let Some((variable,value))=entry { vm.state_mut().set_int(variable,value); }
+        self.activate_vm(vm);
     }
 
     /// Build the host task dispatcher from the package `_task` table and the
@@ -3820,6 +4283,158 @@ impl Pump {
                 .as_ref()
                 .and_then(|registry| registry.table().name(request.id))
                 .map(str::to_owned);
+            if let Some(model)=self.engine.as_ref().and_then(EngineProfile::behavior)
+                .and_then(|p|p.records.as_ref()).filter(|r|Some(r.task.as_str())==task_name.as_deref())
+                && let Some(vm)=self.vm.as_mut()
+                && self.records.notify(model,vm.state_mut(),&request.payload(),self.clock.now_micros())
+            {
+                if let Err(error)=vm.finish_pending_task(None) {
+                    self.outcomes.errors+=1;
+                    self.outcomes.last_error=Some(RuntimeFailure::classify(&error));
+                }
+                return;
+            }
+            if let Some(display)=self.engine.as_ref().and_then(EngineProfile::behavior)
+                .and_then(|p|p.display_tasks.get(task_name.as_deref()?))
+                && let Some(vm)=self.vm.as_mut()
+                && self.interface.subtitles.dispatch(display,&request.payload(),vm)
+            {
+                if let Err(error)=vm.finish_pending_task(None) {
+                    self.outcomes.errors+=1;
+                    self.outcomes.last_error=Some(RuntimeFailure::classify(&error));
+                }
+                return;
+            }
+            if let Some(program) = self.engine.as_ref().and_then(EngineProfile::behavior)
+                .and_then(|p|p.presentations.get(task_name.as_deref()?))
+                && let (Some(vm),Some(resources)) = (self.vm.as_mut(),self.resources.as_ref())
+            {
+                let now = self.clock.now_micros();
+                let handled = if self.stage.blocking() {
+                    if !self.stage.release(now, std::mem::take(&mut self.stage_skip)) {
+                        return;
+                    }
+                    true
+                } else {
+                    let index = resources.lock().unwrap_or_else(|p|p.into_inner());
+                    let state = vm.state();
+                    let language=&self.config.language;
+                    let context=crate::ui::stage::Context {
+                        tracks:self.engine.as_ref().and_then(EngineProfile::behavior)
+                            .and_then(|p|p.task_tracks.get(task_name.as_deref()?)),
+                        index: &index, language, now, names: &state.tables.titles,
+                    };
+                    match self.stage.start(program, &request, context,
+                        |text|substitute_variables(text, state, language))
+                    {
+                        Ok(value) => value,
+                        Err(error) => {
+                            self.outcomes.errors += 1;
+                            self.outcomes.last_error = Some(RuntimeFailure::classify(&error));
+                            false
+                        }
+                    }
+                };
+                if handled {
+                    if !self.stage.blocking()
+                        && let Err(error) = vm.finish_pending_task(None)
+                    {
+                        self.outcomes.errors += 1;
+                        self.outcomes.last_error = Some(RuntimeFailure::classify(&error));
+                    }
+                    return;
+                }
+            }
+            if let (Some(name), Some(vm)) = (task_name.as_deref(), self.vm.as_mut())
+                && let Some(extension) = vm.state().tables.extension
+                && extension.notify(vm.state_mut(), name, &request.payload())
+            {
+                if let Err(error) = vm.finish_pending_task(None) {
+                    self.outcomes.errors += 1;
+                    self.outcomes.last_error = Some(RuntimeFailure::classify(&error));
+                }
+                return;
+            }
+            if let (Some(profile), Some(name), Some(vm)) = (
+                self.engine.as_ref().and_then(EngineProfile::behavior),
+                task_name.as_deref(), self.vm.as_mut(),
+            ) {
+                if self.panel_task.is_none() {
+                    match crate::ui::panel::Panel::open(profile, name, &request, vm.state()) {
+                        Ok(mut panel) => {
+                            if let (Some(next),Some(last))=(panel.as_mut(),self.panel_background.as_ref()) {
+                                next.resume(last);
+                            }
+                            self.panel_task = panel;
+                        }
+                        Err(error) => {
+                            self.outcomes.errors += 1;
+                            self.outcomes.last_error = Some(RuntimeFailure::classify(&error));
+                            self.script_done = true;
+                            return;
+                        }
+                    }
+                }
+                if let Some(panel) = self.panel_task.as_ref() {
+                    self.interface.reading.skip = false;
+                    if let Some(result) = panel.finish(vm.state_mut()) {
+                        let completed=if panel.dismiss() {vm.dismiss_task()} else {vm.finish_pending_task(result)};
+                        self.panel_background=self.panel_task.take().filter(|panel|panel.retain());
+                        if let Err(error) = completed {
+                            self.outcomes.errors += 1;
+                            self.outcomes.last_error = Some(RuntimeFailure::classify(&error));
+                            self.script_done = true;
+                        }
+                    }
+                    return;
+                }
+            }
+            if let Some(model) = self.engine.as_ref().and_then(EngineProfile::behavior)
+                .and_then(|profile| profile.calendars.get(task_name.as_deref()?))
+                && let Some(resources) = self.resources.as_ref()
+            {
+                let index = resources.lock().unwrap_or_else(|e| e.into_inner());
+                match crate::ui::calendar::Calendar::new(
+                    &index, model, &request.payload(), self.clock.now_micros(),
+                ) {
+                    Ok(card) => self.calendar = Some(card),
+                    Err(error) => {
+                        self.outcomes.errors += 1;
+                        self.outcomes.last_error = Some(RuntimeFailure::classify(&error));
+                    }
+                }
+                if let Some(vm) = self.vm.as_mut() {
+                    let _ = vm.finish_pending_task(None);
+                }
+                return;
+            }
+            if let Some(model) = self.engine.as_ref()
+                .and_then(EngineProfile::behavior)
+                .and_then(|profile| profile.scenario_map.as_ref())
+                .filter(|model| task_name.as_deref() == Some(model.task.as_str()))
+            {
+                let result = if let Some(map) = &self.scenario_map {
+                    let Some(value) = map.confirmed else { return };
+                    self.scenario_map = None;
+                    self.vm.as_mut().expect("pending task has a VM").finish_pending_task(Some(value))
+                } else {
+                    self.open_scenario_map(model, &request).map(|map| {
+                        if let Some(trace) = &self.trace {
+                            trace.emit("map_open", None, None, json!({
+                                "task":request.id, "targets":map.targets()
+                            }));
+                        }
+                        self.interface.reading.skip = false;
+                        self.scenario_map = Some(map);
+                    })
+                };
+                if let Err(error) = result {
+                    self.outcomes.errors += 1;
+                    self.outcomes.last_error = Some(RuntimeFailure::classify(&error));
+                    self.script_done = true;
+                }
+                return;
+            }
             if task_name
                 .as_deref()
                 .is_some_and(|name| name.eq_ignore_ascii_case("DateEyeCatch"))
@@ -3842,10 +4457,15 @@ impl Pump {
             let is_prologue = task_name
                 .as_deref()
                 .is_some_and(|name| name.eq_ignore_ascii_case("PrologueDialog"));
-            if is_prologue {
+            let prompt = self.engine.as_ref().and_then(EngineProfile::behavior)
+                .and_then(|p| p.prompts.get(task_name.as_deref()?));
+            if prompt.is_some() || (is_prologue && self.prologue_model.is_some()) {
+                let output = prompt.and_then(|p| p.style.output).or_else(|| {
+                    if is_prologue { self.startup_model.as_ref()?.prologue_result_var } else { None }
+                });
                 if self.prologue_dialog.is_none() {
                     self.prologue_dialog = Some(PrologueDialogState::new(
-                        self.prologue_model.clone(),
+                        prompt.map(|m| Arc::new(m.clone())).or_else(|| self.prologue_model.clone()),
                     ));
                 }
                 if let Some(result) = self
@@ -3855,13 +4475,9 @@ impl Pump {
                 {
                     self.prologue_dialog = None;
                     if let Some(vm) = self.vm.as_mut() {
-                        // The profile maps the prompt result variable; the
-                        // script branches on the returned result afterwards.
-                        if let Some(var) = self
-                            .startup_model
-                            .as_ref()
-                            .and_then(|startup| startup.prologue_result_var)
-                        {
+                        // Some dialogs declare their destination in the task
+                        // record. Others use a profile-selected script global.
+                        if let Some(var) = output {
                             vm.state_mut().set_int(var, result);
                         }
                         if let Err(error) = vm.finish_pending_task(Some(result)) {
@@ -3886,47 +4502,102 @@ impl Pump {
             return;
         }
         let Some(registry) = task_registry.as_mut() else {
-            let _ = vm.finish_pending_task(Some(0));
+            vm.mark_missing_task(None);
+            let _ = vm.finish_pending_task(None);
             return;
         };
         if let Err(error) = registry.poll_vm(vm) {
             outcomes.errors += 1;
             outcomes.last_error = Some(RuntimeFailure::classify(&error));
             outcomes.last_error_opcode = vm.trace().last().map(|step| step.opcode);
-            let _ = vm.finish_pending_task(Some(0));
+            let _ = vm.finish_pending_task(None);
+        }
+    }
+
+    fn open_scenario_map(
+        &self,
+        model: &crate::profile_model::MapModel,
+        request: &crate::task::TaskRequest,
+    ) -> Result<ScenarioMap, LucaError> {
+        let vm = self.vm.as_ref().ok_or(LucaError::NotFound)?;
+        let (fields, rest) = request.arguments.split_at_checked(14)
+            .ok_or_else(|| LucaError::Invalid("map task header is truncated".into()))?;
+        let menu = u16::from_le_bytes([fields[2], fields[3]]);
+        let (label, tail) = crate::vm::exec::decode_signed_label(rest)?;
+        if !matches!(tail, [] | [0, 0]) {
+            return Err(LucaError::Invalid("unexpected map task trailer".into()));
+        }
+        let date = substitute_variables(&label, vm.state(), "ja");
+        let destinations = vm.task_destinations();
+        let index = self.resources.as_ref().ok_or(LucaError::NotFound)?
+            .lock().unwrap_or_else(|e| e.into_inner());
+        let mut map=ScenarioMap::new(
+            model, &index, vm.state(), &self.config.language, menu, &date, &destinations,
+        )?;
+        map.start(&index,self.clock.now_micros());
+        Ok(map)
+    }
+
+    fn handle_scenario_map_input(&mut self, input: &QueuedInput) {
+        let Some(map) = self.scenario_map.as_mut() else { return };
+        if !input_active(input) { return; }
+        let click = input.kind == abi::INPUT_POINTER_BUTTON
+            && input.button == abi::BUTTON_PRIMARY && input.pressed && !input.repeat;
+        if click || input.kind == abi::INPUT_POINTER_MOVE {
+            if let Some(pos) = self.interface.base_pointer(input) {
+                let screen = &self.config.screen;
+                map.pointer(pos, [screen.base_width, screen.base_height], click);
+            }
+        } else if input.pressed {
+            if ["ArrowUp", "ArrowLeft", "KeyW", "KeyA"].iter().any(|k| is_key(input, k)) {
+                map.cycle(true);
+            } else if ["ArrowDown", "ArrowRight", "KeyS", "KeyD"].iter().any(|k| is_key(input, k)) {
+                map.cycle(false);
+            } else if is_confirm_input(input) && !input.repeat {
+                map.confirm();
+            }
         }
     }
 
     fn handle_prologue_dialog_input(&mut self, input: &QueuedInput) {
-        if !input_active(input) || !input.pressed || input.repeat {
+        if !input_active(input) || input.repeat {
             return;
         }
         let Some(dialog) = self.prologue_dialog.as_mut() else {
             return;
         };
-        if input.kind == abi::INPUT_POINTER_BUTTON && input.button == abi::BUTTON_PRIMARY {
+        let click = input.kind == abi::INPUT_POINTER_BUTTON && input.button == abi::BUTTON_PRIMARY && input.pressed;
+        if click || input.kind == abi::INPUT_POINTER_MOVE {
             if let Some((x, y)) = self.interface.base_pointer(input)
-                && let Some(index) = dialog.hit(x, y)
+                && let Some(index) = dialog.hit_in(x, y, &self.config.language,
+                    [self.config.screen.base_width,self.config.screen.base_height])
             {
-                dialog.activate(index);
+                if click {
+                    dialog.activate(index);
+                } else if dialog.confirmed.is_none() {
+                    dialog.selection = Some(index);
+                }
             }
             return;
         }
-        if is_key(input, "ArrowLeft") || is_key(input, "KeyA") {
+        if !input.pressed {return;}
+        if is_key(input, "ArrowLeft") || is_key(input, "KeyA") || is_key(input, "ArrowUp") {
             dialog.select_previous();
-        } else if is_key(input, "ArrowRight") || is_key(input, "KeyD") {
+        } else if is_key(input, "ArrowRight") || is_key(input, "KeyD") || is_key(input, "ArrowDown") {
             dialog.select_next();
         } else if is_confirm_input(input) {
             dialog.activate_selected();
         }
     }
 
-    fn filter_inputs(&mut self, inputs: &VecDeque<QueuedInput>) -> Vec<QueuedInput> {
+    fn filter_inputs(&mut self, inputs: Vec<QueuedInput>) -> Vec<QueuedInput> {
         let mut accepted = Vec::with_capacity(inputs.len());
         let mut primary_pressed = false;
         let mut secondary_pressed = false;
         for input in inputs {
-            if !input_active(input) {
+            if !input_active(&input) {
+                // A lost focus packet still clears held keys and live drags, in order.
+                accepted.push(QueuedInput {kind: abi::INPUT_WINDOW, pressed: false, ..input});
                 self.input_ignored = self.input_ignored.saturating_add(1);
                 continue;
             }
@@ -3948,13 +4619,25 @@ impl Pump {
                     *flag = true;
                 }
             }
-            accepted.push(input.clone());
+            if input.kind == abi::INPUT_POINTER_CANCEL
+                || (input.kind == abi::INPUT_POINTER_BUTTON && !input.pressed) {
+                match input.button {
+                    abi::BUTTON_PRIMARY => primary_pressed = false,
+                    abi::BUTTON_SECONDARY => secondary_pressed = false,
+                    _ => {}
+                }
+            }
+            accepted.push(input);
         }
         accepted
     }
 
     fn active_overlay(&self) -> Option<OverlaySurface> {
-        if self.language_list.is_some() {
+        if self.question.is_some() {
+            Some(OverlaySurface::Question)
+        } else if self.records.visible() {
+            Some(OverlaySurface::Records)
+        } else if self.language_list.is_some() {
             Some(OverlaySurface::Language)
         } else if self.manual.is_some() {
             Some(OverlaySurface::Manual)
@@ -3982,6 +4665,8 @@ impl Pump {
         now_micros: u64,
     ) {
         match overlay {
+            OverlaySurface::Records => self.records_input(input),
+            OverlaySurface::Question => self.question_input(input, now_micros),
             OverlaySurface::Language => self.handle_language_list_input(input, now_micros),
             OverlaySurface::Manual => self.handle_manual_input(input),
             OverlaySurface::SystemMenu => self.handle_system_menu_input(input, now_micros),
@@ -3999,19 +4684,81 @@ impl Pump {
         if self.paused || self.finished || now_micros < frame_micros(self.next_tick) {
             return Ok(());
         }
+        if self.audio.failed() {
+            return Err(NativeFailure::new(abi::CORE_ERROR, "LUCA_AUDIO", "audio output worker stopped"));
+        }
+        if let Some((effects, voices)) = self.audio.playback() {
+            for (index, slot) in self.se_slots.iter_mut().enumerate() {
+                if effects & (1 << index) == 0 {
+                    *slot = None;
+                }
+            }
+            self.interface.voice.active = voices;
+            if voices == 0 {
+                self.interface.voice.current_id = None;
+            }
+        }
+        self.sync_prompt_audio();
         let raw_inputs = std::mem::take(&mut self.inputs);
-        let inputs = self.filter_inputs(&raw_inputs);
+        let translated = self.translate_inputs(raw_inputs);
+        let inputs = self.filter_inputs(translated);
         self.autosave_indicator.advance(now_micros);
         if self.frontend.is_some() {
             return self.advance_frontend(&inputs, now_micros);
         }
         for input in &inputs {
+            if input.kind == abi::INPUT_WINDOW && !input_active(input) {
+                self.interface.reading.held = 0;
+                self.rewind=Default::default();
+                self.interface.backlog.drag = None;
+                continue;
+            }
+            if input.kind == abi::INPUT_POINTER_CANCEL {
+                if input.button == abi::BUTTON_PRIMARY { self.interface.backlog.drag = None; }
+                continue;
+            }
+            if input.kind == abi::INPUT_KEY && !input.pressed {
+                self.rewind.release(input);
+                self.interface.reading.set_held(input, false);
+                continue;
+            }
             if let Some(overlay) = self.active_overlay() {
                 self.route_overlay_input(overlay, input, now_micros);
                 continue;
             }
+            if let Some(vm) = self.vm.as_mut().filter(|vm| vm.movie_wait()) {
+                if input.pressed && !input.repeat && (is_confirm_input(input)
+                    || is_key(input, "Escape")
+                    || (input.kind == abi::INPUT_POINTER_BUTTON && input.button == abi::BUTTON_PRIMARY))
+                {
+                    vm.skip_movie().map_err(|_| state_failure("movie could not resume the script"))?;
+                }
+                continue;
+            }
+            if self.stage.blocking() {
+                if input.pressed && !input.repeat && (is_confirm_input(input)
+                    || is_key(input,"Escape")
+                    || input.kind == abi::INPUT_POINTER_BUTTON && input.button == abi::BUTTON_PRIMARY)
+                {
+                    self.stage_skip = true;
+                }
+                continue;
+            }
+            if let Some(panel) = self.panel_task.as_mut()
+                && let Some(command) = modal_command(&self.config, input, panel.reference())
+            {
+                panel.handle(command);
+                continue;
+            }
+            if self.history_input(input, now_micros) { continue; }
+            if self.script_shortcut(input, now_micros) { continue; }
             if self.system_menu_shortcut(input) {
                 self.open_system_menu();
+                continue;
+            }
+            if self.panel_task.is_some() { continue; }
+            if self.scenario_map.is_some() {
+                self.handle_scenario_map_input(input);
                 continue;
             }
             if self.prologue_dialog.is_some() {
@@ -4036,7 +4783,11 @@ impl Pump {
                 _ => {}
             }
         }
+        self.repeat_rewind(now_micros);
         if self.prologue_dialog.is_none()
+            && !self.stage.blocking()
+            && self.scenario_map.is_none()
+            && self.panel_task.is_none()
             && self.save_load.is_none()
             && self.gallery.is_none()
             && self.voice_collection.is_none()
@@ -4044,13 +4795,18 @@ impl Pump {
             && self.system_menu.is_none()
             && self.language_list.is_none()
             && self.manual.is_none()
+            && self.question.is_none()
+            && !self.records.visible()
             && self.options.is_none()
         {
             self.interface.tick(self.vm.as_mut(), now_micros);
         }
         if self.vm.is_some() {
             if let Some(vm) = self.vm.as_mut() {
-                vm.set_auto_skip_modes(self.interface.reading.auto, self.interface.reading.skip);
+                vm.set_auto_skip_modes(self.interface.reading.auto, self.interface.reading.skipping());
+                if let Some(id)=self.startup_model.as_ref().and_then(|m|m.live_voice){
+                    vm.state_mut().set_int(id, i32::from(self.config.audio.voice != 0));
+                }
                 let _ = vm.scan_wait_current();
             }
             if !self.script_done
@@ -4063,6 +4819,8 @@ impl Pump {
                 && self.system_menu.is_none()
                 && self.language_list.is_none()
                 && self.manual.is_none()
+                && self.question.is_none()
+                && !self.records.visible()
                 && self.options.is_none()
             {
                 if self
@@ -4073,23 +4831,28 @@ impl Pump {
                     self.poll_host_task();
                 }
                 let mut textfeed_wait = false;
-                if self
-                    .vm
-                    .as_ref()
-                    .is_some_and(|vm| vm.pending_task().is_none())
+                // Consecutive effect starts and stops belong to the same
+                // script slice. A task left pending still gets one poll at
+                // most per tick. Never renew the budget at a task boundary.
+                let mut remaining=VM_BUDGET_PER_FRAME;
+                while remaining!=0 && !self.script_done && self.active_overlay().is_none()
+                    && self.interface.pending==PendingWait::None
+                    && self.vm.as_ref().is_some_and(|vm|vm.pending_task().is_none())
                 {
                     if let (Some(vm), Some(registry)) =
                         (self.vm.as_mut(), self.task_registry.as_ref())
                     {
                         vm.wait_scan_mut().active_tasks =
                             registry.active_ids().into_iter().collect();
-                        vm.wait_scan_mut().se_active =
-                            self.se_slots.iter().any(Option::is_some);
+                        vm.set_effect_channels(se_used_mask(&self.se_slots));
                     }
-                    let result = self
-                        .vm
-                        .as_mut()
-                        .map(|vm| vm.step(VM_BUDGET_PER_FRAME));
+                    let result = self.vm.as_mut().map(|vm|{
+                        let start=vm.trace().len();
+                        let result=vm.step(remaining);
+                        let used=vm.trace().len().saturating_sub(start).max(1);
+                        remaining=remaining.saturating_sub(used);
+                        result
+                    });
                     if let Some(trace) = self.trace.as_ref() {
                         let fields = match &result {
                             Some(Ok(StepOutcome::Ended)) => json!({"outcome": "ended"}),
@@ -4119,10 +4882,47 @@ impl Pump {
                         };
                         trace.emit("vm_state", None, None, vm_step_fields(fields, self.vm.as_ref()));
                     }
+                    let task=matches!(&result,Some(Ok(StepOutcome::Task{..})));
+                    // Deliver previous commands before the task can alter the
+                    // scene or open a different input surface.
+                    if let Some(vm)=self.vm.as_mut(){
+                        self.interface.consume(vm,now_micros,self.resources.as_deref());
+                    }
                     match result {
                         Some(Ok(StepOutcome::Ended)) => {
+                            if let Some(vm)=self.vm.as_ref() && let Some(position)=vm.script_position() {
+                                let mut sites:Vec<_>=vm.trace().iter().map(|r|(r.script_slot,r.pos)).collect();
+                                sites.sort_unstable();
+                                sites.dedup();
+                                self.outcomes.terminal=Some(Terminal{
+                                    slot:position.script_slot,
+                                    offset:position.script_offset,
+                                    instructions:vm.trace().len(),
+                                    unimplemented:vm.unimplemented().values().sum(),
+                                    unresolved:vm.unresolved_conditions(),
+                                    reasons:vm.unrecorded_reasons().clone(),
+                                    missing_voice:self.interface.voice.missing,
+                                    media_failures:self.animated.failed.saturating_add(self.stage.failures),
+                                    message_count:self.outcomes.message_suspensions,
+                                    choice_count:self.outcomes.select_suspensions,
+                                    movie_count:vm.events().iter().filter(|e|matches!(e.kind,EventKind::Movie(_))).count(),
+                                    playback: vm.movie().playback.clone(),
+                                    missing_textures: self.outcomes.missing_textures.clone(),
+                                    surface_backdrops: self.outcomes.surface_backdrops.clone(),
+                                    script_sites:sites.len(),
+                                    sites:sites.into(),
+                                })
+                            }
                             self.script_done = true;
                             self.outcomes.record(StepOutcome::Ended);
+                            self.persist_progress();
+                            if self.startup_model.as_ref().is_some_and(|m| m.return_on_end)
+                                && self.boot_template.is_some()
+                                && self.ui.as_ref().and_then(|p|p.title.as_ref()).is_some()
+                            {
+                                self.return_to_title();
+                                return self.advance_frontend(&[], now_micros);
+                            }
                         }
                         Some(Ok(outcome)) => {
                             textfeed_wait = outcome == StepOutcome::TextFeed;
@@ -4140,17 +4940,11 @@ impl Pump {
                         }
                         None => {}
                     }
-                    if self
-                        .vm
-                        .as_ref()
-                        .is_some_and(|vm| vm.pending_task().is_some())
-                    {
-                        self.poll_host_task();
-                    }
+                    if !task {break;}
+                    self.poll_host_task();
+                    if self.interface.backlog.open { break; }
                 }
-                if let Some(vm) = self.vm.as_mut() {
-                    self.interface.consume(vm, now_micros);
-                }
+                self.remember_prompt();
                 if textfeed_wait {
                     if self.interface.window_idle() {
                         if let Some(vm) = self.vm.as_mut() {
@@ -4162,21 +4956,64 @@ impl Pump {
                 }
             }
             if let Some(vm) = self.vm.as_mut() {
-                let _ = vm.movie_mut().poll();
+                if !vm.movie_wait() { let _ = vm.movie_mut().poll(); }
                 vm.scene_mut().sample(now_micros);
             }
         } else {
             self.scene.sample(now_micros);
         }
         self.flush_audio();
+        if let Some(mix) = self.vm.as_mut().and_then(|vm|vm.movie_mut().take_mix()) {
+            self.ensure_audio_config();
+            self.audio.play_movie(mix).map_err(|_| NativeFailure::new(
+                abi::CORE_ERROR, "LUCA_MOVIE_AUDIO", "movie PCM could not be queued",
+            ))?;
+        }
         let (base_width, base_height) = (self.config.screen.base_width, self.config.screen.base_height);
+        // Both movie decoders expand BGRA into opaque RGBA. At native
+        // size an unobstructed fullscreen frame covers the whole scene,
+        // so do not composite the same image once per layer and again
+        // over the message window. Keep layer decoders and audio ticking.
+        if let Some(vm) = self.vm.as_ref()
+            && let Some(frame) = vm.movie().fullscreen()
+            && (frame.width, frame.height) == (base_width, base_height)
+            && self.stage.idle() && self.calendar.is_none() && self.date_eye.is_none()
+            && self.panel_task.is_none() && self.prologue_dialog.is_none()
+            && self.scenario_map.is_none() && self.active_overlay().is_none()
+            && !self.records.notifying()
+        {
+            if let Some(resources) = self.resources.as_deref() {
+                let index = resources.lock().unwrap_or_else(|p| p.into_inner());
+                self.animated.update(vm.scene(), &index, now_micros);
+            }
+            self.render_stats = Some(RenderStats { layers: 1, drawn: 1, missing: 0 });
+            if self.config.screen.frame_size() == (frame.width, frame.height) {
+                return self.publish_image(Arc::clone(frame), now_micros);
+            }
+            let canvas = Canvas {
+                width: frame.width,
+                height: frame.height,
+                pixels: frame.pixels.clone(),
+            };
+            return self.publish(canvas, now_micros);
+        }
         let rendered = match (self.vm.as_ref(), self.resources.as_deref()) {
             (Some(vm), Some(resources)) => {
+                let index = resources.lock().unwrap_or_else(|p| p.into_inner());
+                self.animated.update(vm.scene(), &index, now_micros);
                 let textures = SceneTextures {
-                    resources,
+                    resources: &index,
+                    animated: &self.animated,
                     movie: vm.movie(),
+                    backdrops: self.engine.as_ref().and_then(EngineProfile::behavior)
+                        .map(|profile| &profile.surface_backdrops),
+                    missing: std::cell::RefCell::new(&mut self.outcomes.missing_textures),
+                    used_backdrops: std::cell::RefCell::new(&mut self.outcomes.surface_backdrops),
                 };
-                canvas::render(vm.scene(), base_width, base_height, &textures)
+                self.presentation.render(
+                    vm.scene(), [base_width, base_height], &textures,
+                    self.animated.presented, now_micros, vm.movie().player().is_some(),
+                )
             }
             _ => canvas::render(&self.scene, base_width, base_height, &NoTextures),
         };
@@ -4188,7 +5025,51 @@ impl Pump {
             )
         })?;
         self.render_stats = Some(stats);
+        if let Some(resources) = self.resources.as_ref() {
+            let index = resources.lock().unwrap_or_else(|p|p.into_inner());
+            if let Some(vm)=&self.vm {vm.scene().ambient.draw(&mut canvas,&index);}
+            self.stage.draw(&mut canvas, &index, self.interface.font.as_ref(), now_micros);
+        }
+        // A modal destination or a new interactive message takes ownership
+        // of the screen. Never obscure a live prompt behind the transition.
+        if self.calendar.as_mut().is_some_and(|card| {
+            self.interface.pending != PendingWait::None || self.scenario_map.is_some() || self.panel_task.is_some()
+                || self.prologue_dialog.is_some() || !card.draw(&mut canvas, now_micros)
+        }) {
+            self.calendar = None;
+        }
+        if let Some(panel)=self.panel_background.as_ref().filter(|_|self.panel_task.is_none())
+            && let Some(resources)=self.resources.as_ref()
+        {
+            let index=resources.lock().unwrap_or_else(|e|e.into_inner());
+            panel.draw(&mut crate::ui::modal::Surface{
+                canvas:&mut canvas,index:&index,language:&self.config.language,reference:panel.reference(),
+            },self.interface.font.as_ref());
+        }
         self.interface.render(&mut canvas);
+        if let Some(frame) = self.vm.as_ref().and_then(|vm|vm.movie().fullscreen()) {
+            let (w,h) = (canvas.width,canvas.height);
+            crate::ui::draw_image(&mut canvas,frame,0,0,frame.width,frame.height,0,0,w,h,1.0);
+        }
+        if let Some(panel) = self.panel_task.as_ref()
+            && let Some(resources) = self.resources.as_deref()
+        {
+            let index = resources.lock().unwrap_or_else(|p| p.into_inner());
+            panel.draw(&mut crate::ui::modal::Surface {
+                canvas: &mut canvas, index: &index, language: &self.config.language,
+                reference: panel.reference(),
+            }, self.interface.font.as_ref());
+        }
+        if let Some(map) = self.scenario_map.as_mut()
+            && let Some(resources) = self.resources.as_deref()
+        {
+            let index = resources.lock().unwrap_or_else(|p| p.into_inner());
+            map.language(&index, &self.config.language);
+            if let Err(error)=map.draw(&mut canvas,now_micros){
+                self.outcomes.errors+=1;
+                self.outcomes.last_error=Some(RuntimeFailure::classify(&error));
+            }
+        }
         if let Some(dialog) = self.prologue_dialog.as_ref()
             && let Some(resources) = self.resources.as_deref()
         {
@@ -4221,6 +5102,15 @@ impl Pump {
                 self.interface.font.as_ref(),
             );
         }
+        if let (Some(model),Some(vm),Some(resources))=(
+            self.engine.as_ref().and_then(EngineProfile::behavior).and_then(|p|p.records.as_ref()),
+            self.vm.as_ref(),self.resources.as_ref()
+        ){
+            let index=resources.lock().unwrap_or_else(|p|p.into_inner());
+            self.records.draw(model,vm.state(),&mut crate::ui::modal::Surface{
+                canvas:&mut canvas,index:&index,language:&self.config.language,reference:[1920,1080]
+            },self.interface.font.as_ref(),now_micros);
+        }
         self.render_save_load_overlay(&mut canvas, now_micros);
         self.render_gallery_overlay(&mut canvas, now_micros);
         self.render_voice_collection_overlay(&mut canvas);
@@ -4228,6 +5118,7 @@ impl Pump {
         self.render_system_menu_overlay(&mut canvas, now_micros);
         self.render_manual_overlay(&mut canvas);
         self.render_language_list_overlay(&mut canvas);
+        self.draw_question(&mut canvas);
         self.publish(canvas, now_micros)
     }
 
@@ -4272,22 +5163,38 @@ impl Pump {
                         let index = resources
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        index.audio_bytes_of_word(word)
+                        index.audio_bytes_for(word, AudioWordKind::Music)
                     };
                     if let Some(bytes) = bytes {
                         let shared = Arc::new(bytes);
                         let loop_point = if looping {
                             voice_music::loop_point_for_track(&shared)
                         } else {
-                            None
+                            crate::audio::embedded_loop(&shared)
                         };
-                        let _ = self.audio.play_bgm_bytes(shared, loop_point, fade_frames);
+                        let _ = self.audio.play_bgm(SourceFactory::indexed(word,shared),loop_point,fade_frames);
                     }
                 }
                 AudioIntent::BgmStop { fade_frames } => {
                     let _ = self.audio.stop_bgm(fade_frames);
                 }
-                AudioIntent::Se { channel, word } => {
+                AudioIntent::FadeSe { channel, frames } => {
+                    match decode_se_channel(channel) {
+                        SeChannel::Fixed(channel) => {
+                            let channel = usize::from(channel);
+                            let _ = self.audio.send(AudioCommand::FadeEffect { channel, frames });
+                            if frames == 0 {
+                                self.se_slots[channel] = None;
+                            }
+                        }
+                        SeChannel::Auto => {
+                            let _ = self.audio.send(AudioCommand::FadeAllEffects {frames});
+                            if frames == 0 {self.se_slots.fill(None);}
+                        }
+                        SeChannel::Invalid(_) => {}
+                    }
+                }
+                AudioIntent::Se { channel, word, looping, gain, frames } => {
                     if word == 0 {
                         continue;
                     }
@@ -4298,15 +5205,19 @@ impl Pump {
                         let index = resources
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        index.audio_bytes_of_word(word)
+                        index.audio_bytes_for(word, AudioWordKind::Se)
                     };
-                    if let Some(bytes) = bytes
-                        && self
-                            .audio
-                            .play_se_object(channel, SourceFactory::bytes(Arc::new(bytes)))
-                            .is_ok()
-                    {
-                        self.se_slots[channel] = Some(word);
+                    if let Some(bytes) = bytes {
+                        let bytes = Arc::new(bytes);
+                        let region = if looping { voice_music::loop_point_for_track(&bytes) } else { None };
+                        let command = AudioCommand::Effect {
+                            channel, region, frames,
+                            source: SourceFactory::indexed(word,bytes),
+                            volume: crate::audio::mixer::half_float(gain),
+                        };
+                        if self.audio.send(command).is_ok() {
+                            self.se_slots[channel] = Some(word);
+                        }
                     }
                 }
                 AudioIntent::Voice { voice_id } => {
@@ -4314,12 +5225,12 @@ impl Pump {
                         let index = resources
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        index.audio_bytes_of_word(u32::from(voice_id))
+                        index.audio_bytes_for(u32::from(voice_id), AudioWordKind::Voice)
                     };
                     if let Some(bytes) = bytes {
-                        let _ = self
-                            .audio
-                            .play_voice(SourceFactory::bytes(Arc::new(bytes)));
+                        if self.audio.play_voice(SourceFactory::bytes(Arc::new(bytes))).is_err() {
+                            missing_voice.push(voice_id);
+                        }
                     } else {
                         missing_voice.push(voice_id);
                     }
@@ -4375,15 +5286,16 @@ impl Pump {
             let index = resources
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            index.audio_bytes_of_word(word.word)
+            index.audio_bytes_for(word.word, word.kind)
         };
         let Some(bytes) = bytes else {
             return;
         };
-        let loop_point = LoopPoint::new(0, u64::MAX / 2).ok();
+        let bytes = Arc::new(bytes);
+        let loop_point = voice_music::loop_point_for_track(&bytes);
         if self
             .audio
-            .play_bgm_bytes(Arc::new(bytes), loop_point, 0)
+            .play_bgm_bytes(bytes, loop_point, 0)
             .is_ok()
         {
             self.title_audio_source = Some(if is_bgm { "bgm" } else { "se" });
@@ -4398,6 +5310,7 @@ impl Pump {
     }
 
     fn start_title_movie(&mut self) {
+        if self.config.skip_movies {return;}
         let Some(resources) = self.resources.clone() else {
             return;
         };
@@ -4428,6 +5341,35 @@ impl Pump {
         }
     }
 
+    fn refresh_title(&mut self,keep_extra:bool){
+        if !self.engine.as_ref().and_then(EngineProfile::behavior)
+            .and_then(|p|p.title_assets.as_ref()).is_some_and(|a|a.pages.is_some()){return}
+        self.ensure_save_manager();
+        let Some(pages)=self.engine.as_ref().and_then(EngineProfile::behavior)
+            .and_then(|p|p.title_assets.as_ref()).and_then(|m|m.pages.as_ref()) else{return};
+        let (Some(start),Some(title))=(&self.startup_model,self.ui.as_mut().and_then(|u|u.title.as_mut())) else{return};
+        let store=self.save_manager.as_ref().map_or(&self.voice_fallback_store,|manager|manager.store());
+        let Some(rule)=pages.choose(start,&store.progress().globals) else{return};
+        if ui::title::pages::bind(title,pages,rule,keep_extra).is_none(){
+            self.title_unrouted=self.title_unrouted.saturating_add(1);
+        }
+        if let Some(Frontend::Title{state})=&mut self.frontend
+            && state.selection.is_some_and(|v|v>=title.items.len()){
+            state.selection=Some(0);
+        }
+    }
+
+    fn open_title_records(&mut self){
+        self.ensure_save_manager();
+        let (Some(resources),Some(model))=(&self.resources,self.engine.as_ref()
+            .and_then(EngineProfile::behavior).and_then(|p|p.records.as_ref()))else{return};
+        let store=self.save_manager.as_ref().map_or(&self.voice_fallback_store,|manager|manager.store());
+        let index=resources.lock().unwrap_or_else(|e|e.into_inner());
+        if self.records.open_progress(model,&index,&store.progress().globals).is_err(){
+            self.title_unrouted=self.title_unrouted.saturating_add(1);
+        }
+    }
+
     fn activate_title(
         state: &mut TitleState,
         routes: &[TitleMenuAction],
@@ -4442,8 +5384,12 @@ impl Pump {
             .cloned()
             .unwrap_or(TitleMenuAction::Unmapped);
         match &action {
-            TitleMenuAction::Start => {
+            TitleMenuAction::Start|TitleMenuAction::Scenario{..} => {
                 if state.transition_to_game.is_none() {
+                    state.entry=match &action{
+                        TitleMenuAction::Scenario{variable,value}=>Some((*variable,*value)),
+                        _=>None
+                    };
                     state.transition_to_game = Some(now_micros);
                 }
             }
@@ -4468,6 +5414,9 @@ impl Pump {
             return;
         };
         let fields = match action {
+            TitleMenuAction::Scenario{variable,value}=>json!({
+                "surface":"title","selection":index,"route":"scenario","variable":variable,"value":value
+            }),
             TitleMenuAction::Start => json!({
                 "surface": "title",
                 "selection": index,
@@ -4644,11 +5593,14 @@ impl Pump {
         }
     }
 
-    /// Persist the confirmed configuration to declared files only. Native
-    /// engine configuration keeps every unknown block/trailing byte and is
-    /// rewritten only when a core settings block already exists; an existing
-    /// text configuration file is rewritten through the text layer.
+    /// Called only on acceptance. The ordinary host path persists changes in
+    /// core progress. Embedders can explicitly provide native export targets.
     fn persist_configuration(&mut self) {
+        self.ensure_save_manager();
+        let prefs=self.config.preferences();
+        let store=self.save_manager.as_mut().map_or(&mut self.voice_fallback_store,|m|m.store_mut());
+        self.progress_dirty |= store.set_preferences(prefs);
+        self.persist_progress();
         for target in &self.native_config_targets {
             let Ok(bytes) = std::fs::read(target) else {
                 continue;
@@ -4686,16 +5638,23 @@ impl Pump {
 
     /// Apply a changed configuration to the live session: font, text speed,
     /// audio volumes, window layout and language take effect immediately.
-    fn apply_live_config(&mut self, new_config: GlobalConfig) {
+    fn apply_live_config(&mut self, mut new_config: GlobalConfig) {
         let old = self.config.clone();
+        new_config.font_fallback=old.font_fallback;
+        new_config.skip_movies=old.skip_movies;
         let language_changed = old.language != new_config.language
             || old.catalog != new_config.catalog
             || old.screen.base_width != new_config.screen.base_width
             || old.screen.base_height != new_config.screen.base_height;
         let font_changed = language_changed
             || old.font_family != new_config.font_family
+            || old.options.font_style != new_config.options.font_style
             || old.text.font_size != new_config.text.font_size
             || old.text.font_fraction != new_config.text.font_fraction;
+        if old.reading!=new_config.reading || old.options.fast_forward_speed!=new_config.options.fast_forward_speed {
+            self.interface.reading.auto_ready_at=None;
+            self.interface.reading.skip_ready_at=None;
+        }
         self.config = new_config.clone();
         self.interface.config = new_config.clone();
         if let Some(resources) = self.resources.clone() {
@@ -4727,7 +5686,10 @@ impl Pump {
                 self.interface.select_plan = ui.select.clone();
                 self.interface.backlog_plan = ui.backlog.clone();
                 self.interface.font = font;
+                let extra=self.ui.as_ref().and_then(|u|u.title.as_ref())
+                    .and_then(|title|title.alternate.as_ref()).is_some_and(|f|f.extra());
                 self.ui = Some(ui);
+                self.refresh_title(extra);
             } else if font_changed {
                 self.interface.font = font;
             }
@@ -4735,8 +5697,20 @@ impl Pump {
             self.interface.font = None;
         }
         self.interface.refresh_window_layout();
+        if (font_changed || language_changed) && let Some(vm) = &self.vm {
+            self.interface.reload_choice_text(vm.state());
+        }
         self.interface.refresh_select_layout();
-        if language_changed {
+        if font_changed || language_changed {
+            if let (Some(view), Some(font), Some(resources)) = (
+                self.interface.message.as_ref(), self.interface.font.as_mut(), self.resources.as_ref(),
+            ) {
+                let raw=select_slot_text(&view.texts,&self.config.language);
+                if raw.contains("$S") {
+                    let index=resources.lock().unwrap_or_else(|e|e.into_inner());
+                    font.prepare_inline(raw,&index,&self.config.language);
+                }
+            }
             let now_micros = self.interface.now_micros;
             let (interface, vm) = (&mut self.interface, &self.vm);
             interface.reload_language_text(
@@ -4747,7 +5721,7 @@ impl Pump {
         }
         if let Some(view) = self.interface.message.as_mut() {
             view.feed
-                .set_micros_per_character(new_config.text.reveal_micros);
+                .set_micros_per_character(new_config.text_delay());
         }
         self.audio_config_applied = false;
         self.ensure_audio_config();
@@ -4760,19 +5734,22 @@ impl Pump {
             || self.vm.is_none()
             || self.system_menu_plan.items.is_empty()
             || self.interface.backlog.open
-            || self.interface.pending == PendingWait::Select
         {
             return false;
         }
         match input.kind {
-            abi::INPUT_POINTER_BUTTON => input.button == abi::BUTTON_SECONDARY,
+            abi::INPUT_POINTER_BUTTON => match input.button {
+                abi::BUTTON_SECONDARY => self.config.options.mouse_system_menu == "right_click",
+                abi::BUTTON_MIDDLE => self.config.options.mouse_wheel_button == "system_menu",
+                _ => false,
+            },
             abi::INPUT_KEY => {
                 let key = if input.physical_key.is_empty() {
                     input.logical_key.as_str()
                 } else {
                     input.physical_key.as_str()
                 };
-                matches!(key, "Escape" | "Backquote")
+                matches!(key, "Escape" | "Backquote" | "KeyW")
             }
             _ => false,
         }
@@ -4782,6 +5759,7 @@ impl Pump {
         if self.system_menu.is_some() {
             return;
         }
+        self.interface.reading.held = 0;
         self.system_menu = Some(SystemMenuState::new());
         self.system_menu_opened = self.system_menu_opened.saturating_add(1);
     }
@@ -4971,6 +5949,10 @@ impl Pump {
                 self.close_system_menu();
                 self.open_manual();
             }
+            SystemMenuAction::Records=>{
+                self.close_system_menu();
+                self.records.open();
+            }
             SystemMenuAction::VoiceCollection => {
                 self.close_system_menu();
                 self.open_voice_collection();
@@ -5115,6 +6097,10 @@ impl Pump {
         }
         let mut new_config = self.config.clone();
         new_config.language = code;
+        if !self.config.skip_movies
+            && let (Some(vm), Some(resources)) = (self.vm.as_mut(), self.resources.as_ref()) {
+            Self::bind_movie_loader(vm,resources,new_config.language_tag());
+        }
         self.language_switches = self.language_switches.saturating_add(1);
         self.apply_live_config(new_config);
         self.persist_configuration();
@@ -5129,53 +6115,61 @@ impl Pump {
     }
 
     fn handle_manual_input(&mut self, input: &QueuedInput) {
-        if !input.pressed || input.repeat {
-            return;
-        }
+        if !input_active(input) || input.repeat {return;}
         let pages = self.system_menu_plan.manual_names.len();
-        let Some(manual) = self.manual.as_mut() else {
+        let Some(manual) = self.manual.as_mut() else {return;};
+        if input.kind == abi::INPUT_POINTER_MOVE || is_primary_click(input) {
+            let Some((x,y))=pointer_to_base(&self.config,input) else {
+                manual.hover=None;
+                return;
+            };
+            let [width,height]=[self.config.screen.base_width,self.config.screen.base_height];
+            manual.hover=self.resources.as_ref().and_then(|resources| {
+                let index=resources.lock().unwrap_or_else(|e|e.into_inner());
+                self.system_menu_plan.book.hit(&index,manual.page,[width,height],x,y)
+            });
+            if !is_primary_click(input) || pages==0 { return; }
+            manual.page=manual.hover.unwrap_or_else(|| {
+                if x<f64::from(width)*0.5 {(manual.page+pages-1)%pages}
+                else {(manual.page+1)%pages}
+            });
+        } else if input.pressed &&
+            (matches!(input.physical_key.as_str(),"Escape"|"Backspace"|"KeyX"|"KeyH")
+            || (input.kind==abi::INPUT_POINTER_BUTTON && input.button==abi::BUTTON_SECONDARY))
+        {
+            manual.closes=manual.closes.saturating_add(1);
+            self.manual=None;
             return;
-        };
-        match input.kind {
-            abi::INPUT_KEY => {
-                let key = if input.physical_key.is_empty() {
-                    input.logical_key.as_str()
-                } else {
-                    input.physical_key.as_str()
-                };
-                match key {
-                    "Escape" | "Backspace" => {
-                        manual.closes = manual.closes.saturating_add(1);
-                        self.manual = None;
-                    }
-                    "ArrowDown" | "ArrowRight" | "PageDown" | "Enter" | "NumpadEnter" | "Space"
-                        if pages > 0 =>
-                    {
-                        manual.page = (manual.page + 1) % pages;
-                        manual.moves = manual.moves.saturating_add(1);
-                    }
-                    "ArrowUp" | "ArrowLeft" | "PageUp" if pages > 0 => {
-                        manual.page = if manual.page == 0 { pages - 1 } else { manual.page - 1 };
-                        manual.moves = manual.moves.saturating_add(1);
-                    }
-                    _ => {}
-                }
-            }
-            abi::INPUT_POINTER_BUTTON if input.button == abi::BUTTON_PRIMARY => {
-                if pages > 0 {
-                    manual.page = (manual.page + 1) % pages;
-                    manual.moves = manual.moves.saturating_add(1);
-                }
-            }
-            abi::INPUT_POINTER_BUTTON if input.button == abi::BUTTON_SECONDARY => {
-                manual.closes = manual.closes.saturating_add(1);
-                self.manual = None;
-            }
-            _ => {}
-        }
+        } else if pages>0 && (input.pressed && input.kind==abi::INPUT_KEY || input.kind==abi::INPUT_WHEEL) {
+            let key=input.physical_key.as_str();
+            if matches!(key,"ArrowDown"|"ArrowRight"|"PageDown"|"Enter"|"NumpadEnter"|"Space")
+                || input.kind==abi::INPUT_WHEEL && input.y<0.0 {
+                manual.page=(manual.page+1)%pages;
+            } else if matches!(key,"ArrowUp"|"ArrowLeft"|"PageUp")
+                || input.kind==abi::INPUT_WHEEL && input.y>0.0 {
+                manual.page=(manual.page+pages-1)%pages;
+            } else {return;}
+        } else {return;}
+        manual.moves=manual.moves.saturating_add(1);
+        manual.hover=None;
     }
 
     fn return_to_title(&mut self) {
+        self.persist_progress();
+        self.story_frame=None;
+        self.panel_background=None;
+        self.records=Default::default();
+        self.question=None;
+        self.cancel_controls();
+        self.scenario_map = None;
+        self.calendar = None;
+        self.panel_task = None;
+        self.stage = Default::default();
+        self.stage_skip = false;
+        self.date_eye = None;
+        self.prologue_dialog = None;
+        self.animated = Default::default();
+        self.presentation = Default::default();
         if self.audio.is_started() {
             let _ = self.audio.stop_bgm(0);
             let _ = self.audio.stop_voice();
@@ -5183,7 +6177,6 @@ impl Pump {
         }
         self.se_slots = [None; AUDIO_SE_OBJECT_SLOTS];
         self.title_audio_source = None;
-        self.save_manager = None;
         self.save_load = None;
         self.options = None;
         self.gallery = None;
@@ -5194,10 +6187,10 @@ impl Pump {
         self.manual = None;
         self.vm = None;
         self.pending_load = None;
-        self.pending_load_frames.clear();
         self.task_registry = None;
         self.script_done = false;
         self.scene = Scene::new();
+        self.pending_mark_audio=false;
         self.interface.reset();
         self.title_pending_task = None;
         self.title_transition = None;
@@ -5205,6 +6198,7 @@ impl Pump {
         if let Some(boot) = self.boot_template.clone() {
             self.pending_boot = Some(boot);
         }
+        self.refresh_title(false);
         let has_title = self
             .ui
             .as_ref()
@@ -5249,12 +6243,17 @@ impl Pump {
             self.interface.font.as_ref(),
         );
         if let Some(kind) = state.confirm() {
-            SystemMenuPlan::draw_confirm(
+            let generic=kind.prompt();
+            let prompt=if matches!(kind,SystemMenuConfirmKind::BackToTitle) {
+                self.label("title").unwrap_or(&generic)
+            }else{&generic};
+            SystemMenuPlan::draw_labeled_confirm(
                 canvas,
                 &self.config,
-                &kind.prompt(),
+                prompt,
                 state.confirm_yes,
                 self.interface.font.as_ref(),
+                self.answers(),
             );
         }
     }
@@ -5277,82 +6276,9 @@ impl Pump {
     }
 
     fn render_manual_overlay(&self, canvas: &mut canvas::Canvas) {
-        let Some(manual) = self.manual.as_ref() else {
-            return;
-        };
-        let background = self.ui.as_ref().map_or(
-            crate::ui::boot_logo::BOOT_BACKGROUND,
-            |pack| pack.boot_logo.background,
-        );
-        if let Some(image) = self.system_menu_plan.background.as_ref() {
-            ui::draw_image(
-                canvas,
-                image,
-                0,
-                0,
-                image.width,
-                image.height,
-                0,
-                0,
-                canvas.width,
-                canvas.height,
-                1.0,
-            );
-        } else {
-            canvas.fill_rect(0, 0, canvas.width, canvas.height, background);
-        }
-        let names = &self.system_menu_plan.manual_names;
-        if let Some(name) = names.get(manual.page)
-            && let Some(resources) = self.resources.as_ref()
-        {
-            let image = {
-                let index = resources
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                index.image(name).ok()
-            };
-            if let Some(image) = image
-                && image.width > 0
-                && image.height > 0
-            {
-                let scale = (canvas.width as f32 / image.width as f32)
-                    .min(canvas.height as f32 / image.height as f32)
-                    .max(0.0001);
-                let width = (image.width as f32 * scale).round().max(1.0) as u32;
-                let height = (image.height as f32 * scale).round().max(1.0) as u32;
-                let x = (canvas.width as i32 - width as i32) / 2;
-                let y = (canvas.height as i32 - height as i32) / 2;
-                ui::draw_image(
-                    canvas,
-                    &image,
-                    0,
-                    0,
-                    image.width,
-                    image.height,
-                    x,
-                    y,
-                    width,
-                    height,
-                    1.0,
-                );
-            }
-        }
-        if let Some(font) = self.interface.font.as_ref() {
-            let label = format!("{}/{}", manual.page + 1, names.len().max(1));
-            let color = self
-                .config
-                .message
-                .text_color
-                .unwrap_or_else(|| self.interface.current_window_layout().text_color);
-            let x = self
-                .config
-                .layout
-                .message_text_left(self.config.screen.base_width);
-            let y = self
-                .config
-                .layout
-                .message_text_top(self.config.screen.base_height);
-            font.draw_text(canvas, &label, x, y, color, 1.0);
+        if let (Some(manual),Some(resources)) = (self.manual,self.resources.as_ref()) {
+            let index=resources.lock().unwrap_or_else(|p|p.into_inner());
+            self.system_menu_plan.book.draw(&index,canvas,manual.page,manual.hover);
         }
     }
 
@@ -5468,7 +6394,8 @@ impl Pump {
 
     fn close_save_load(&mut self) {
         self.save_load = None;
-        self.save_manager = None;
+        // Shared progress and slot companions live for the game session.
+        // Dropping this on a panel close sent later updates to the fallback store.
         if matches!(self.interface.panel, Some(HudAction::Save | HudAction::Load)) {
             self.interface.panel = None;
         }
@@ -5482,18 +6409,10 @@ impl Pump {
     }
 
     fn capture_save_thumbnail(&self) -> Canvas {
-        if let Some(published) = &self.published {
-            let (width, height) = self.config.screen.frame_size();
-            let expected = (width as usize)
-                .saturating_mul(height as usize)
-                .saturating_mul(4);
-            if width > 0 && height > 0 && published.pixels.len() == expected {
-                return Canvas {
-                    width,
-                    height,
-                    pixels: published.pixels.as_ref().clone(),
-                };
-            }
+        if let Some(frame)=&self.story_frame {
+            return Canvas {
+                width:frame.width,height:frame.height,pixels:frame.pixels.clone(),
+            };
         }
         Canvas {
             width: 1,
@@ -5513,6 +6432,7 @@ impl Pump {
         autosave: bool,
         now_micros: u64,
     ) {
+        self.collect_progress();
         let mut trace_fields = json!({
             "event": "ui_save_slot",
             "slot": slot,
@@ -5525,11 +6445,12 @@ impl Pump {
             .as_ref()
             .map(|vm| vm.state().clone())
             .unwrap_or_default();
-        let scene = self
+        let mut scene = self
             .vm
             .as_ref()
             .map(|vm| vm.scene().clone())
             .unwrap_or_default();
+        self.presentation.prepare_save(&mut scene);
         let thumbnail = self.capture_save_thumbnail();
         let (script_position, script_name, script_frames) = match self.vm.as_ref() {
             Some(vm) => (
@@ -5539,12 +6460,18 @@ impl Pump {
             ),
             None => (None, None, None),
         };
-        let script_depth = script_frames
-            .as_ref()
-            .map(|frames| frames.len().min(8) as u16);
+        if script_frames.as_ref().is_some_and(|frames| frames.len()>8 ||
+            frames.iter().any(|frame| frame.slot==0 || u16::try_from(frame.slot).is_err()))
+        {
+            self.save_ui_errors = self.save_ui_errors.saturating_add(1);
+            if let Some(trace)=self.trace.as_ref() {
+                trace_fields["reason"]=json!("native_return_stack_not_representable");
+                trace.emit("save_event",None,None,trace_fields);
+            }
+            return;
+        }
+        let script_depth = script_frames.as_ref().map(|frames| frames.len() as u16);
         let script_frames = script_frames.map(|frames| {
-            let mut frames = frames;
-            frames.truncate(8);
             let resources = self
                 .resources
                 .as_ref()
@@ -5565,7 +6492,7 @@ impl Pump {
                         .and_then(|index| native_save::script_script_handle(index, frame.slot))
                         .unwrap_or(frame.handle);
                     NativeBodyFrame {
-                        slot: u16::try_from(frame.slot).unwrap_or(0),
+                        slot: frame.slot as u16,
                         aux: frame.aux,
                         offset: frame.return_offset,
                         build_time,
@@ -5593,6 +6520,25 @@ impl Pump {
         let trailer = self
             .save_trailer_override
             .unwrap_or_else(crate::save::native::system_time_trailer);
+        let history = match self.interface.encode_history(self.vm.as_ref()) {
+            Ok(data) => data,
+            Err(_) => {
+                self.save_ui_errors = self.save_ui_errors.saturating_add(1);
+                if let Some(trace)=self.trace.as_ref(){
+                    trace.emit("save_event",None,None,json!({"event":"history_encode_failed","slot":slot}));
+                }
+                return;
+            }
+        };
+        let continuation=match (self.engine.as_ref().and_then(EngineProfile::behavior),
+            self.vm.as_ref(),self.resources.as_ref()) {
+            (Some(profile),Some(vm),Some(index))=>{
+                let index=index.lock().unwrap_or_else(|e|e.into_inner());
+                crate::save::continuation::Continuation::capture(vm,&index,profile)
+            }
+            _=>None,
+        };
+        let stage=self.stage_snapshot(now_micros);
         let result = match self.save_manager.as_mut() {
             Some(manager) => manager.save_slot_at(
                 slot,
@@ -5600,6 +6546,10 @@ impl Pump {
                 &scene,
                 thumbnail,
                 crate::save::manager::SaveSlotContext {
+                    stage,
+                    continuation,
+                    history,
+                    audio: self.audio.snapshot(),
                     script_position,
                     script_name,
                     script_build_count,
@@ -5687,9 +6637,13 @@ impl Pump {
             if slot == 0 {
                 return None;
             }
-            let name = index
-                .script_name_for_slot(slot, frame.offset)
-                .or_else(|| index.script_name_for_slot(slot, 0))?;
+            let name = index.script_name_for_slot(slot, frame.offset)?;
+            if body.variant==NativeVariant::Xxh64 &&
+                (frame.build_time!=0 && native_save::script_build_time(&index,slot)!=Some(frame.build_time)
+                 || frame.handle!=0 && index.script_handle(slot)!=Some(frame.handle))
+            {
+                return None;
+            }
             frames.push(VmScriptFrame {
                 slot,
                 name,
@@ -5850,6 +6804,7 @@ impl Pump {
             self.reject_save_load();
             return false;
         }
+        let mut related=false;
         let restored: Result<SlotCoreState, ()> = (|| {
             let manager = self.save_manager.as_ref().ok_or(())?;
             if let Some(body) = manager
@@ -5857,12 +6812,24 @@ impl Pump {
                 .and_then(|native| native.decode_body().ok())
                 && !self.native_body_build_count_valid(&body)
             {
-                return Err(());
+                // Only a paired core snapshot can supply a portable
+                // continuation. Never reinterpret a foreign native body.
+                let profile=self.engine.as_ref().and_then(EngineProfile::behavior).ok_or(())?;
+                let snapshot=manager.slot_state(slot).ok_or(())?;
+                let anchor=snapshot.continuation.as_ref().ok_or(())?;
+                if !anchor.sibling(profile) || snapshot.script_position!=Some(body.script_position()){
+                    return Err(());
+                }
+                related=true;
             }
             let mut restored = if let Some(state) = manager.slot_state(slot) {
                 Some(state.clone())
             } else if let Some(fallback) = manager.fallback_slot(slot) {
                 Some(SlotCoreState {
+                    stage: None,
+                    continuation: None,
+                    history_hash: None,
+                    audio: None,
                     state: fallback.state.clone(),
                     scene: fallback.scene.clone(),
                     script_position: fallback.script_position,
@@ -5879,6 +6846,10 @@ impl Pump {
                                 position.script_offset,
                             )
                             .map(|name| SlotCoreState {
+                                stage: None,
+                                continuation: None,
+                                history_hash: None,
+                                audio: None,
                                 state: state.clone(),
                                 scene: scene.clone(),
                                 script_position: Some(position),
@@ -5886,6 +6857,10 @@ impl Pump {
                             })
                         } else {
                             Some(SlotCoreState {
+                                stage: None,
+                                continuation: None,
+                                history_hash: None,
+                                audio: None,
                                 state,
                                 scene,
                                 script_position: None,
@@ -5925,69 +6900,97 @@ impl Pump {
             self.reject_save_load();
             return false;
         };
-        let script_frames = match self
-            .save_manager
-            .as_ref()
-            .and_then(|manager| manager.native_slot(slot))
-        {
-            Some(native) => match native.decode_body() {
-                Ok(body) => self.native_script_frames(&body),
-                Err(_) => Some(Vec::new()),
-            },
-            None => Some(Vec::new()),
+        let Some(resources) = self.resources.as_ref() else {
+            self.reject_save_load();
+            return false;
         };
-        if script_frames.is_none() {
+        let position = if state.script_name.is_none() && state.script_position.is_none() {
+            self.vm.as_ref().and_then(Vm::script_position)
+        } else {
+            state.script_position
+        };
+        let name = state.script_name.clone()
+            .or_else(|| self.vm.as_ref().and_then(Vm::script_name))
+            .or_else(|| self.pending_boot.as_ref().map(|boot| boot.name.clone()));
+        let Some(name) = name else {
+            self.reject_save_load();
+            return false;
+        };
+        let Ok(mut vm) = self.new_vm(resources) else {
+            self.reject_save_load();
+            return false;
+        };
+        let portable=state.continuation.as_ref().filter(|_|related);
+        let frames=if let Some(anchor)=portable {
+            let index=resources.lock().unwrap_or_else(|e|e.into_inner());
+            self.engine.as_ref().and_then(EngineProfile::behavior).and_then(|profile|
+                anchor.resolve(&vm,&index,profile,&name,position?))
+        } else {
+            match self.save_manager.as_ref().and_then(|m|m.native_slot(slot)){
+                Some(native)=>native.decode_body().ok().and_then(|body|self.native_script_frames(&body)),
+                None=>Some(Vec::new()),
+            }
+        };
+        let Some(script_frames)=frames else {
+            self.reject_save_load();
+            return false;
+        };
+        if vm.restore_snapshot(
+            State::from_snapshot(state.state.clone()),
+            Scene::from_snapshot(state.scene.clone()),
+            Some(&name),
+            position,
+        ).and_then(|_| vm.restore_return_stack(&script_frames)).is_err()
+            || portable.is_some_and(|p|!p.is_prompt(&vm))
+        {
             self.reject_save_load();
             return false;
         }
-        if let Some(vm) = self.vm.as_mut() {
-            let next_state = State::from_snapshot(state.state.clone());
-            let next_scene = Scene::from_snapshot(state.scene.clone());
-            let fallback_position = vm.script_position();
-            let fallback_name = vm.script_name();
-            let use_saved = state.script_name.is_some() || state.script_position.is_some();
-            let script_name = state.script_name.clone().or(fallback_name);
-            let script_position = if use_saved {
-                state.script_position
-            } else {
-                fallback_position
+        let audio=if let Some(snapshot)=state.audio.as_ref() {
+            let loaded={
+                let index=resources.lock().unwrap_or_else(|err|err.into_inner());
+                snapshot.load(&index)
             };
-            if vm
-                .restore_snapshot(
-                    next_state,
-                    next_scene.clone(),
-                    script_name.as_deref(),
-                    script_position,
-                )
-                .is_err()
-            {
+            let Ok(ready)=loaded else {
                 self.reject_save_load();
                 return false;
-            }
-            if let Some(frames) = script_frames.as_deref()
-                && vm.restore_return_stack(frames).is_err()
+            };
+            Some(Box::new(ready))
+        }else{None};
+        // A stale or damaged optional history cannot invalidate an otherwise
+        // valid save. Ignore it and report the reason separately.
+        // Other historical branches can have different control flow even
+        // when all callers of the saved position were verified equivalent.
+        let history = state.history_hash.filter(|_|!related).and_then(|expected| {
+            match self.save_manager.as_ref()?.history_bytes(slot, expected)
+                .and_then(|b| history::Restored::decode(&b))
             {
-                self.reject_save_load();
-                return false;
+                Ok(history) => Some(history),
+                Err(_) => {
+                    self.save_ui_errors = self.save_ui_errors.saturating_add(1);
+                    if let Some(trace)=self.trace.as_ref(){
+                        trace.emit("save_event",None,None,json!({"event":"history_rejected","slot":slot}));
+                    }
+                    None
+                }
             }
-            self.scene = next_scene;
-            self.pending_load = None;
-            self.pending_load_frames.clear();
-            self.script_done = false;
+        });
+        let Ok(stage)=self.prepare_stage(&vm,state.stage.as_ref()) else {
+            self.reject_save_load();
+            return false;
+        };
+        let prepared = PreparedLoad { slot, state, vm, audio, history, stage };
+        if self.vm.is_some() {
+            if !self.commit_load(prepared){return false;}
+        } else if let Some(Frontend::Title { state: title }) = self.frontend.as_mut()
+            && self.pending_boot.is_some()
+        {
+            self.pending_load = Some(Box::new(prepared));
+            title.transition_to_game.get_or_insert(now_micros);
         } else {
-            self.pending_load = Some(state.clone());
-            self.pending_load_frames = script_frames.unwrap_or_default();
-            if let Some(Frontend::Title { state: title }) = self.frontend.as_mut()
-                && title.transition_to_game.is_none()
-            {
-                title.transition_to_game = Some(now_micros);
-            }
+            self.reject_save_load();
+            return false;
         }
-        self.last_loaded_state = Some(state);
-        self.save_ui_loaded = self.save_ui_loaded.saturating_add(1);
-        self.save_ui_loaded_slot = Some(slot);
-        self.save_ui_last_slot = Some(slot);
-        self.save_ui_restored = self.save_ui_restored.saturating_add(1);
         self.close_save_load();
         true
     }
@@ -6026,6 +7029,11 @@ impl Pump {
             Some(manager) => match manager.clear_all(true, true) {
                 Ok(_) => {
                     self.clear_native_slots();
+                    self.interface.reading.seen.clear();
+                    self.interface.reading.pending_read.clear();
+                    self.interface.reading.read_override=None;
+                    self.interface.reading.all_read=false;
+                    self.progress_dirty = false;
                     self.save_ui_cleared = self.save_ui_cleared.saturating_add(1);
                     self.save_ui_last_slot = None;
                     true
@@ -6264,7 +7272,6 @@ impl Pump {
 
     fn close_gallery(&mut self) {
         self.gallery = None;
-        self.save_manager = None;
         self.gallery_closed = self.gallery_closed.saturating_add(1);
         self.gallery_last_action = Some("close");
     }
@@ -6611,9 +7618,6 @@ impl Pump {
                     self.interface.stop_voice();
                 }
                 self.voice_collection = None;
-                if self.music_player.is_none() && self.gallery.is_none() {
-                    self.save_manager = None;
-                }
                 self.audio_ui_closed = self.audio_ui_closed.saturating_add(1);
             }
             VoiceCollectionOutcome::Unchanged
@@ -6758,9 +7762,6 @@ impl Pump {
                     });
                 }
                 self.music_player = None;
-                if self.voice_collection.is_none() && self.gallery.is_none() {
-                    self.save_manager = None;
-                }
                 self.audio_ui_closed = self.audio_ui_closed.saturating_add(1);
             }
             MusicPlayerOutcome::Unchanged
@@ -6875,12 +7876,6 @@ impl Pump {
         let mut pending_task: Option<String> = None;
         let mut unrouted_event = false;
         let mut open_language_list = false;
-        let menu_routes: Vec<TitleMenuAction> = self
-            .ui
-            .as_ref()
-            .and_then(|pack| pack.title.as_ref())
-            .map(|title| title.menu_routes.clone())
-            .unwrap_or_default();
         if !boot_at_start {
             for input in inputs {
                 if let Some(overlay) = self.active_overlay() {
@@ -6893,10 +7888,22 @@ impl Pump {
                 let Some(Frontend::Title { state }) = self.frontend.as_mut() else {
                     break;
                 };
+                if state.transition_to_game.is_some() {continue;}
+                let Some(title)=self.ui.as_mut().and_then(|pack|pack.title.as_mut()) else {continue};
+                if let Some(flip)=title.alternate.as_ref(){
+                    let keyboard=input.pressed && !input.repeat && (is_key(input,"Tab")
+                        || is_key(input,"PageDown") || is_key(input,"PageUp")
+                        || (flip.extra() && is_key(input,"Escape")));
+                    let click=is_primary_click(input) && title.arrow.as_ref().is_some_and(|arrow|
+                        pointer_to_base(&self.config,input).is_some_and(|(x,y)|flip.hit(arrow,x,y)));
+                    if (keyboard || click) && ui::title::pages::turn(title){
+                        state.selection=Some(0);
+                        state.idle_ticks=0;
+                        continue;
+                    }
+                }
                 if input.kind == abi::INPUT_POINTER_MOVE {
-                    if let Some(title) = self.ui.as_ref().and_then(|pack| pack.title.as_ref())
-                        && let Some((x, y)) = pointer_to_base(&self.config, input)
-                    {
+                    if let Some((x,y)) = pointer_to_base(&self.config,input) {
                         state.selection = title_hit(title, x, y);
                     }
                     continue;
@@ -6904,11 +7911,8 @@ impl Pump {
                 if state.transition_to_game.is_some() || !input.pressed || input.repeat {
                     continue;
                 }
-                let count = self
-                    .ui
-                    .as_ref()
-                    .and_then(|pack| pack.title.as_ref())
-                    .map_or(0, |title| title.items.len());
+                let count=title.items.len();
+                let menu_routes=&title.menu_routes;
                 if is_key(input, "KeyL") {
                     open_language_list = true;
                     break;
@@ -6935,12 +7939,13 @@ impl Pump {
                         None => 0,
                     });
                 } else if is_confirm_input(input) {
-                    let Some(index) = state.selection else {
+                    let Some(index) = state.selection.or((count != 0).then_some(0)) else {
                         continue;
                     };
+                    state.selection = Some(index);
                     let action = Self::activate_title(
                         state,
-                        &menu_routes,
+                        menu_routes,
                         index,
                         now_micros,
                         &mut route_event,
@@ -6950,14 +7955,13 @@ impl Pump {
                     Self::emit_title_action_trace(title_trace.as_ref(), index, &action);
                     break;
                 } else if is_primary_click(input)
-                    && let Some(title) = self.ui.as_ref().and_then(|pack| pack.title.as_ref())
                     && let Some((x, y)) = pointer_to_base(&self.config, input)
                     && let Some(index) = title_hit(title, x, y)
                 {
                     state.selection = Some(index);
                     let action = Self::activate_title(
                         state,
-                        &menu_routes,
+                        menu_routes,
                         index,
                         now_micros,
                         &mut route_event,
@@ -6988,6 +7992,12 @@ impl Pump {
                     self.open_music_player(MusicTaskKind::from_task_name(&task));
                 } else if Self::is_manual_task(&task) {
                     self.open_manual();
+                } else if task.eq_ignore_ascii_case("RecordList") {
+                    self.open_title_records();
+                } else if task.eq_ignore_ascii_case("Exit") {
+                    // ABI v4 has no host quit request. Use the same bookkeeping
+                    // as the system menu without terminating the host process.
+                    self.system_menu_exits = self.system_menu_exits.saturating_add(1);
                 } else if Self::is_title_movie_task(&task) {
                     self.title_movie_requests = self.title_movie_requests.saturating_add(1);
                     if let Some(Frontend::Title { state }) = self.frontend.as_mut() {
@@ -7156,6 +8166,14 @@ impl Pump {
         self.render_system_menu_overlay(&mut canvas, now_micros);
         self.render_manual_overlay(&mut canvas);
         self.render_language_list_overlay(&mut canvas);
+        if self.records.visible() && let (Some(model),Some(resources))=(
+            self.engine.as_ref().and_then(EngineProfile::behavior).and_then(|p|p.records.as_ref()),&self.resources)
+        {
+            let index=resources.lock().unwrap_or_else(|e|e.into_inner());
+            self.records.draw_progress(model,&mut ui::modal::Surface{
+                canvas:&mut canvas,index:&index,language:&self.config.language,reference:[1920,1080]
+            },self.interface.font.as_ref());
+        }
         self.publish(canvas, now_micros)?;
         self.title_transition = transition_label;
         if drawn_frame {
@@ -7169,11 +8187,15 @@ impl Pump {
             if let Some(trace) = self.trace.as_ref() {
                 trace.emit("ui_task_exit", None, None, json!({"task": "title"}));
             }
+            let entry=match self.frontend.as_ref() {
+                Some(Frontend::Title{state})=>state.entry,
+                _=>None
+            };
             self.frontend = None;
             self.title_transition = None;
             self.title_pending_task = None;
             self.stop_title_audio();
-            self.start_game();
+            self.start_game_at(entry);
         }
         Ok(())
     }
@@ -7208,20 +8230,36 @@ impl Pump {
                 )
             })?
         };
+        self.publish_image(Arc::new(Image {
+            width: canvas.width,
+            height: canvas.height,
+            pixels: canvas.pixels,
+            anchor: [0, 0],
+            canvas: None,
+        }), now_micros)
+    }
+
+    // Keep decoded pixels alive in the same immutable allocation while the
+    // decoder advances. Multiple host ticks can show the very same picture.
+    fn publish_image(&mut self, image: Arc<Image>, now_micros: u64) -> Result<(), NativeFailure> {
+        if self.published.as_ref().is_some_and(|p| Arc::ptr_eq(&p.image, &image)) {
+            self.next_tick = due_tick(now_micros).saturating_add(1);
+            return Ok(());
+        }
         let generation = self.generation.checked_add(1).ok_or_else(|| {
             NativeFailure::new(abi::CORE_ERROR, "LUCA_FRAME", "frame generation exhausted")
         })?;
         self.generation = generation;
+        if self.vm.is_some() && self.frontend.is_none() && self.active_overlay().is_none()
+            && !self.interface.backlog.open && self.interface.reading.hidden_at.is_none()
+        {
+            self.story_frame=Some(Arc::clone(&image));
+        }
         self.published = Some(Published {
             generation,
             timestamp_ns: now_micros.saturating_mul(1000),
-            pixels: Arc::new(canvas.pixels),
+            image,
         });
-        self.config_save_ticks = self.config_save_ticks.wrapping_add(1);
-        if self.config_save_ticks >= FRAMES_PER_SECOND as u32 {
-            self.config_save_ticks = 0;
-            self.persist_configuration();
-        }
         self.next_tick = due_tick(now_micros).saturating_add(1);
         Ok(())
     }
@@ -7449,9 +8487,7 @@ impl Session {
         self.directories.as_ref()
     }
 
-    /// Record the native and text configuration files discovered below the
-    /// game root; confirmed option changes are written back to these paths
-    /// only.
+    /// Register explicit native export files for an embedding application.
     pub fn set_config_targets(&self, native: Vec<PathBuf>) {
         let mut pump = self.lock_pump();
         pump.native_config_targets = native;
@@ -8016,7 +9052,7 @@ impl Session {
             unimplemented,
             outcomes: pump.outcomes.clone(),
             events,
-            window_visible: pump.interface.window_visible,
+            window_visible: pump.interface.window_visible && pump.interface.reading.hidden_at.is_none(),
             message_visible: pump.interface.message.is_some(),
             window_element_alphas: pump.interface.window_element_alphas(),
             message_frame: pump
@@ -8042,6 +9078,8 @@ impl Session {
                 .map_or(0, |view| view.menu.focus),
             select_state_count: pump.interface.select_plan.diagnostics.states,
             audio_started: pump.audio.is_started(),
+            pcm_blocks: pump.audio.block_counts().0,
+            non_silent_blocks: pump.audio.block_counts().1,
             render: pump.render_stats,
             title_items: pump
                 .ui
@@ -8052,6 +9090,8 @@ impl Session {
             title_animation_frames: pump.title_frames_shown,
             title_movie_frames: pump.title_movie_frames,
             title_movie_unsupported: pump.title_movie_unsupported,
+            animated_layer_frames: pump.animated.presented,
+            animated_layer_failures: pump.animated.failed,
             title_audio_source: pump.title_audio_source,
             title_menu_action: pump.title_menu_action.clone(),
             title_menu_actions: pump.title_menu_actions.clone(),
@@ -8066,7 +9106,7 @@ impl Session {
             hud_requests: pump.interface.hud_requests.clone(),
             hud_blocked: pump.interface.hud_blocked,
             reading_auto: pump.interface.reading.auto,
-            reading_skip: pump.interface.reading.skip,
+            reading_skip: pump.interface.reading.skipping(),
             skip_scope_depth: pump.interface.reading.skip_scope_depth,
             auto_advances: pump.interface.reading.auto_advances,
             skip_advances: pump.interface.reading.skip_advances,
@@ -8270,6 +9310,7 @@ impl Session {
                 | abi::INPUT_WHEEL
                 | abi::INPUT_WINDOW
                 | abi::INPUT_POINTER_CANCEL
+                | controls::GAMEPAD_EVENT
         ) {
             return Err(request("input event kind is not supported"));
         }
@@ -8287,6 +9328,14 @@ impl Session {
             && !(abi::BUTTON_PRIMARY..=5).contains(&event.button)
         {
             return Err(request("pointer button is not supported"));
+        }
+        if event.kind == abi::INPUT_POINTER_CANCEL && (event.pressed != 0 || event.repeat != 0) {
+            return Err(request("cancel must not complete a pointer press"));
+        }
+        if event.kind == controls::GAMEPAD_EVENT
+            && (event.button >= 20 || !(-1.0..=1.0).contains(&event.x))
+        {
+            return Err(request("gamepad control or value is out of range"));
         }
         self.check_identity(event.displayed)?;
         let physical_key = unsafe { event.physical_key.text(PHYSICAL_KEY_LIMIT) }
@@ -8339,7 +9388,7 @@ impl Session {
                 trace.emit("ui_input", None, None, input_trace_fields(record));
             }
         }
-        pump.inputs.extend(records);
+        pump.inputs.extend(records.into_iter().map(controls::Event::Legacy));
         Ok(())
     }
 
@@ -8355,6 +9404,8 @@ impl Session {
                     return Err(state_failure("session already finished"));
                 }
                 pump.paused = true;
+                pump.cancel_controls();
+                pump.inputs.clear();
                 pump.audio.set_paused(true);
                 Ok(())
             }
@@ -8434,7 +9485,7 @@ impl Session {
             if previous == surface.identity {
                 surface.state = abi::FRAME_UNCHANGED;
             } else {
-                surface.cpu = lease_cpu(&published.pixels, &self.leases, |pixels| pixels.as_slice())
+                surface.cpu = lease_cpu(&published.image, &self.leases, |image| image.pixels.as_slice())
                     .ok_or_else(|| {
                         NativeFailure::new(
                             abi::CAPACITY,
@@ -8489,7 +9540,14 @@ impl Session {
     pub fn close(&self) -> Result<(), NativeFailure> {
         let mut pump = self.lock_pump();
         pump.published = None;
-        pump.persist_configuration();
+        pump.story_frame=None;
+        pump.animated = Default::default();
+        pump.calendar = None;
+        pump.scenario_map = None;
+        pump.panel_task = None;
+        pump.stage = Default::default();
+        pump.presentation = Default::default();
+        pump.persist_progress();
         pump.audio.close().map_err(|_| {
             NativeFailure::new(
                 abi::CORE_ERROR,
@@ -8553,6 +9611,84 @@ fn native_bodies_totals(bodies: &BTreeMap<u32, NativeBodyState>) -> NativeBodyTo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_thumbnail_keeps_the_presentation_under_a_menu() {
+        let session=Session::with_audio_device(1,AudioDevice::Null);
+        let mut pump=session.lock_pump();
+        pump.config=GlobalConfig::with_frame(3,2);
+        pump.vm=Some(Vm::new(State::new()));
+        let mut view=Canvas::new(3,2).unwrap();
+        view.pixels.fill(92);
+        pump.publish(view.clone(),0).unwrap();
+        let mut dialog=view.clone();
+        dialog.pixels.fill(71);
+        pump.open_system_menu();
+        pump.publish(dialog,17_000).unwrap();
+        assert_eq!(pump.capture_save_thumbnail(),view);
+        assert_eq!(pump.published.as_ref().unwrap().image.pixels[0],71);
+    }
+
+    #[test]
+    fn held_picture_retains_identity_and_old_lease_survives_eof() {
+        let session=Session::with_audio_device(1,AudioDevice::Null);
+        let picture=Arc::new(Image{
+            width:2, height:1, anchor:[0,0], canvas:None, pixels:vec![79;8]
+        });
+        {
+            let mut pump=session.lock_pump();
+            pump.config=GlobalConfig::with_frame(2,1);
+            pump.paused=true;
+            pump.publish_image(picture.clone(),1).unwrap();
+        }
+        let surface=session.frame(abi::FrameIdentity::default()).unwrap();
+        surface.validate_cpu(1).unwrap();
+        assert_eq!(surface.state,abi::FRAME_READY);
+        {
+            let mut pump=session.lock_pump();
+            pump.publish_image(picture,20_000).unwrap();
+        }
+        let held=session.frame(surface.identity).unwrap();
+        assert_eq!(held.state,abi::FRAME_UNCHANGED);
+        session.lock_pump().publish(Canvas::new(2,1).unwrap(),40_000).unwrap();
+        session.close().unwrap();
+        // The immutable lease is the only remaining owner.
+        unsafe {
+            assert_eq!(surface.cpu.pixels.as_slice(8).unwrap(), &[79;8]);
+            surface.cpu.release.unwrap()(surface.cpu.owner);
+        }
+    }
+
+    #[test]
+    fn text_substitution_tracks_active_language_and_integer_fallback() {
+        let mut state = State::new();
+        state.set_text(101, ["日".into(), "day".into(), "天".into()]).unwrap();
+        state.set_text(103, ["名".into(), "".into(), "".into()]).unwrap();
+        state.set_int(7, -9);
+        assert_eq!(substitute_variables("$(101) $(103) $(7)", &state, "en"), "day 名 -9");
+        assert_eq!(substitute_variables("$(101)", &state, "zc"), "天");
+        assert_eq!(substitute_variables("$(101) $(invalid)", &state, "ja"), "日 $(invalid)");
+        assert_eq!(state.evaluate(br#"($101=="day")"#).unwrap(), Some(0));
+        assert_eq!(state.evaluate("($101==\"日\")".as_bytes()).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn read_key_uses_validated_tag_across_new_instances() {
+        let mut event = Event {
+            script: 1, script_slot: 4, pos: 78, flag_tag: Some(12),
+            kind: EventKind::MessageWait,
+        };
+        let key = ReadKey::of(&event);
+        event.script = 9;
+        event.pos = 102;
+        assert_eq!(ReadKey::of(&event), key);
+        event.script_slot = 5;
+        assert_ne!(ReadKey::of(&event), key);
+        event.flag_tag = None;
+        assert_eq!(ReadKey::of(&event), ReadKey::Package(5, 102));
+        event.script_slot = 0;
+        assert_eq!(ReadKey::of(&event), ReadKey::Instance(9, 102));
+    }
 
     struct TraceTestClock;
 

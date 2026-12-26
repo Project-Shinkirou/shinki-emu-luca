@@ -174,6 +174,19 @@ impl ExeImage {
         resolve_in_sections(&self.sections, &self.bytes, rva)
     }
 
+    /// Restrict a read to initialized bytes of the selected section. Checking
+    /// the first RVA alone can accidentally read the next on-disk section.
+    pub(crate) fn section_bytes(&self, name: &str, rva: u32, len: usize) -> Option<&[u8]> {
+        let section = self.section(name)?;
+        let offset = rva.checked_sub(section.virtual_address)?;
+        let end = offset.checked_add(u32::try_from(len).ok()?)?;
+        if end > section.virtual_size.min(section.raw_size) {
+            return None;
+        }
+        let start = self.rva_to_offset(rva)?;
+        self.bytes.get(start..start.checked_add(len)?)
+    }
+
     pub fn resources(&self) -> &ResourceTree {
         &self.resources
     }

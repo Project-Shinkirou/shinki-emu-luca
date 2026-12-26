@@ -113,6 +113,7 @@ impl SelectLayout {
 #[derive(Clone, Debug)]
 pub struct SelectPlan {
     sheet: Option<SelectSheet>,
+    style:Option<crate::profile_model::ChoiceStyle>,
     pub diagnostics: SelectDiagnostics,
 }
 
@@ -120,6 +121,7 @@ impl SelectPlan {
     pub fn empty() -> Self {
         Self {
             sheet: None,
+            style:None,
             diagnostics: SelectDiagnostics {
                 missing: true,
                 fallback: true,
@@ -131,12 +133,25 @@ impl SelectPlan {
     pub fn has_sheet(&self) -> bool {
         self.sheet.is_some()
     }
+    pub(crate) fn hide_dialogue(&self)->bool{
+        self.style.as_ref().is_some_and(|s|s.hide_dialogue)
+    }
+    pub(crate) fn keep_shortcuts(&self)->bool{
+        self.style.as_ref().is_some_and(|s|s.keep_shortcuts)
+    }
+
+    pub(crate) fn read_color(&self,config:&GlobalConfig,choice:bool)->Option<[u8;3]>{
+        let mode=config.options.previously_read_mode.as_str();
+        if mode!="on" && !(choice && mode=="choices"){return None;}
+        self.style.as_ref()?.read_colors.get(&config.options.read_text_color).copied()
+    }
 
     /// Width available to choice text, in base pixels.
     pub fn wrap_width(&self, config: &GlobalConfig) -> u16 {
         if let Some(sheet) = &self.sheet {
             let item_width = scaled(sheet.item_width, sheet.scale);
-            let pad = (item_width / 4).max(1);
+            let pad = self.style.as_ref().map_or((item_width/4).max(1),
+                |style|scaled(u32::from(style.text_margin),sheet.scale));
             return u16::try_from(item_width.saturating_sub(pad.saturating_mul(2)).max(1))
                 .unwrap_or(u16::MAX);
         }
@@ -159,7 +174,11 @@ impl SelectPlan {
                 .saturating_mul(count)
                 .saturating_add(gap.saturating_mul(count.saturating_sub(1)));
             let x = base_width.saturating_sub(item_width) / 2;
-            let y0 = base_height.saturating_sub(total) / 2;
+            let y0 = if let Some(style)=self.style.as_ref()
+                && config.options.choices_position=="bottom" {
+                base_height.saturating_sub(total)
+                    .saturating_sub(scaled(u32::from(style.bottom_margin),sheet.scale))
+            }else{base_height.saturating_sub(total)/2};
             let pad_x = (item_width / 4).max(1);
             for (index, item) in menu.items.iter().enumerate() {
                 let state = if menu.chosen == Some(index) {
@@ -185,10 +204,14 @@ impl SelectPlan {
                         - i32::try_from(layout_height).unwrap_or(i32::MAX))
                         / 2;
                 let text_color = color_for_luminance(sprite.luminance);
+                let margin=if self.style.is_some(){
+                    let text_width=item.layout.lines.iter().map(|l|u32::from(l.width)).max().unwrap_or(0);
+                    item_width.saturating_sub(text_width)/2
+                }else{pad_x};
                 items.push(SelectItemLayout {
                     rect,
                     state,
-                    text_x: i32::try_from(rect.x.saturating_add(pad_x)).unwrap_or(i32::MAX),
+                    text_x: i32::try_from(rect.x.saturating_add(margin)).unwrap_or(i32::MAX),
                     text_y,
                     text_color,
                 });
@@ -563,6 +586,13 @@ pub fn discover_with_names(
         };
         if let Some(mut sheet) = build_sheet(image) {
             sheet.scale = f32::from_bits(scale_bits);
+            let style=profile.and_then(EngineProfile::behavior).and_then(|p|p.choice_style.as_ref())
+                .filter(|s|s.states.iter().all(|&i|i<sheet.states.len()) && u32::from(s.pitch)>=sheet.item_height)
+                .cloned();
+            if let Some(style)=&style {
+                [sheet.normal,sheet.focused,sheet.pressed]=style.states;
+                sheet.gap=u32::from(style.pitch)-sheet.item_height;
+            }
             let diagnostics = SelectDiagnostics {
                 sheets: 1,
                 states: sheet.states.len(),
@@ -575,6 +605,7 @@ pub fn discover_with_names(
             };
             return SelectPlan {
                 sheet: Some(sheet),
+                style,
                 diagnostics,
             };
         }

@@ -326,7 +326,7 @@ impl TaskTable {
 }
 
 /// One decoded `TASK` operand after its flag-dependent fixed words.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TaskRequest {
     /// 1-based task id, or zero when the operand is too short to carry one.
     pub id: u16,
@@ -339,6 +339,17 @@ pub struct TaskRequest {
 }
 
 impl TaskRequest {
+    /// Bytes after the task id. Only tasks whose format declares a result
+    /// slot may interpret the first word as a writeback destination.
+    pub fn payload(&self) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(self.arguments.len() + 2);
+        if let Some(word) = self.result_variable {
+            payload.extend_from_slice(&word.to_le_bytes());
+        }
+        payload.extend_from_slice(&self.arguments);
+        payload
+    }
+
     /// Frame a task body: `id`, optional result variable, remaining arguments.
     pub fn from_body(body: &[u8]) -> Self {
         let Some((head, rest)) = body.split_at_checked(2) else {
@@ -716,6 +727,7 @@ impl TaskRegistry {
             }
             TaskUpdate::Ignored => {
                 self.vm_bound = None;
+                vm.mark_missing_task(self.table().name(request.id));
                 vm.finish_pending_task(None)?;
                 Ok(true)
             }

@@ -192,6 +192,7 @@ pub struct HudButtonLayout {
 /// Active reading modes and panel state used when drawing the control bar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HudButtonState {
+    pub has_voice: bool,
     pub auto: bool,
     pub skip: bool,
     pub panel: Option<HudAction>,
@@ -213,7 +214,6 @@ impl HudLayout {
     pub fn interactive(&self) -> bool {
         self.visible
             && self.skin != HudSkin::IndicatorIcons
-            && self.skin != HudSkin::LegacyStrip
             && !self.buttons.is_empty()
     }
 
@@ -304,7 +304,7 @@ impl HudControlPlan {
     /// legacy label strip rather than independent clickable buttons.
     pub fn display_only(&self) -> bool {
         (self.skin == HudSkin::IndicatorIcons && self.indicator.is_some())
-            || (self.skin == HudSkin::LegacyStrip && self.legacy.is_some())
+            || (self.skin == HudSkin::LegacyStrip && self.legacy.is_some() && !self.has_buttons())
     }
 
     pub fn actions(&self) -> Vec<HudAction> {
@@ -475,7 +475,20 @@ impl HudControlPlan {
             visible: true,
             bar,
             scale,
-            buttons: Vec::new(),
+            buttons: self.buttons.iter().enumerate().map(|(row, button)| HudButtonLayout {
+                action: button.action,
+                rect: WindowRect {
+                    x: bar.x,
+                    y: bar.y + (row as u32 * cell_height) as i32,
+                    width: bar.width,
+                    height: cell_height,
+                },
+                source: button.source,
+                frames: button.frames,
+                frame_width: strip.cell_width,
+                frame_height: strip.cell_height,
+                scale,
+            }).collect(),
         }
     }
 
@@ -609,35 +622,12 @@ impl HudControlPlan {
         }
         let source_width = strip.cell_width.saturating_sub(strip.cell_height).max(1);
         let cell_height = ((strip.cell_height as f32 * layout.scale).round().max(1.0)) as u32;
-        let active_column = |row: u32| match row {
-            0 => {
-                if state.panel == Some(HudAction::Menu) {
-                    2
-                } else {
-                    1
-                }
-            }
-            1 => {
-                if state.skip {
-                    2
-                } else {
-                    1
-                }
-            }
-            2 => {
-                if state.auto {
-                    2
-                } else {
-                    1
-                }
-            }
-            _ => {
-                if state.panel == Some(HudAction::Voice) {
-                    2
-                } else {
-                    1
-                }
-            }
+        let active_column = |row: u32| match self.buttons.get(row as usize).map(|b| b.action) {
+            Some(HudAction::Voice) if !state.has_voice => 0,
+            Some(HudAction::Skip) if state.skip => 2,
+            Some(HudAction::Auto) if state.auto => 2,
+            Some(action) if state.panel == Some(action) => 2,
+            _ => 1,
         };
         for row in 0..strip.rows {
             let column = active_column(row).min(strip.columns.saturating_sub(1));
@@ -1263,7 +1253,35 @@ pub fn discover_with_names(
             })
             .count()
     });
-    let mut plan = find_control_panel(index, names, base_width)
+    let bound_strip = profile.and_then(EngineProfile::behavior).and_then(|binding| {
+        if binding.hud_rows.is_empty() {
+            return None;
+        }
+        let mut plan = find_legacy_strip(index, names)?;
+        let strip = plan.legacy.as_ref()?;
+        if binding.hud_rows.len() != strip.rows as usize {
+            return None;
+        }
+        for (row, name) in binding.hud_rows.iter().enumerate() {
+            let action = HudAction::from_name_tokens(&name.to_ascii_lowercase())?;
+            plan.buttons.push(HudButton {
+                action,
+                source: SourceRect {
+                    x: strip.cell_width,
+                    y: row as u32 * strip.cell_height,
+                    width: strip.cell_width - strip.cell_height,
+                    height: strip.cell_height,
+                },
+                frames: strip.columns,
+                frame_width: strip.cell_width,
+                frame_height: strip.cell_height,
+                image: None,
+                design_width: None,
+            });
+        }
+        Some(plan)
+    });
+    let mut plan = bound_strip.or_else(|| find_control_panel(index, names, base_width))
         .or_else(|| find_named_buttons(index, names))
         .or_else(|| find_legacy_strip(index, names))
         .or_else(|| find_indicator(index, names, base_width))

@@ -28,7 +28,6 @@ const PANEL_BORDER: [u8; 4] = [120, 170, 220, 255];
 const FOCUS_FILL: [u8; 4] = [40, 90, 150, 230];
 const TEXT_COLOR: [u8; 3] = [238, 242, 248];
 const MUTED_COLOR: [u8; 3] = [170, 184, 200];
-const MANUAL_LIMIT: usize = 64;
 /// Relative margins and row pitch of the engine's 5+4 icon-grid menu.
 const GRID_MARGIN_RATIO: f32 = 215.0 / 292.0;
 const GRID_X_MARGIN_RATIO: f32 = 231.0 / 292.0;
@@ -79,6 +78,7 @@ pub enum SystemMenuAction {
     QuickSave,
     QuickLoad,
     Manual,
+    Records,
     VoiceCollection,
     LanguageList,
     ClearSave,
@@ -97,6 +97,7 @@ impl SystemMenuAction {
             Self::QuickSave => "quick_save",
             Self::QuickLoad => "quick_load",
             Self::Manual => "manual",
+            Self::Records => "records",
             Self::VoiceCollection => "voice_collection",
             Self::LanguageList => "language_list",
             Self::ClearSave => "clear_save",
@@ -119,6 +120,7 @@ impl SystemMenuAction {
             Self::QuickSave => "Quick Save",
             Self::QuickLoad => "Quick Load",
             Self::Manual => "Manual",
+            Self::Records => "Records",
             Self::VoiceCollection => "Voice Collection",
             Self::LanguageList => "Language",
             Self::ClearSave => "Clear Data",
@@ -285,6 +287,7 @@ pub struct SystemMenuPlan {
     pub selected_sheet: Option<Arc<Image>>,
     pub text_sheet: Option<Arc<Image>>,
     pub manual_names: Vec<String>,
+    pub(crate) book: super::manual::Book,
     pub language_options: Vec<LanguageOption>,
     pub kind: SystemMenuLayoutKind,
     pub columns: usize,
@@ -316,6 +319,7 @@ impl SystemMenuPlan {
             selected_sheet: None,
             text_sheet: None,
             manual_names: Vec::new(),
+            book: Default::default(),
             language_options: Vec::new(),
             kind: SystemMenuLayoutKind::Fallback,
             columns: 0,
@@ -606,6 +610,13 @@ impl SystemMenuPlan {
         yes_focused: bool,
         font: Option<&FontFace>,
     ) {
+        Self::draw_labeled_confirm(canvas,config,prompt,yes_focused,font,["Yes","No"]);
+    }
+
+    pub(crate) fn draw_labeled_confirm(
+        canvas: &mut Canvas, config:&GlobalConfig, prompt:&str, yes_focused:bool,
+        font:Option<&FontFace>, labels:[&str;2],
+    ) {
         canvas.fill_rect(0, 0, canvas.width, canvas.height, CONFIRM_DIM);
         let layout = confirm_layout(config);
         draw_panel(canvas, layout.panel);
@@ -621,8 +632,8 @@ impl SystemMenuPlan {
                 1.0,
             );
             for (label, rect, focused) in [
-                ("Yes", layout.yes, yes_focused),
-                ("No", layout.no, !yes_focused),
+                (labels[0], layout.yes, yes_focused),
+                (labels[1], layout.no, !yes_focused),
             ] {
                 let color = if focused { TEXT_COLOR } else { MUTED_COLOR };
                 let w = measure_font(font, label);
@@ -939,10 +950,10 @@ impl SystemMenuState {
                 self.confirm_yes = false;
                 Some(SystemMenuOutcome::Unchanged)
             }
-            "Enter" | "NumpadEnter" | "Space" | "KeyZ" | "KeyX" => {
+            "Enter" | "NumpadEnter" | "Space" | "KeyZ" => {
                 Some(self.resolve_confirm(self.confirm_yes))
             }
-            "Escape" | "Backspace" => Some(self.resolve_confirm(false)),
+            "Escape" | "Backspace" | "KeyX" => Some(self.resolve_confirm(false)),
             _ => Some(SystemMenuOutcome::Unchanged),
         }
     }
@@ -970,7 +981,7 @@ impl SystemMenuState {
                 }
                 SystemMenuOutcome::Focused(self.focus)
             }
-            "Enter" | "NumpadEnter" | "Space" | "KeyZ" | "KeyX" => {
+            "Enter" | "NumpadEnter" | "Space" | "KeyZ" => {
                 let Some(item) = plan.items.get(self.focus) else {
                     return SystemMenuOutcome::Unchanged;
                 };
@@ -979,7 +990,7 @@ impl SystemMenuState {
                 }
                 self.activate(item.action)
             }
-            "Escape" | "Backspace" => {
+            "Escape" | "Backspace" | "KeyX" => {
                 self.open = false;
                 self.closes = self.closes.saturating_add(1);
                 SystemMenuOutcome::Closed
@@ -1158,10 +1169,10 @@ impl LanguageListState {
                     self.confirm_yes = false;
                     LanguageListOutcome::Unchanged
                 }
-                "Enter" | "NumpadEnter" | "Space" | "KeyZ" | "KeyX" => {
+                "Enter" | "NumpadEnter" | "Space" | "KeyZ" => {
                     self.resolve_confirm(self.confirm_yes)
                 }
-                "Escape" | "Backspace" => self.resolve_confirm(false),
+                "Escape" | "Backspace" | "KeyX" => self.resolve_confirm(false),
                 _ => LanguageListOutcome::Unchanged,
             };
         }
@@ -1177,7 +1188,7 @@ impl LanguageListState {
                 self.moves = self.moves.saturating_add(1);
                 LanguageListOutcome::Focused(self.focus)
             }
-            "Enter" | "NumpadEnter" | "Space" | "KeyZ" | "KeyX" => {
+            "Enter" | "NumpadEnter" | "Space" | "KeyZ" => {
                 let Some(option) = options.get(self.focus) else {
                     return LanguageListOutcome::Unchanged;
                 };
@@ -1186,7 +1197,7 @@ impl LanguageListState {
                 self.confirms = self.confirms.saturating_add(1);
                 LanguageListOutcome::ConfirmOpened(option.language.clone())
             }
-            "Escape" | "Backspace" => {
+            "Escape" | "Backspace" | "KeyX" => {
                 self.open = false;
                 self.closes = self.closes.saturating_add(1);
                 LanguageListOutcome::Closed
@@ -1611,15 +1622,12 @@ pub fn discover_with_names(
     let mut text_candidates: Vec<String> = Vec::new();
     let mut sheet_candidates: Vec<String> = Vec::new();
     let mut icon_candidates: Vec<String> = Vec::new();
-    let mut manual_names: Vec<String> = Vec::new();
+    let book=super::manual::Book::discover(&sorted,config,|name| {
+        index.image_size(name).is_some_and(|(w,h)|w>0 && h>0)
+    });
+    let manual_names=book.names();
     for name in &sorted {
         let base = base_lower(name);
-        if base.contains("manual")
-            && index.image_size(name).is_some_and(|(w, h)| w > 0 && h > 0)
-            && manual_names.len() < MANUAL_LIMIT
-        {
-            manual_names.push(name.clone());
-        }
         let system_menu = base.contains("system") && base.contains("menu");
         let system_bg = base.contains("system") && base.contains("bg");
         if system_bg && !base.contains("pv") && !base.contains("text") {
@@ -1684,7 +1692,6 @@ pub fn discover_with_names(
             overlay_images.push(image);
         }
     }
-    manual_names.sort();
     let language_options = config.available_languages(index);
     diagnostics.background = background.is_some();
     diagnostics.overlays = overlay_images.len();
@@ -1765,6 +1772,7 @@ pub fn discover_with_names(
             selected_sheet: selected_image,
             text_sheet: text_image,
             manual_names,
+            book,
             language_options,
             kind: SystemMenuLayoutKind::VerticalList,
             columns: 1,
@@ -1830,11 +1838,16 @@ pub fn discover_with_names(
             group_counts.push(count);
         }
         let total: usize = group_counts.iter().sum();
-        let actions = if kind == SystemMenuLayoutKind::IconRow {
+        let mut actions = if kind == SystemMenuLayoutKind::IconRow {
             icon_row_actions(total)
         } else {
             grid_actions(total, groups, &group_counts)
         };
+        if let Some(records)=profile.and_then(EngineProfile::behavior).and_then(|p|p.records.as_ref())
+            && let Some(spot)=actions.get_mut(records.menu_index)
+            && *spot==SystemMenuAction::VoiceCollection {
+            *spot=SystemMenuAction::Records;
+        }
         let scale = (config.screen.base_width.max(1) as f32 / image.width.max(1) as f32)
             .min(config.screen.base_height.max(1) as f32 / image.height.max(1) as f32)
             .max(0.0001);
@@ -1884,6 +1897,7 @@ pub fn discover_with_names(
             selected_sheet: None,
             text_sheet: None,
             manual_names,
+            book,
             language_options,
             kind,
             columns,
@@ -1933,6 +1947,7 @@ pub fn discover_with_names(
         selected_sheet: None,
         text_sheet: None,
         manual_names,
+        book,
         language_options,
         kind: SystemMenuLayoutKind::Fallback,
         columns: 1,

@@ -47,6 +47,9 @@ pub fn apply_audio_config_to_mixer(mixer: &mut Mixer, audio: &AudioConfig) {
 
 /// Loop region covering the whole stream when the container states its length.
 pub fn loop_point_for_track(bytes: &Arc<Vec<u8>>) -> Option<LoopPoint> {
+    if let Some(region) = crate::audio::embedded_loop(bytes) {
+        return Some(region);
+    }
     let track = crate::audio::open_shared(Arc::clone(bytes)).ok()?;
     let end = track.total_frames()?;
     if end == 0 {
@@ -495,6 +498,11 @@ pub fn discover_with_names(
     let mut music_numbers: Vec<(String, String)> = Vec::new();
     for name in names {
         let base = base_lower(name);
+        // Every role below requires one of these tokens. Do not read
+        // any bytes from unrelated scenario, font or picture entries.
+        if !["record","voice","music","speaker"].iter().any(|token|base.contains(token)) {
+            continue;
+        }
         if index.image_size(name).is_none_or(|(w, h)| w == 0 || h == 0) {
             continue;
         }
@@ -958,7 +966,7 @@ impl VoiceCollectionState {
                     VoiceCollectionOutcome::Unchanged
                 }
             }
-            "Delete" | "KeyX" => {
+            "Delete" => {
                 if let Some(entry) = self.selected(&entries, total)
                     && store.voice_favorite(entry.word)
                 {
@@ -969,7 +977,7 @@ impl VoiceCollectionState {
                     VoiceCollectionOutcome::Unchanged
                 }
             }
-            "Escape" | "Backspace" => {
+            "Escape" | "Backspace" | "KeyX" => {
                 if self.mode == VoiceCollectionMode::Playlist {
                     self.mode = VoiceCollectionMode::Browse;
                     self.focus = 0;
@@ -1288,7 +1296,7 @@ impl MusicPlayerState {
                     MusicPlayerOutcome::Unchanged
                 }
             }
-            "Delete" | "KeyX" => {
+            "Delete" => {
                 if let Some(entry) = self.selected(&entries, total)
                     && store.music_favorite(entry.word)
                 {
@@ -1303,7 +1311,7 @@ impl MusicPlayerState {
                 self.saves = self.saves.saturating_add(1);
                 MusicPlayerOutcome::Saved
             }
-            "Escape" | "Backspace" => MusicPlayerOutcome::Closed,
+            "Escape" | "Backspace" | "KeyX" => MusicPlayerOutcome::Closed,
             _ => MusicPlayerOutcome::Unchanged,
         };
         let after_len = if matches!(

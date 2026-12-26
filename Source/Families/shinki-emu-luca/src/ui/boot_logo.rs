@@ -259,14 +259,9 @@ pub fn discover_with_names(
         .collect();
     let mut candidates: Vec<BootLogoEntry> = Vec::new();
     for name in names {
-        let name = name.clone();
-        let Some((width, height)) = index.image_size(&name) else {
-            continue;
-        };
-        if width != frame_width || height != frame_height {
-            continue;
-        }
-        let Some(image_id) = index.image_word_of(&name) else {
+        // Check names and directory metadata before seeking to a header.
+        // A voice-heavy archive can expose tens of thousands of named rows.
+        let Some(image_id) = index.image_word_of(name) else {
             continue;
         };
         let referenced_with_timing = facts_refs
@@ -275,10 +270,13 @@ pub fn discover_with_names(
         let near_logo = logo_ids
             .iter()
             .any(|logo_id| logo_id.abs_diff(image_id) <= 256);
-        if !(referenced_with_timing && near_logo) && !is_logo_name(&name, &token) {
+        if !(referenced_with_timing && near_logo) && !is_logo_name(name, &token) {
             continue;
         }
-        let Ok(image) = index.image(&name) else {
+        if index.image_size(name) != Some((frame_width, frame_height)) {
+            continue;
+        }
+        let Ok(image) = index.image(name) else {
             continue;
         };
         if !is_full_frame_opaque(&image, frame_width, frame_height) {
@@ -289,7 +287,7 @@ pub fn discover_with_names(
         let hold_ticks = facts_refs.get(&image_id).and_then(|(_, ticks)| *ticks);
         candidates.push(BootLogoEntry {
             image_id,
-            name,
+            name: name.clone(),
             image,
             hold_ticks,
         });

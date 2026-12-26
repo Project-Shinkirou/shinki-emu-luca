@@ -124,6 +124,8 @@ pub enum StepOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Suspended {
     Wait { until_micros: u64, skippable: bool },
+    Effect { mask: u32 },
+    Movie,
     TextFeed,
     Task { id: u16 },
     Message,
@@ -150,6 +152,8 @@ enum Outcome {
 /// One instruction visited by [`Vm::run`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Step {
+    /// Stable package slot across repeated calls and restored stacks.
+    pub script_slot:u32,
     /// Identity of the script the instruction belongs to. The top-level script
     /// is zero; each script loaded by a call or jump receives the next number.
     pub script: u32,
@@ -166,7 +170,7 @@ pub enum RunOutcome {
 }
 
 /// Public snapshot of one active caller frame for A native saves.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VmScriptFrame {
     pub slot: u32,
     pub name: String,
@@ -247,6 +251,7 @@ pub struct Vm {
     image_info: Option<ImageInfoLookup>,
     /// Explicit wait/scan state shared by the lookup scanner and wait handlers.
     wait_scan: WaitScanState,
+    effect_channels: u32,
     suspended: Option<Suspended>,
     /// When set, `MESSAGE` and `SELECT` suspend until the host acknowledges
     /// them, matching the interactive engine instead of bulk execution.
@@ -286,6 +291,7 @@ impl Vm {
             image_role: None,
             image_info: None,
             wait_scan: WaitScanState::default(),
+            effect_channels: 0,
             suspended: None,
             host_blocking: false,
             task_blocking: false,
@@ -338,6 +344,34 @@ impl Vm {
         self.pending_task.as_ref()
     }
 
+    /// Called only after both a real handler and a configured compatibility
+    /// binding have been ruled out. Never count an ignored task as covered.
+    pub(crate) fn mark_missing_task(&mut self, name:Option<&str>) {
+        let Some(active) = &self.active else {return};
+        let Some(row) = active.script.instructions().get(active.index) else {return};
+        let reason = self.state.tables.extension
+            .and_then(|extension| extension.placeholder(name?))
+            .unwrap_or("unimplemented host task");
+        count_unrecorded(&mut self.unrecorded, &mut self.unrecorded_by_opcode,
+            &mut self.unrecorded_reasons, row.opcode, reason);
+        if let Some(trace) = self.behavior_trace.as_ref() {
+            trace.emit("task_unresolved", None, None, serde_json::json!({
+                "script_slot":active.slot,"offset":row.pos,
+                "task_id":self.pending_task().map(|r| r.id), "reason":reason
+            }));
+        }
+    }
+
+    /// Inspect a modal task's immediate result dispatch without advancing
+    /// the program counter or executing any of the candidate branches.
+    pub(crate) fn task_destinations(&self) -> Vec<i32> {
+        let Some(active) = self.active.as_ref() else { return Vec::new() };
+        let Some(variable) = self.pending_task().and_then(|r| r.result_variable()) else {
+            return Vec::new();
+        };
+        super::dispatch::destinations(&active.script, &self.profile, active.index, variable)
+    }
+
     /// Write the host task result into its declared result variable (unless
     /// the word is the no-writeback sentinel) and resume past the `TASK`.
     pub fn finish_pending_task(&mut self, result: Option<i32>) -> Result<(), LucaError> {
@@ -353,6 +387,26 @@ impl Vm {
             self.suspended = None;
             self.advance_active()?;
         }
+        Ok(())
+    }
+
+    fn pop_caller(&mut self) -> bool {
+        let Some(frame) = self.frames.pop() else {return false};
+        self.active = Some(Active {
+            id:frame.id, name:frame.name, script:frame.script, index:frame.index, slot:frame.slot,
+        });
+        true
+    }
+
+    /// Dismiss a modal subprogram at its suspended TASK. Never advance into
+    /// a path requiring a selection, or synthesize the missing selection.
+    pub(crate) fn dismiss_task(&mut self) -> Result<(), LucaError> {
+        if self.pending_task.is_none() || !matches!(self.suspended,Some(Suspended::Task { .. }))
+            || self.active.is_none() || !self.pop_caller() {
+            return Err(LucaError::Invalid("no suspended modal caller".into()))
+        }
+        self.pending_task=None;
+        self.suspended=None;
         Ok(())
     }
 
@@ -395,6 +449,7 @@ impl Vm {
             Some(Suspended::Wait { skippable: true, .. }) => {
                 self.suspended = None;
                 self.wait_scan.clear_wait();
+                self.scene.finish_tweens();
                 self.advance_active().is_ok()
             }
             _ => false,
@@ -427,10 +482,20 @@ impl Vm {
         &mut self.wait_scan
     }
 
+    /// Update the channel-specific wait condition at the audio submission
+    /// boundary. The older scan model also reads the aggregate flag.
+    pub fn set_effect_channels(&mut self, mask: u32) {
+        self.effect_channels = mask;
+        self.wait_scan.se_active = mask != 0;
+    }
+
     /// Synchronize the auto/skip reading modes before a frame-level cleanup.
     pub fn set_auto_skip_modes(&mut self, auto: bool, skip: bool) {
         self.wait_scan.auto_active = auto;
         self.wait_scan.skip_active = skip;
+        if let Some(id) = self.state.tables.live_skip {
+            self.state.set_int(id, i32::from(skip));
+        }
     }
 
     /// Run the frame-level wait scanner at the active instruction without
@@ -464,13 +529,16 @@ impl Vm {
         let Some(wait_index) = log_end_index.checked_sub(1) else {
             return false;
         };
+        // This notification can be delivered after a later prompt or
+        // task suspended. Only the wait adjacent to LOG_END may be cleared.
+        let at_wait=active.index==wait_index;
         let cleared = auto_skip_cleanup(
             active.script.instructions(),
             wait_index,
             &self.profile,
             &mut self.wait_scan,
         );
-        if cleared && self.suspended.is_some() {
+        if cleared && at_wait && matches!(self.suspended,Some(Suspended::Wait{..})) {
             self.suspended = None;
         }
         cleared
@@ -566,6 +634,20 @@ impl Vm {
 
     pub fn movie_mut(&mut self) -> &mut scene::movie::MovieStage {
         &mut self.movie
+    }
+
+    pub(crate) fn movie_wait(&self) -> bool {
+        matches!(self.suspended, Some(Suspended::Movie))
+    }
+
+    pub(crate) fn skip_movie(&mut self) -> Result<(), LucaError> {
+        if self.movie_wait() {
+            self.movie.stop();
+            self.suspended = None;
+            self.wait_scan.clear_wait();
+            self.advance_active()?;
+        }
+        Ok(())
     }
 
     pub fn state(&self) -> &State {
@@ -675,6 +757,16 @@ impl Vm {
         });
     }
 
+    /// The resume point must still decode as the same prompt. Checking a
+    /// record boundary alone would also admit an unrelated control command.
+    pub(crate) fn at_prompt(&self, choice: bool) -> bool {
+        let Some(active) = self.active.as_ref() else { return false };
+        let Some(row) = active.script.instructions().get(active.index) else {return false;};
+        matches!((choice, message::decode_with(row, &self.profile)),
+            (true, Ok(Decoded::Event(EventKind::Select(_))))
+            | (false, Ok(Decoded::Event(EventKind::Message(_)))))
+    }
+
     /// Verified script position of the active record, when a script is active.
     pub fn script_position(&self) -> Option<crate::save::native::NativeScriptPosition> {
         let active = self.active.as_ref()?;
@@ -725,14 +817,25 @@ impl Vm {
             ));
         }
         let mut restored = Vec::with_capacity(frames.len());
+        let mut next_id = self.next_script_id;
         for frame in frames {
+            if frame.slot!=0 && self.script_slots.as_ref().is_some_and(|resolve|resolve(&frame.name)!=Some(frame.slot)) {
+                return Err(LucaError::Invalid("saved caller name and slot differ".into()));
+            }
+            if frame.slot!=0 && self.script_metadata.is_some() {
+                let (time,handle)=self.frame_metadata(frame.slot);
+                if (frame.build_time!=0 && time!=frame.build_time) || (frame.handle!=0 && handle!=frame.handle) {
+                    return Err(LucaError::Invalid("saved caller script changed".into()));
+                }
+            }
             let bytes = match self.loader.as_mut() {
                 Some(loader) => loader(&frame.name)?,
                 None => return Err(LucaError::NotFound),
             };
             let decoded = script::decode(&bytes)?;
             let index = resolve_target(&decoded, frame.return_offset)?;
-            let id = self.allocate_script_id();
+            let id = next_id;
+            next_id = next_id.wrapping_add(1);
             restored.push(Frame {
                 id,
                 name: frame.name.clone(),
@@ -745,6 +848,7 @@ impl Vm {
             });
         }
         self.frames = restored;
+        self.next_script_id = next_id;
         Ok(())
     }
 
@@ -758,39 +862,43 @@ impl Vm {
         script_name: Option<&str>,
         position: Option<crate::save::native::NativeScriptPosition>,
     ) -> Result<(), LucaError> {
+        // Decode and validate the entire target before replacing any live
+        // state. A failed load leaves the caller at the old suspension.
+        let active = if let Some(name) = script_name.filter(|name| !name.is_empty()) {
+            let bytes = self.loader.as_mut().ok_or(LucaError::NotFound)?(name)?;
+            let decoded = script::decode(&bytes)?;
+            let (slot, index) = match position {
+                Some(position) => (
+                    position.script_slot,
+                    resolve_target(&decoded, position.script_offset)?,
+                ),
+                None => (0, 0),
+            };
+            Some(Active {
+                id: self.allocate_script_id(),
+                name: name.to_owned(),
+                script: Arc::new(decoded),
+                index,
+                slot,
+            })
+        } else {
+            None
+        };
+        let mut state = state;
+        state.bind_tables(Arc::clone(&self.state.tables));
+        let mut scene = scene;
+        scene.resume_at(self.clock.now_micros());
+        self.active = active;
         self.state = state;
         self.scene = scene;
         self.frames.clear();
         self.trace.clear();
         self.events.clear();
+        self.movie = Default::default();
         self.last_voice_id = 0;
         self.suspended = None;
         self.pending_task = None;
         self.wait_scan = WaitScanState::default();
-        let Some(name) = script_name.filter(|name| !name.is_empty()) else {
-            self.active = None;
-            return Ok(());
-        };
-        let bytes = match self.loader.as_mut() {
-            Some(loader) => loader(name)?,
-            None => return Err(LucaError::NotFound),
-        };
-        let decoded = script::decode(&bytes)?;
-        let (slot, index) = match position {
-            Some(position) => {
-                let index = resolve_target(&decoded, position.script_offset)?;
-                (position.script_slot, index)
-            }
-            None => (0, 0),
-        };
-        let id = self.allocate_script_id();
-        self.active = Some(Active {
-            id,
-            name: name.to_owned(),
-            script: Arc::new(decoded),
-            index,
-            slot,
-        });
         Ok(())
     }
 
@@ -827,9 +935,28 @@ impl Vm {
         loop {
             let now_micros = self.clock.now_micros();
             self.scene.sample(now_micros);
-            self.movie.poll();
+            if !self.movie_wait() {
+                self.movie.poll();
+            }
             if let Some(suspended) = self.suspended.take() {
                 match suspended {
+                    Suspended::Movie => {
+                        if self.movie.advance(now_micros)? {
+                            self.suspended = Some(suspended);
+                            return Ok(StepOutcome::Waiting { until_micros: SCAN_WAIT_NO_DEADLINE });
+                        }
+                        self.movie.stop();
+                        self.wait_scan.clear_wait();
+                        self.advance_active()?;
+                    }
+                    Suspended::Effect { mask } => {
+                        if self.effect_channels & mask != 0 {
+                            self.suspended = Some(suspended);
+                            return Ok(StepOutcome::Waiting { until_micros: SCAN_WAIT_NO_DEADLINE });
+                        }
+                        self.wait_scan.clear_wait();
+                        self.advance_active()?;
+                    }
                     Suspended::Wait {
                         until_micros,
                         skippable,
@@ -980,12 +1107,26 @@ impl Vm {
             )));
         };
         trace.push(Step {
+            script_slot:active.slot,
             script: active.id,
             pos: instruction.pos,
             opcode: instruction.opcode,
         });
 
         let script_slot = u16::try_from(active.slot).unwrap_or(0);
+        let flag_tag = if profile.semantic(instruction.opcode)==Some(Sem::Select)
+            && !profile.is_second_recorded_variant()
+        {
+            fixed_body(instruction)?.get(6..8)
+                .map(|b|u16::from_le_bytes([b[0],b[1]]))
+                .filter(|&tag|tag>>14==1 && state.tables.contains_tag(script_slot,tag))
+        } else if matches!(instruction.flag, 2 | 3) {
+            instruction.params.get(2..4)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .filter(|&tag| state.tables.contains_tag(script_slot, tag))
+        } else {
+            None
+        };
         if let Some(trace_sink) = behavior_trace.as_ref() {
             trace_sink.emit(
                 "vm_step",
@@ -1022,6 +1163,69 @@ impl Vm {
         }
 
         let now_micros = clock.now_micros();
+        if !profile.is_second_recorded_variant() {
+            match semantic {
+                Some(Sem::CustomMove | Sem::McShake | Sem::ShakeList) => {
+                    let body=fixed_body(instruction)?;
+                    let reason=match body {
+                        [lo,hi,a,b] if semantic==Some(Sem::CustomMove) => {
+                            let preset=u16::from_le_bytes([*a,*b]);
+                            let layer=scene::LayerId::from_bytes(*lo,*hi);
+                            if let Some(program)=state.tables.motion_programs.get(&preset){
+                                scene.motion.start(layer,preset,program);
+                                Some("CUSTOMMOVE candidate binding, native selector not proven")
+                            } else {
+                                let curve=state.tables.motion_presets.get(&preset);
+                                (!scene.motion.pose(layer,preset,curve)).then_some("CUSTOMMOVE preset curve is not bound")
+                            }
+                        }
+                        [lo,hi,0,0,a,b,c,d] if semantic==Some(Sem::ShakeList) => {
+                            let list=u16::from_le_bytes([*a,*b]);
+                            let ticks=u16::from_le_bytes([*c,*d]);
+                            let layer=scene::LayerId::from_bytes(*lo,*hi);
+                            let values=state.tables.shakes.get(&list).map(Vec::as_slice).unwrap_or_default();
+                            (!scene.motion.shake(layer,values,ticks)).then_some("SHAKELIST references an absent path")
+                        }
+                        [lo,hi,fields @ ..] if semantic==Some(Sem::McShake) && fields.len()==10 => {
+                            let layer=scene::LayerId::from_bytes(*lo,*hi);
+                            let params=std::array::from_fn(|i|i16::from_le_bytes([fields[i*2],fields[i*2+1]]));
+                            scene.motion.mc_parameters.insert(layer,params);
+                            Some("MCSHAKE parameters recorded, waveform not established")
+                        }
+                        _=>Some("unrecorded motion layout"),
+                    };
+                    if let Some(reason)=reason {
+                        count_unrecorded(unrecorded,unrecorded_by_opcode,unrecorded_reasons,
+                            instruction.opcode,reason);
+                    }
+                    return Ok(Outcome::Advance);
+                }
+                Some(Sem::Scissor) if state.tables.scissor_first.is_some() => {
+                    if let [group, slot, lo, hi] = fixed_body(instruction)? {
+                        let id = scene::LayerId::from_bytes(*group, *slot);
+                        let index = u16::from_le_bytes([*lo, *hi]);
+                        let geometry = index.checked_sub(state.tables.scissor_first.unwrap_or(0))
+                            .and_then(|n| state.tables.triangles.get(&n));
+                        if let (Some(parent), Some(triangles)) = (scene.backdrop_mut(id), geometry) {
+                            parent.triangles.clone_from(triangles);
+                            parent.rect = [0; 4];
+                        } else {
+                            count_unrecorded(unrecorded, unrecorded_by_opcode, unrecorded_reasons,
+                                instruction.opcode, "unbound scissor triangle list");
+                        }
+                        return Ok(Outcome::Advance);
+                    }
+                }
+                Some(Sem::Stop) => {
+                    if let [group, slot] = fixed_body(instruction)? {
+                        let id = scene::LayerId::from_bytes(*group,*slot);
+                        scene.sample(now_micros);
+                        scene.stop_motion(id);
+                    }
+                }
+                _ => {}
+            }
+        }
         let info = |image: u16| match image_info.as_ref() {
             Some(resolve) => resolve(image),
             None => match image_role.as_ref() {
@@ -1050,6 +1254,25 @@ impl Vm {
                 return Ok(Outcome::Advance);
             }
             scene::Decoded::Applied => {
+                if matches!(semantic,Some(Sem::ImageLoad | Sem::ImageUpdate))
+                    && let [group, slot, ..]=fixed_body(instruction)?
+                {
+                    let id=scene::LayerId::from_bytes(*group,*slot);
+                    if let Some(image)=scene.layer(id).and_then(|l|l.image)
+                        && let Some(strip)=state.tables.strips.get(&image)
+                    {
+                        scene.cycles.start(id,*strip);
+                    }
+                }
+                if semantic == Some(Sem::Mask)
+                    && let Some(source_group) = state.tables.mask_source_group
+                    && let [group, slot, ..] = fixed_body(instruction)?
+                    && let Some(layer) = scene.layer_mut(scene::LayerId::from_bytes(*group, *slot))
+                {
+                    layer.mask = layer.mask_enabled.then_some(
+                        scene::LayerId::from_bytes(source_group, layer.mask_id)
+                    );
+                }
                 if semantic == Some(Sem::Draw) {
                     if let Some(draw) = scene.draw() {
                         wait_scan.continue_bit = draw.ctrl != 0;
@@ -1143,6 +1366,8 @@ impl Vm {
             }
             events.push(Event {
                 script: active.id,
+                script_slot: active.slot,
+                flag_tag,
                 pos: instruction.pos,
                 kind: EventKind::MessageWait,
             });
@@ -1187,6 +1412,17 @@ impl Vm {
             if !report.wait_flag && wait_scan.wait_state != WAIT_STATE_BLOCKED {
                 return Ok(Outcome::Advance);
             }
+            // The negative phase has an explicit count and no counter
+            // selector. Keep phase-indexed waits on the existing scan path.
+            if parsed.flags == -1 && parsed.duration > 0 && !profile.is_second_recorded_variant() {
+                let until_micros = now_micros.saturating_add(wait_micros(parsed.ticks));
+                wait_scan.wait_timer_ticks = parsed.duration as u32;
+                wait_scan.wait_phase = -1;
+                return Ok(Outcome::Suspend(
+                    Suspended::Wait { until_micros, skippable: true },
+                    StepOutcome::Waiting { until_micros },
+                ));
+            }
             // T29 follow-up: WAIT_COUNT has no timer; arg1 is stored and the
             // wait remains armed by the scan state until the guard clears.
             wait_scan.wait_timer_ticks = 0;
@@ -1219,6 +1455,25 @@ impl Vm {
             wait_scan.bskip_active = arg0 != 0;
             wait_scan.wait_phase = i32::from(arg1);
             return Ok(Outcome::Advance);
+        }
+        if semantic == Some(Sem::SeWait) && *host_blocking && !profile.is_second_recorded_variant() {
+            let channel = fixed_body(instruction)?.first().copied().unwrap_or(u8::MAX);
+            let mask = match crate::vm::audio::decode_se_channel(channel) {
+                crate::vm::audio::SeChannel::Fixed(index) => 1u32 << index,
+                crate::vm::audio::SeChannel::Auto => u32::MAX,
+                crate::vm::audio::SeChannel::Invalid(_) => {
+                    count_unrecorded(unrecorded, unrecorded_by_opcode, unrecorded_reasons,
+                        instruction.opcode, "invalid SE_WAIT channel");
+                    return Ok(Outcome::Advance);
+                }
+            };
+            // Always yield once so an SE earlier in the same batch reaches
+            // the mixer before we decide whether the channel is idle.
+            wait_scan.block();
+            return Ok(Outcome::Suspend(
+                Suspended::Effect { mask },
+                StepOutcome::Waiting { until_micros: SCAN_WAIT_NO_DEADLINE },
+            ));
         }
         if is_scan_wait(semantic) {
             let report = scan_wait_frame(
@@ -1267,7 +1522,22 @@ impl Vm {
             }
             let _ = (parsed._arg3, parsed._arg4);
             let duration_micros = parsed.micros.unwrap_or_else(|| wait_micros(parsed.ticks));
-            let until_micros = clock.now_micros().saturating_add(duration_micros);
+            let mut until_micros = clock.now_micros().saturating_add(duration_micros);
+            if semantic == Some(Sem::Wait) && parsed.duration == -1 {
+                until_micros=until_micros.max(now_micros.saturating_add(scene.motion.remaining()));
+                for tween in scene.tweens() {
+                    until_micros = until_micros.max(tween.end_micros());
+                }
+                if let Some(t) = scene.transition() {
+                    until_micros = until_micros.max(t.end_micros());
+                }
+            }
+            if semantic == Some(Sem::Wait) && fixed_body(instruction)?.is_empty()
+                && !profile.is_second_recorded_variant()
+                && let Some(transition) = scene.transition()
+            {
+                until_micros = until_micros.max(transition.end_micros());
+            }
             let skippable = matches!(semantic, Some(Sem::Wait | Sem::WaitTime));
             if let Some(semantic) = semantic {
                 if semantic == Sem::Wait && parsed.duration >= 0 {
@@ -1310,6 +1580,8 @@ impl Vm {
                 };
                 events.push(Event {
                     script: active.id,
+                    script_slot: active.slot,
+                    flag_tag,
                     pos: instruction.pos,
                     kind,
                 });
@@ -1343,6 +1615,8 @@ impl Vm {
             audio::Decoded::Command(command) => {
                 events.push(Event {
                     script: active.id,
+                    script_slot: active.slot,
+                    flag_tag,
                     pos: instruction.pos,
                     kind: EventKind::Audio(command),
                 });
@@ -1365,6 +1639,8 @@ impl Vm {
             flag::Decoded::Control(event) => {
                 events.push(Event {
                     script: active.id,
+                    script_slot: active.slot,
+                    flag_tag,
                     pos: instruction.pos,
                     kind: EventKind::Control(event),
                 });
@@ -1387,15 +1663,29 @@ impl Vm {
             movie::Decoded::Command(command) => {
                 if let Some(loader) = movie_loader.as_mut() {
                     match loader(&command.name) {
+                        Ok(source) if *host_blocking && !profile.is_second_recorded_variant() =>
+                            movie.play(&command.name, command.image, source)?,
                         Ok(source) => movie.open(&command.name, command.image, source),
+                        Err(error) if *host_blocking => {
+                            movie.record_missing(&command.name, &error);
+                            return Err(error);
+                        }
                         Err(error) => movie.record_missing(&command.name, &error),
                     }
                 }
                 events.push(Event {
                     script: active.id,
+                    script_slot: active.slot,
+                    flag_tag,
                     pos: instruction.pos,
                     kind: EventKind::Movie(command),
                 });
+                if movie.active() {
+                    wait_scan.block();
+                    return Ok(Outcome::Suspend(Suspended::Movie, StepOutcome::Waiting {
+                        until_micros: SCAN_WAIT_NO_DEADLINE,
+                    }));
+                }
                 return Ok(Outcome::Advance);
             }
         }
@@ -1417,10 +1707,22 @@ impl Vm {
             return Ok(Outcome::Advance);
         }
 
-        if matches!(
-            semantic,
-            Some(Sem::Dialog | Sem::Printf | Sem::TaskScrVar)
-        ) {
+        if semantic == Some(Sem::Printf) && !profile.is_second_recorded_variant()
+            && let [lo, hi, words @ .., 0, 0] = fixed_body(instruction)?
+            && words.len().is_multiple_of(2)
+        {
+            let message = decode_utf16(words)?;
+            if let Some(trace) = behavior_trace.as_ref() {
+                // Trace the diagnostic without copying game text to a log.
+                trace.emit("script_printf",None,None,serde_json::json!({
+                    "channel": u16::from_le_bytes([*lo,*hi]),
+                    "script_slot": script_slot, "offset":instruction.pos,
+                    "characters": message.chars().count(),
+                }));
+            }
+            return Ok(Outcome::Advance);
+        }
+        if matches!(semantic, Some(Sem::Dialog | Sem::Printf | Sem::TaskScrVar)) {
             if fixed_words(instruction.flag).is_none() {
                 count_unrecorded(
                     unrecorded,
@@ -1531,13 +1833,8 @@ impl Vm {
                 aux,
                 args,
             } => {
-                for (offset, value) in args.into_iter().enumerate() {
-                    let index = 20_001u16
-                        .checked_add(u16::try_from(offset).unwrap_or(u16::MAX))
-                        .ok_or_else(|| {
-                            LucaError::Invalid("FARCALL argument index overflows".to_string())
-                        })?;
-                    self.state.set_int(index, value);
+                if args.len() > usize::from(u16::MAX - 20_001) + 1 {
+                    return Err(LucaError::Invalid("FARCALL argument index overflows".into()));
                 }
                 let callee_slot = self
                     .script_slots
@@ -1564,6 +1861,11 @@ impl Vm {
                         handle,
                     }
                 };
+                // Do not partially write arguments if loading the callee,
+                // decoding its body, or checking the target failed.
+                for (offset,value) in args.into_iter().enumerate() {
+                    self.state.set_int(20_001+offset as u16,value);
+                }
                 self.frames.push(frame);
                 let id = self.allocate_script_id();
                 self.active = Some(Active {
@@ -1598,15 +1900,7 @@ impl Vm {
                 // Both recorded variants treat RETURN/FARRETURN with an empty
                 // stack as a no-op that advances past the record (T22 empty
                 // stack paths), not as a VM error.
-                if let Some(frame) = self.frames.pop() {
-                    self.active = Some(Active {
-                        id: frame.id,
-                        name: frame.name,
-                        script: frame.script,
-                        index: frame.index,
-                        slot: frame.slot,
-                    });
-                } else {
+                if !self.pop_caller() {
                     self.advance_active()?;
                 }
                 Ok(None)
@@ -1729,6 +2023,10 @@ fn parse_wait(
         ticks = 1;
     } else if semantic == Some(Sem::WaitTime) {
         ticks = 0;
+    } else if semantic == Some(Sem::Wait) && duration == -1 {
+        // A pending motion barrier is also a frame boundary if no animation
+        // is in flight. Its actual deadline is resolved against the scene.
+        ticks = 1;
     } else if duration < 0 {
         duration = 1;
         flags = 0;
@@ -2036,7 +2334,7 @@ fn read_target(name: &str, bytes: &[u8]) -> Result<u32, LucaError> {
 /// Signed-i16-count label used by second-variant JUMP/FARCALL/ONGOTO:
 /// positive count is UTF-16 plus a terminator word, zero is empty, negative
 /// is `abs(count)` narrow bytes plus a one-byte terminator.
-fn decode_signed_label(bytes: &[u8]) -> Result<(String, &[u8]), LucaError> {
+pub(crate) fn decode_signed_label(bytes: &[u8]) -> Result<(String, &[u8]), LucaError> {
     let Some((count_bytes, rest)) = bytes.split_at_checked(2) else {
         return Err(LucaError::Invalid(
             "signed label is shorter than its count word".to_string(),
@@ -2116,6 +2414,70 @@ mod tests {
         let mut vm = Vm::new(State::with_seed(1));
         vm.begin("test", decoded);
         vm
+    }
+
+    #[test]
+    fn explicit_zero_flag_disables_an_unlocked_item() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("SETCGFLAG"),0,vec![1,0]),
+            Instr::new(opcode("SETBGMFLAG"),0,vec![2,0,0,0]),
+            Instr::new(opcode("SETCGFLAG"),0,vec![1,0,0]),
+            Instr::new(opcode("SETBGMFLAG"),0,vec![2,0,0,0,0]),
+            Instr::new(opcode("END"),0,Vec::new()),
+        ]);
+        vm.step(2).unwrap();
+        assert!(vm.state().cg_flag(1) && vm.state().bgm_flag(2));
+        vm.step(3).unwrap();
+        assert!(!vm.state().cg_flag(1) && !vm.state().bgm_flag(2));
+        assert_eq!(vm.unrecorded(),0);
+    }
+
+    #[test]
+    fn dialog_button_one_is_distinct_from_zero_based_select() {
+        let mut b=vec![5,0,8,0,3,0];
+        b.extend("A\nB\0".encode_utf16().flat_map(u16::to_le_bytes));
+        let mut vm=vm_for(&[Instr::new(opcode("DIALOG"),0,b),Instr::new(opcode("END"),0,Vec::new())]);
+        vm.set_host_blocking(true);
+        assert_eq!(vm.step(4).unwrap(),StepOutcome::Select);
+        let EventKind::Select(select) = &vm.events()[0].kind else { panic!("dialog expected") };
+        let mut menu=crate::text::select::SelectMenu::without_metrics(select,&select.texts[0],vm.state());
+        assert_eq!(menu.items.len(),2);
+        menu.apply(crate::text::select::SelectAction::Confirm);
+        assert_eq!(menu.commit(vm.state_mut()),Some(1));
+        vm.acknowledge().unwrap();
+        assert_eq!(vm.step(4).unwrap(),StepOutcome::Ended);
+        assert_eq!(vm.state().int(5),1);
+    }
+
+    #[test]
+    fn restore_rejects_an_offset_inside_a_record_before_mutating() {
+        let mut vm = vm_for(&[Instr::new(opcode("END"), 0, Vec::new())]);
+        vm.state_mut().set_int(17, 91);
+        let before = vm.script_position();
+        let bytes = script(&[Instr::new(opcode("END"), 0, Vec::new())]);
+        vm.set_loader(move |_| Ok(bytes.clone()));
+        let invalid = crate::save::native::NativeScriptPosition {
+            script_slot: 2, script_offset: 1,
+        };
+        assert!(vm.restore_snapshot(State::new(), scene::Scene::new(), Some("other"), Some(invalid)).is_err());
+        assert_eq!(vm.script_position(), before);
+        assert_eq!(vm.state().int(17), 91);
+        assert_eq!(vm.script_name().as_deref(), Some("test"));
+    }
+
+    #[test]
+    fn effect_wait_yields_then_observes_only_the_named_channel() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("SE_WAIT"), 0, vec![3]),
+            Instr::new(opcode("END"), 0, Vec::new()),
+        ]);
+        vm.set_host_blocking(true);
+        let waiting = StepOutcome::Waiting { until_micros: SCAN_WAIT_NO_DEADLINE };
+        assert_eq!(vm.step(8).unwrap(), waiting);
+        vm.set_effect_channels((1 << 3) | (1 << 9));
+        assert_eq!(vm.step(8).unwrap(), waiting);
+        vm.set_effect_channels(1 << 9);
+        assert_eq!(vm.step(8).unwrap(), StepOutcome::Ended);
     }
 
     fn second_profile() -> ScriptProfile {
@@ -2565,6 +2927,40 @@ mod tests {
             ));
             assert_eq!(unresolved, 0);
         }
+    }
+
+    #[test]
+    fn dismiss_task_pops_one_caller_without_advancing_or_writing_a_result() {
+        let mut vm = vm_for(&[
+            Instr::new(opcode("GOSUB"), 0, vec![0,0,14,0,0,0]),
+            Instr::new(opcode("END"),0,vec![]),
+            Instr::new(opcode("TASK"),0,vec![3,0,11,0]),
+            Instr::new(opcode("TASK"),0,vec![4,0]),
+        ]);
+        vm.set_task_blocking(true);
+        vm.state_mut().set_int(11,17);
+        assert!(vm.dismiss_task().is_err());
+        assert_eq!(vm.step(4).unwrap(),StepOutcome::Task{id:3});
+        assert_eq!(vm.return_stack().len(),1);
+        vm.dismiss_task().unwrap();
+        assert_eq!(vm.state().int(11),17);
+        assert!(vm.return_stack().is_empty());
+        assert_eq!(vm.step(1).unwrap(),StepOutcome::Ended);
+        assert!(vm.pending_task().is_none());
+    }
+
+    #[test]
+    fn dismiss_without_a_caller_preserves_the_task() {
+        let mut vm=vm_for(&[
+            Instr::new(opcode("TASK"),0,vec![3,0]),
+            Instr::new(opcode("END"),0,vec![]),
+        ]);
+        vm.set_task_blocking(true);
+        assert_eq!(vm.step(1).unwrap(),StepOutcome::Task{id:3});
+        assert!(vm.dismiss_task().is_err());
+        assert_eq!(vm.step(1).unwrap(),StepOutcome::Task{id:3});
+        vm.finish_pending_task(None).unwrap();
+        assert_eq!(vm.step(1).unwrap(),StepOutcome::Ended);
     }
 
     #[test]

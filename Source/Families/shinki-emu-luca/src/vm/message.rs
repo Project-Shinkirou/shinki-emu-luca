@@ -36,6 +36,9 @@ pub struct Message {
 /// One decoded `SELECT` record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Select {
+    /// First result returned to the script. Selector indices and dialog
+    /// button numbers have different origins.
+    pub result_base: u16,
     /// Destination variable for the chosen index.
     pub variable: u16,
     /// Japanese, English and Chinese text slots; `$d` separates choices.
@@ -130,6 +133,10 @@ pub enum EventKind {
 pub struct Event {
     /// Identity of the script the instruction belongs to.
     pub script: u32,
+    /// Stable package slot, or zero when no package resolver was supplied.
+    pub script_slot: u32,
+    /// A validated reference into the owner's declaration table.
+    pub flag_tag: Option<u16>,
     /// Byte offset of the record inside the script entry.
     pub pos: usize,
     pub kind: EventKind,
@@ -174,6 +181,7 @@ pub fn decode_with(
             | Sem::MessageArSet
             | Sem::FadeWindow
             | Sem::Select
+            | Sem::Dialog
             | Sem::CloseWindow
             | Sem::LogBegin
             | Sem::LogBreak
@@ -201,6 +209,8 @@ pub fn decode_with(
         Sem::MessageArSet => decode_message_ar_set(body),
         Sem::FadeWindow => decode_fade_window(body, profile.is_second_recorded_variant()),
         Sem::Select => decode_select(body, layout),
+        Sem::Dialog if !profile.is_second_recorded_variant() => decode_dialog(body),
+        Sem::Dialog => Ok(Decoded::NotHandled),
         Sem::CloseWindow => Ok(decode_close_window(
             body,
             profile.is_second_recorded_variant(),
@@ -298,11 +308,33 @@ fn decode_message(
     })))
 }
 
+fn decode_dialog(body:&[u8]) -> Result<Decoded,LucaError> {
+    let Some(([a,b,8,0],rest)) = body.split_at_checked(4) else {
+        return Ok(Decoded::Unrecorded("DIALOG has no recognized button layout"));
+    };
+    let Some((text, [])) = take_text16(rest)? else {
+        return Ok(Decoded::Unrecorded("DIALOG labels must occupy one UTF-16 field"));
+    };
+    let labels:Vec<_>=text.lines().collect();
+    if labels.is_empty() || labels.iter().any(|v|v.is_empty()){
+        return Ok(Decoded::Unrecorded("DIALOG contains an empty label"));
+    }
+    let choices=u16::try_from(labels.len()).map_err(|_|LucaError::Invalid("too many dialog choices".into()))?;
+    Ok(Decoded::Event(EventKind::Select(Select{
+        result_base: 1,
+        variable:u16::from_le_bytes([*a,*b]),
+        texts:[labels.join("$d"), String::new(), String::new()],
+        choices,
+    })))
+}
+
 fn decode_select(body: &[u8], layout: ScriptLayout) -> Result<Decoded, LucaError> {
     if let Some((header, mut rest)) = body.split_at_checked(8) {
         let variable = u16::from_le_bytes([header[0], header[1]]);
         let count = u16::from_le_bytes([header[6], header[7]]);
-        if count > 0 {
+        // In the multilingual layout this word is a tag in group 1.
+        // A counted form must fit at least one length word per choice.
+        if count > 0 && usize::from(count) <= rest.len().saturating_sub(4) / 2 {
             let mut labels = Vec::with_capacity(usize::from(count));
             let mut valid = true;
             for _ in 0..count {
@@ -319,6 +351,7 @@ fn decode_select(body: &[u8], layout: ScriptLayout) -> Result<Decoded, LucaError
             }
             if valid && rest.len() == 4 {
                 return Ok(Decoded::Event(EventKind::Select(Select {
+                    result_base: 0,
                     variable,
                     texts: [labels.join("$d"), String::new(), String::new()],
                     choices: count,
@@ -361,6 +394,7 @@ fn decode_select(body: &[u8], layout: ScriptLayout) -> Result<Decoded, LucaError
     }
     let choices = u16::from_le_bytes([trailer[2], trailer[3]]);
     Ok(Decoded::Event(EventKind::Select(Select {
+        result_base: 0,
         variable,
         texts,
         choices,

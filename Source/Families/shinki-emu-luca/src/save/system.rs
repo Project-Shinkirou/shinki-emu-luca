@@ -222,6 +222,14 @@ impl SaveSlotSummary {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ReadHistory {
+    all: bool,
+    seen: BTreeSet<(u16,u16)>,
+    #[serde(default)]
+    choices:BTreeSet<(u16,u16,u16)>,
+}
+
 /// Persisted progress shared by clear-save, gallery unlock, voice collection
 /// and save-data management.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +237,23 @@ impl SaveSlotSummary {
 pub struct SystemProgress {
     pub version: u32,
     pub cleared: bool,
+    /// Read messages by declared script slot and 14-bit message index.
+    /// These are core-side records and never alter an imported native file.
+    pub read_messages: BTreeSet<(u16, u16)>,
+    pub selected_choices:BTreeSet<(u16,u16,u16)>,
+    pub all_messages_read: bool,
+    #[serde(skip_serializing_if="Option::is_none")]
+    read_edition:Option<String>,
+    #[serde(skip_serializing_if="BTreeMap::is_empty")]
+    other_editions:BTreeMap<String,ReadHistory>,
+    pub gallery_locked: BTreeSet<u16>,
+    pub music_locked: BTreeSet<u32>,
+    /// Script globals whose persistent semantics are selected by the profile.
+    pub globals: BTreeMap<u16, i32>,
+    #[serde(skip_serializing_if="String::is_empty")]
+    preferences:String,
+    pub music_unlocked: BTreeSet<u32>,
+    pub trophies: BTreeSet<u16>,
     pub clear_count: u32,
     pub gallery_unlocked: BTreeSet<u32>,
     pub voice_favorites: BTreeSet<u32>,
@@ -242,6 +267,17 @@ impl Default for SystemProgress {
         Self {
             version: SYSTEM_SIDECAR_VERSION,
             cleared: false,
+            read_messages: BTreeSet::new(),
+            selected_choices: BTreeSet::new(),
+            all_messages_read: false,
+            read_edition:None,
+            other_editions:BTreeMap::new(),
+            gallery_locked: BTreeSet::new(),
+            music_locked: BTreeSet::new(),
+            globals: BTreeMap::new(),
+            preferences:String::new(),
+            music_unlocked: BTreeSet::new(),
+            trophies: BTreeSet::new(),
             clear_count: 0,
             gallery_unlocked: BTreeSet::new(),
             voice_favorites: BTreeSet::new(),
@@ -344,13 +380,89 @@ impl SystemDataStore {
         self.native = native;
     }
 
+    pub(crate) fn merge_read_messages(&mut self, messages: &mut BTreeSet<(u16, u16)>) {
+        self.progress.read_messages.append(messages);
+    }
+
+    pub(crate) fn merge_choices(&mut self,choices:&BTreeSet<(u16,u16,u16)>)->bool{
+        let n=self.progress.selected_choices.len();
+        self.progress.selected_choices.extend(choices.iter().copied());
+        n!=self.progress.selected_choices.len()
+    }
+
+    /// A message inserted by another edition changes subsequent indices.
+    /// Keep the active bank readable by older cores and retain the others.
+    pub(crate) fn select_read_edition(&mut self,id:&str) {
+        let p=&mut self.progress;
+        if p.read_edition.as_deref()==Some(id){return;}
+        let Some(old)=p.read_edition.replace(id.to_owned()) else{return;};
+        let next=p.other_editions.remove(id).unwrap_or_default();
+        let previous=ReadHistory{
+            all:std::mem::replace(&mut p.all_messages_read,next.all),
+            seen:std::mem::replace(&mut p.read_messages,next.seen),
+            choices:std::mem::replace(&mut p.selected_choices,next.choices),
+        };
+        p.other_editions.insert(old,previous);
+    }
+
+    pub(crate) fn replace_read_history(&mut self, read:bool) {
+        self.progress.read_messages.clear();
+        self.progress.selected_choices.clear();
+        self.progress.all_messages_read=read;
+    }
+
+    pub(crate) fn confirmed_preferences(directory:&Path)->Result<Option<String>,LucaError>{
+        let Some(raw)=read_optional_sidecar(directory)? else{return Ok(None)};
+        let document=decode_sidecar_document(&raw)?;
+        let prefs=decode_progress(&document)?.preferences;
+        Ok((!prefs.is_empty()).then_some(prefs))
+    }
+
+    pub(crate) fn set_preferences(&mut self,prefs:String)->bool{
+        if self.progress.preferences==prefs{return false}
+        self.progress.preferences=prefs;
+        true
+    }
+
+    pub(crate) fn set_global(&mut self, id: u16, value: i32) -> bool {
+        self.progress.globals.insert(id, value) != Some(value)
+    }
+
+    pub(crate) fn merge_unlocks(&mut self, state: &crate::vm::state::State) -> bool {
+        let (images, music) = state.unlocks();
+        let p = &mut self.progress;
+        let mut dirty = false;
+        for id in images {
+            dirty |= p.gallery_locked.remove(&id);
+            dirty |= p.gallery_unlocked.insert(u32::from(id));
+        }
+        for id in music {
+            dirty |= p.music_locked.remove(&id);
+            dirty |= p.music_unlocked.insert(id);
+        }
+        for &id in &state.cleared_cg {
+            dirty |= p.gallery_unlocked.remove(&u32::from(id));
+            dirty |= p.gallery_locked.insert(id);
+        }
+        for &id in &state.cleared_bgm {
+            dirty |= p.music_unlocked.remove(&id);
+            dirty |= p.music_locked.insert(id);
+        }
+        let before = p.trophies.len();
+        p.trophies.extend(state.trophies.iter().copied());
+        dirty || before != p.trophies.len()
+    }
+
     pub fn progress(&self) -> &SystemProgress {
         &self.progress
     }
 
     /// Reset the shared progress record to its initial values.
     pub fn reset_progress(&mut self) {
-        self.progress = SystemProgress::default();
+        self.progress = SystemProgress {
+            preferences:std::mem::take(&mut self.progress.preferences),
+            ..SystemProgress::default()
+        };
     }
 
     /// Record a clear; returns whether this transitioned from uncleared.
@@ -406,6 +518,11 @@ impl SystemDataStore {
 
     /// Record one save slot for save-data management listings.
     pub fn register_slot(&mut self, slot: &NativeSlotImport) {
+        if self.progress.save_slots.get(&slot.slot).is_some_and(|old| {
+            old.payload_hash!=slot.container.raw_hash || old.payload_bytes!=slot.container.raw.len()
+        }) {
+            self.slot_states.remove(&slot.slot);
+        }
         self.progress
             .save_slots
             .insert(slot.slot, SaveSlotSummary::of_slot(slot));
@@ -667,3 +784,28 @@ fn decode_slot_states(
 
 
 
+
+
+#[cfg(test)]
+mod read_edition_tests {
+    use super::*;
+
+    #[test]
+    fn changing_an_edition_never_applies_shifted_read_tags_to_a_new_script() {
+        let mut store=SystemDataStore::default();
+        store.select_read_edition("old");
+        store.merge_read_messages(&mut BTreeSet::from([(7,42)]));
+        assert!(store.set_global(21,4));
+        store.select_read_edition("new");
+        assert!(store.progress().read_messages.is_empty());
+        assert_eq!(store.progress().globals.get(&21),Some(&4));
+        store.replace_read_history(true);
+        let data=store.encode_sidecar().unwrap();
+        let mut restored=SystemDataStore{progress:decode_progress(&decode_sidecar_document(&data).unwrap()).unwrap(),..Default::default()};
+        restored.select_read_edition("old");
+        assert!(!restored.progress().all_messages_read);
+        assert_eq!(restored.progress().read_messages,BTreeSet::from([(7,42)]));
+        restored.select_read_edition("new");
+        assert!(restored.progress().all_messages_read);
+    }
+}

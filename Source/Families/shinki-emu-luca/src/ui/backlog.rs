@@ -25,7 +25,7 @@ const LIGHT_TEXT_LUMINANCE: f32 = 0.55;
 const FALLBACK_UNITS: u32 = 40;
 
 /// Origin of one recorded message-log entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BacklogKind {
     Message,
     Choice,

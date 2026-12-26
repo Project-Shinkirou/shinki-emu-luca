@@ -11,7 +11,7 @@ own source is licensed under `MIT OR Apache-2.0`; the complete texts are in
 
 The core links crates from
 <https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit> pinned at revision
-`86b061971e5cd4e6a249e9d159ab939128d3d086`:
+`d6606c3ba475ada1dc6947c883eb70a29b8c57e4`:
 
 - `shinki-emu-abi` — Apache-2.0.
 - `shinki-emu-build` — Apache-2.0 (build-time only).

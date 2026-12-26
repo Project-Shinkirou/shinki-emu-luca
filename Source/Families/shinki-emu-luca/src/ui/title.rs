@@ -17,6 +17,7 @@ use crate::exe::{EngineProfile, TitleTaskClassFacts};
 use crate::profile::{AudioWord, AudioWordKind, ResourceIndex};
 
 use super::{DestRect, MenuItem, MenuStrip, PlacedImage, SourceRect, TitleScreen};
+pub(crate) mod pages;
 
 /// Semantic category of a title asset selected from the executable's title
 /// task references.
@@ -74,6 +75,8 @@ pub struct TitleMovieLayer {
 pub enum TitleMenuAction {
     /// Entering the game scenario.
     Start,
+    /// Start the original boot script with a declared entry selector.
+    Scenario {variable:u16,value:i32},
     /// A later system task entry point named by the title task data.
     Task(String),
     /// No task entry was present in the executable profile.
@@ -84,6 +87,7 @@ impl TitleMenuAction {
     pub fn label(&self) -> String {
         match self {
             Self::Start => "start".to_string(),
+            Self::Scenario {variable,value}=>format!("scenario-{variable}-{value}"),
             Self::Task(name) => name.clone(),
             Self::Unmapped => "unmapped".to_string(),
         }
@@ -397,11 +401,17 @@ pub fn discover_with_names_layout(
 ) -> Discovery {
     let mut diagnostics = TitleDiagnostics::default();
     let facts = profile.map(EngineProfile::title_facts);
+    let assets = profile.and_then(EngineProfile::behavior)
+        .and_then(|profile| profile.title_assets.as_ref());
 
     let mut candidates: Vec<Candidate> = Vec::new();
     for name in names {
         let name = name.clone();
         let lower = base_name(&name).to_ascii_lowercase();
+        if assets.is_some_and(|model| !model.layers.iter()
+            .any(|layer| layer.eq_ignore_ascii_case(&lower))) {
+            continue;
+        }
         let Some(role) = role_for_name(&lower) else {
             continue;
         };
@@ -434,7 +444,19 @@ pub fn discover_with_names_layout(
     let mut refs: BTreeMap<u16, u32> = BTreeMap::new();
     let mut task_refs_map: BTreeMap<String, u32> = BTreeMap::new();
     let mut audio_refs_map: BTreeMap<u32, u32> = BTreeMap::new();
-    if let Some(facts) = facts {
+    if let Some(assets) = assets {
+        for (order, name) in assets.layers.iter().enumerate() {
+            if let Some(id) = index.image_word_of(name) {
+                refs.insert(id, order as u32);
+            }
+        }
+        if let Some(name) = &assets.bgm
+            && let Some(track) = index.audio_words_of_kind(AudioWordKind::Music)
+                .into_iter().find(|word| word.name.eq_ignore_ascii_case(name))
+        {
+            audio_refs_map.insert(track.word, 0);
+        }
+    } else if let Some(facts) = facts {
         if !facts.task_classes.is_empty() {
             let trusted: Vec<&TitleTaskClassFacts> = facts
                 .task_classes
@@ -488,7 +510,8 @@ pub fn discover_with_names_layout(
     for mut candidate in candidates {
         let reference = match refs.get(&candidate.id) {
             Some(rva) => *rva,
-            None if fallback => 0,
+            None if fallback && (candidate.role != TitleRole::Effect ||
+                has_token(&base_name(&candidate.name).to_ascii_lowercase(), &["title", "tm"])) => 0,
             None => {
                 diagnostics.unreferenced_role_assets += 1;
                 continue;
@@ -899,7 +922,19 @@ pub fn discover_with_names_layout(
     diagnostics.menu_tasks = menu_task_names.len();
     let mut menu_routes: Vec<TitleMenuAction> = Vec::with_capacity(items.len());
     for index in 0..items.len() {
-        if index == 0 {
+        if let Some(route) = assets.filter(|a| a.routes.len() == items.len())
+            .and_then(|a| a.routes.get(index))
+        {
+            if route.eq_ignore_ascii_case("start") {
+                menu_routes.push(TitleMenuAction::Start);
+            } else if profile.is_some_and(|p| p.has_task(route)) {
+                menu_routes.push(TitleMenuAction::Task(route.clone()));
+                diagnostics.menu_tasks += 1;
+            } else {
+                diagnostics.unrouted_menu_items += 1;
+                menu_routes.push(TitleMenuAction::Unmapped);
+            }
+        } else if index == 0 {
             menu_routes.push(TitleMenuAction::Start);
         } else if let Some(task) = menu_task_names.get(index - 1) {
             menu_routes.push(TitleMenuAction::Task(task.clone()));
@@ -963,6 +998,7 @@ pub fn discover_with_names_layout(
         animation,
         audio,
         menu_routes,
+        alternate:None,
         transition_ticks,
         items,
         design_scale,
@@ -1472,7 +1508,9 @@ pub fn draw_title_animated_with_snow(
                 .items
                 .first()
                 .is_some_and(|first| menu.items.iter().all(|item| item.normal_dest.y == first.normal_dest.y));
-            if horizontal {
+            if let Some(flip)=&title.alternate {
+                flip.draw(canvas,arrow);
+            } else if horizontal {
                 draw_image(
                     canvas,
                     &arrow.image,

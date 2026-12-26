@@ -19,7 +19,7 @@ use shinki_emu_sdk::runtime as runtime;
 
 use crate::config::GlobalConfig;
 use crate::discovery::{
-    BootConfig, BootFailure, discover_boot_script_with, discover_engine_image,
+    BootConfig, BootFailure, discover_boot_script_with, discover_engine,
     resolve_script_profile,
 };
 use crate::family;
@@ -29,16 +29,6 @@ use crate::session::{MAX_INPUT_EVENTS, Session, resource_root};
 /// Longest UTF-8 path accepted from the host.
 const PATH_LIMIT: usize = 32_768;
 
-fn scan_relative_path(root: &Path, relative: &str) -> Option<PathBuf> {
-    let mut out = root.to_path_buf();
-    for segment in relative.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return None;
-        }
-        out.push(segment);
-    }
-    Some(out)
-}
 // Probe game IDs stay reachable until the next ordinary module call.
 thread_local! {
     static PROBE_GAME_ID: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
@@ -245,7 +235,10 @@ fn build_descriptor() -> abi::Descriptor {
         family_id: leak_bytes(&descriptor.family_id),
         plugin_id: leak_bytes(&descriptor.plugin_id),
         version: leak_bytes(&descriptor.version),
-        capabilities: abi::CAP_CPU_SURFACE | abi::CAP_RENDER_EXTENT,
+        behavior: Some(abi::behaviors!(
+            abi::CAP_CPU_SURFACE => 1,
+            abi::CAP_RENDER_EXTENT => 1,
+        )),
         formats: formats.as_ptr(),
         format_count: formats.len(),
         configuration: configuration.as_ptr(),
@@ -355,6 +348,13 @@ fn audio_device_from_config(config: &[runtime::ConfigEntry]) -> crate::audio::ou
         .unwrap_or(crate::audio::output::AudioDevice::Native)
 }
 
+fn config_bool(config:&[runtime::ConfigEntry],id:&str)->Option<bool>{
+    config.iter().find(|field|field.id==id).and_then(|entry|match &entry.value{
+        runtime::ConfigValue::Bool(value)=>Some(*value),
+        _=>None
+    })
+}
+
 fn config_string<'a>(config: &'a [runtime::ConfigEntry], id: &str) -> Option<&'a str> {
     config
         .iter()
@@ -447,9 +447,12 @@ unsafe extern "C" fn open(
         let host = host_directories(request)?;
 
         let descriptor = descriptor_storage().descriptor;
+        // The descriptor and behavior query live in this module for its lifetime.
+        let supports_extent = unsafe { descriptor.supports(abi::CAP_RENDER_EXTENT, 1) }
+            .map_err(|_| invalid("LUCA_REQUEST", "render behavior is invalid"))?;
         descriptor
             .render
-            .validate_request(descriptor.capabilities, request.render_extent)
+            .validate_request(supports_extent, request.render_extent)
             .map_err(|_| invalid("LUCA_REQUEST", "render extent is not supported"))?;
         let requested_extent = request.render_extent;
         let entries = unsafe { shinki_emu_sdk::native::config_entries(descriptor, request) }
@@ -486,18 +489,17 @@ unsafe extern "C" fn open(
         .map_err(|_| invalid("LUCA_DIRECTORY", "save directory is invalid"))?;
         let script_root = config_string(&resolved, family::SCRIPT_ROOT).unwrap_or("");
         let resource_root = resource_root(script_root, Path::new(game_path));
-        let engine_image = discover_engine_image(Path::new(game_path));
+        let engine_image = discover_engine(Path::new(game_path));
         let executable_directory = engine_image
             .as_ref()
-            .and_then(|(path, _)| path.parent().map(Path::to_path_buf));
-        let engine = engine_image
-            .as_ref()
-            .and_then(|(_, image)| crate::exe::EngineProfile::from_exe(image).ok());
+            .and_then(|(path, _, _)| path.parent().map(Path::to_path_buf));
         let resources = match engine_image.as_ref() {
-            Some((_, image)) => ResourceIndex::open_with_exe(&resource_root, image).ok(),
+            Some((_, image, _)) => ResourceIndex::open_with_exe(&resource_root, image).ok(),
             None => ResourceIndex::open(&resource_root).ok(),
         }
         .map(|index| Arc::new(Mutex::new(index)));
+        let engine = engine_image.map(|(_, _, profile)| profile);
+        check_cancelled(request.host.cancellation, request.session_epoch)?;
         let profile = resolve_script_profile(engine.as_ref(), &resource_root);
         let discovery = discover_boot_script_with(
             &resource_root,
@@ -535,21 +537,12 @@ unsafe extern "C" fn open(
                 config.screen.frame_width = Some(requested_extent.width);
                 config.screen.frame_height = Some(requested_extent.height);
             }
+            config.font_fallback=config_bool(&resolved,family::FONT_FALLBACK).unwrap_or(true);
+            config.skip_movies=config_bool(&resolved,family::SKIP_MOVIE).unwrap_or(false);
             config
         });
-        if let Some(scan) = system_scan.as_ref() {
-            let mut native_targets = Vec::new();
-            for file in &scan.files {
-                let Some(path) = scan_relative_path(Path::new(game_path), &file.relative) else {
-                    continue;
-                };
-                let lower = file.name.to_ascii_lowercase();
-                if matches!(lower.as_str(), "config.dat" | "config2.dat") {
-                    native_targets.push(path);
-                }
-            }
-            session.set_config_targets(native_targets);
-        }
+        // Scanning for defaults does not grant a write target in the
+        // game directory. Confirmed changes go to the host save root.
         match (discovery.script, resources) {
             (Some(boot), Some(resources)) => {
                 session.attach_boot_script_with_config(
@@ -561,12 +554,12 @@ unsafe extern "C" fn open(
                 );
             }
             (Some(_), None) => {
-                session.record_boot_failure(BootFailure::ResourcesUnavailable);
+                return Err(NativeFailure::new(abi::CORE_ERROR,"LUCA_RESOURCES",
+                    BootFailure::ResourcesUnavailable.code()));
             }
             (None, _) => {
-                if let Some(failure) = discovery.failure {
-                    session.record_boot_failure(failure);
-                }
+                return Err(NativeFailure::new(abi::CORE_ERROR,"LUCA_BOOT",
+                    discovery.failure.unwrap_or(BootFailure::NoDecodableEntry).code()));
             }
         }
         let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
@@ -705,6 +698,39 @@ static DYNAMIC_RENDER_EXTENT: abi::DynamicRenderExtentV1 = abi::DynamicRenderExt
     request: Some(dynamic_render_extent),
 };
 
+unsafe extern "C" fn dispatch_routed(
+    handle: abi::Session,
+    event: *const abi::RoutedInput,
+    handled: *mut u32,
+    error: *mut abi::Error,
+) -> abi::Status {
+    boundary(error, || {
+        if handled.is_null() || !handled.is_aligned() {
+            return Err(invalid("LUCA_REQUEST", "input result is required"));
+        }
+        unsafe { handled.write(0) };
+        if event.is_null() || !event.is_aligned() {
+            return Err(invalid("LUCA_REQUEST", "routed input is required"));
+        }
+        let accepted = live_session(handle)?.routed_input(unsafe { event.read() })?;
+        unsafe { handled.write(u32::from(accepted)) };
+        Ok(())
+    })
+}
+
+static INPUT_PROFILE: abi::InputV1 = abi::InputV1 {
+    header: abi::Header::of::<abi::InputV1>(),
+    mode: abi::INPUT_CONTACT,
+    flags: abi::PREFER_TOUCH | abi::HANDLE_BACK,
+    tap: 0,
+    swipe_up: 0,
+    dispatch: Some(dispatch_routed),
+};
+static POINTER_CANCEL: abi::Header = abi::Header::of::<abi::Header>();
+// The gamepad v1 marker has an explicit endpoint version. The other two
+// tables above carry the base ABI version inside the returned header.
+static GAMEPAD: abi::Header = abi::Header { version: 1, ..abi::Header::of::<abi::Header>() };
+
 unsafe extern "C" fn extension(
     name: abi::Bytes,
     version: u32,
@@ -721,6 +747,18 @@ unsafe extern "C" fn extension(
         Some(frame)
     );
     let selector = unsafe { name.as_slice(128) }.unwrap_or_default();
+    if selector == abi::INPUT_EXTENSION && version == abi::INPUT_VERSION {
+        unsafe { output.write(ptr::from_ref(&INPUT_PROFILE).cast()) };
+        return abi::OK;
+    }
+    if selector == abi::INPUT_POINTER_CANCEL_EXTENSION && version == abi::INPUT_POINTER_CANCEL_VERSION {
+        unsafe { output.write(ptr::from_ref(&POINTER_CANCEL).cast()) };
+        return abi::OK;
+    }
+    if selector == b"shinki.emu.gamepad" && version == GAMEPAD.version {
+        unsafe { output.write(ptr::from_ref(&GAMEPAD).cast()) };
+        return abi::OK;
+    }
     if selector == abi::DYNAMIC_RENDER_EXTENT_EXTENSION
         && version == abi::DynamicRenderExtentV1::HEADER.version
     {
@@ -770,7 +808,8 @@ mod tests {
                 block_size: 256,
                 id_start: 0,
                 subdir: Some("script".to_string()),
-                entries: vec![PakEntry::new("entry0".to_string(), vec![1, 2, 3, 4])],
+                entries: vec![PakEntry::new("entry0".to_string(),
+                    crate::fixtures::script(&[crate::fixtures::Instr::new(25,0,vec![])]))],
             });
             fs::write(path.join("files").join("script").join("SCRIPT.PAK"), pak)
                 .expect("temp package");
@@ -809,13 +848,22 @@ mod tests {
         }
     }
 
+    const NULL_DEVICE:abi::ConfigEntry=abi::ConfigEntry{
+        id:abi::Bytes::from_static(b"headless_audio_device"),
+        value:abi::ConfigValue{
+            kind:abi::VALUE_ENUM,reserved:0,integer:0,number:0.,
+            text:abi::Bytes::from_static(b"nullaudiodevice"),
+        }
+    };
+
     fn request(path: &Path, cancelled: &AtomicBool) -> abi::OpenRequest {
+        let fields:&'static [abi::ConfigEntry]=&[NULL_DEVICE];
         abi::OpenRequest {
             header: abi::Header::of::<abi::OpenRequest>(),
             game_path: abi::Bytes::new(path.to_str().expect("utf-8 path").as_bytes()),
             session_epoch: 7,
-            configuration: ptr::null(),
-            configuration_count: 0,
+            configuration: fields.as_ptr(),
+            configuration_count: fields.len(),
             window: abi::WindowState {
                 drawable_width: 1920,
                 drawable_height: 1080,
@@ -885,6 +933,29 @@ mod tests {
         let lookup = api.extension.expect("extension dispatch is exported");
 
         let mut raw: *const c_void = ptr::dangling();
+        for (name, expected) in [
+            (abi::INPUT_EXTENSION, abi::Header::of::<abi::InputV1>()),
+            (abi::INPUT_POINTER_CANCEL_EXTENSION, abi::Header::of::<abi::Header>()),
+            (&b"shinki.emu.gamepad"[..], GAMEPAD),
+        ] {
+            assert_eq!(unsafe { lookup(abi::Bytes::new(name), 1, &mut raw) }, abi::OK);
+            assert!(!raw.is_null());
+            let header = unsafe { *raw.cast::<abi::Header>() };
+            assert_eq!((header.version, header.size), (expected.version, expected.size));
+            if name == abi::INPUT_EXTENSION {
+                let table = unsafe { *raw.cast::<abi::InputV1>() };
+                assert!(table.valid());
+                assert_eq!(table.mode, abi::INPUT_CONTACT);
+                assert_eq!(table.flags, abi::PREFER_TOUCH | abi::HANDLE_BACK);
+                let mut handled = 1;
+                assert_eq!(unsafe {
+                    table.dispatch.unwrap()(ptr::null_mut(), ptr::null(), &mut handled, ptr::null_mut())
+                }, abi::INVALID_ARGUMENT);
+                assert_eq!(handled, 0);
+            }
+            assert_eq!(unsafe {lookup(abi::Bytes::new(name), 2, &mut raw)}, abi::UNSUPPORTED);
+            assert!(raw.is_null());
+        }
         assert_eq!(
             unsafe { lookup(abi::Bytes::new(abi::DIAGNOSTICS_EXTENSION), 1, &mut raw) },
             abi::OK
@@ -906,19 +977,21 @@ mod tests {
         );
 
         let descriptor = &descriptor_storage().descriptor;
-        assert_ne!(descriptor.capabilities & abi::CAP_RENDER_EXTENT, 0);
+        assert_eq!(unsafe { descriptor.supports(abi::CAP_CPU_SURFACE, 1) }, Ok(true));
+        let extent = unsafe { descriptor.supports(abi::CAP_RENDER_EXTENT, 1) }.unwrap();
+        assert!(extent);
         descriptor
             .render
-            .validate(descriptor.capabilities)
+            .validate(extent)
             .expect("render extent support validates");
         descriptor
             .render
-            .validate_request(descriptor.capabilities, abi::Extent { width: 3840, height: 2160 })
+            .validate_request(extent, abi::Extent { width: 3840, height: 2160 })
             .expect("4k extent accepted");
         assert!(
             descriptor
                 .render
-                .validate_request(descriptor.capabilities, abi::Extent { width: 3841, height: 2160 })
+                .validate_request(extent, abi::Extent { width: 3841, height: 2160 })
                 .is_err()
         );
         let mut extent_raw: *const c_void = ptr::dangling();
@@ -1031,7 +1104,7 @@ mod tests {
         unsafe { descriptor.validate() }.expect("ABI descriptor validates");
         assert_eq!(
             unsafe { descriptor.family_id.text(64) },
-            Ok("luca")
+            Ok("luca-system")
         );
         assert_eq!(
             unsafe { descriptor.plugin_id.text(64) },
@@ -1041,7 +1114,7 @@ mod tests {
         assert_eq!(descriptor.configuration_count, 5);
         let formats = unsafe { abi::borrowed_array(descriptor.formats, 1, 8) }
             .expect("formats readable");
-        assert_eq!(unsafe { formats[0].text(64) }, Ok("luca.pak"));
+        assert_eq!(unsafe { formats[0].text(64) }, Ok("luca-system.pak"));
         let fields = unsafe {
             abi::borrowed_array(
                 descriptor.configuration,
@@ -1051,6 +1124,23 @@ mod tests {
         }
         .expect("configuration readable");
         unsafe { abi::validate_config(fields, &[]) }.expect("empty config is valid");
+    }
+
+    #[test]
+    fn invalid_script_package_never_publishes_a_session() {
+        let root=TempRoot::new("invalid-script");
+        let path=root.path().join("files").join("script").join("SCRIPT.PAK");
+        let invalid=build_pak(&PakPlan{
+            flags:0x080b_0601,block_size:256,id_start:0,subdir:Some("script".to_string()),
+            entries:vec![PakEntry::new("entry0".to_string(),vec![1,2,3,4])],
+        });
+        fs::write(path,invalid).unwrap();
+        let cancelled=AtomicBool::new(false);
+        let req=request(root.path(),&cancelled);
+        let (status,output,error)=open_request(&req);
+        assert_eq!(status,abi::CORE_ERROR);
+        assert!(output.session.is_null());
+        assert_eq!(&error.code[..error.code_len as usize],b"LUCA_BOOT");
     }
 
     #[test]
@@ -1085,8 +1175,9 @@ mod tests {
         };
         for entry in [unknown, wrong_type, bad_bool] {
             let mut request = base;
-            request.configuration = ptr::from_ref(&entry);
-            request.configuration_count = 1;
+            let fields=[NULL_DEVICE,entry];
+            request.configuration = fields.as_ptr();
+            request.configuration_count = fields.len();
             let (status, output, error) = open_request(&request);
             assert_eq!(status, abi::INVALID_ARGUMENT);
             assert!(output.session.is_null());
@@ -1248,8 +1339,9 @@ mod tests {
             },
         };
         let mut configured = base;
-        configured.configuration = ptr::from_ref(&entry);
-        configured.configuration_count = 1;
+        let fields=[NULL_DEVICE,entry];
+        configured.configuration = fields.as_ptr();
+        configured.configuration_count = fields.len();
         let (status, configured_output, error) = open_request(&configured);
         assert_eq!(
             status,
@@ -1283,8 +1375,9 @@ mod tests {
             },
         };
         let mut escaping = base;
-        escaping.configuration = ptr::from_ref(&escape);
-        escaping.configuration_count = 1;
+        let fields=[NULL_DEVICE,escape];
+        escaping.configuration = fields.as_ptr();
+        escaping.configuration_count = fields.len();
         let (status, escaped, error) = open_request(&escaping);
         assert_eq!(status, abi::INVALID_ARGUMENT);
         assert!(escaped.session.is_null());

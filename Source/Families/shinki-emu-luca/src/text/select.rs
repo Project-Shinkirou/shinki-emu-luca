@@ -1,9 +1,9 @@
 //! Choice menus: `SELECT` item layout, hit testing and input normalisation.
 //!
 //! `tasks/LUCA-SPEC.md` §4.9.5 records the `SELECT` payload: a destination
-//! variable, three text slots and a declared choice count. The Japanese slot
-//! carries the choices separated by `$d`, which the message parser treats as a
-//! line break. This module splits that slot, wraps each choice with the same
+//! variable, three text slots and a declared choice count. The slots carry
+//! parallel choices separated by `$d`. This module preserves the original
+//! script indices while localizing labels and wraps each choice with the same
 //! layout engine as messages and routes keyboard, mouse and touch input
 //! through one action type so every path leaves the menu and the variable
 //! state in the same shape.
@@ -148,7 +148,7 @@ impl SelectMenu {
         width: u16,
         ruby_size: Option<u16>,
     ) -> Self {
-        Self::assemble(select, metrics, width, ruby_size, |segment| {
+        Self::assemble(select, metrics, width, ruby_size, |_, segment| {
             markup::resolve_choice_with(segment, |_| true)
         })
     }
@@ -164,9 +164,44 @@ impl SelectMenu {
         width: u16,
         ruby_size: Option<u16>,
     ) -> Self {
-        Self::assemble(select, metrics, width, ruby_size, |segment| {
-            markup::resolve_choice(segment, state)
+        Self::localized(select, &select.texts[0], state, metrics, width, ruby_size)
+    }
+
+    /// The primary slot defines the original indices and guards. A partial
+    /// translation cannot drop or reorder a branch.
+    pub fn localized(
+        select: &Select,
+        labels: &str,
+        state: &State,
+        metrics: &MetricsTable,
+        width: u16,
+        ruby_size: Option<u16>,
+    ) -> Self {
+        let translated: Vec<_> = labels.split("$d").collect();
+        let aligned = translated.len() == select.texts[0].split("$d").count();
+        Self::assemble(select, metrics, width, ruby_size, |choice, segment| {
+            let original = markup::resolve_choice(segment, state)?;
+            let translated = translated.get(choice)
+                .filter(|s| aligned && !s.trim().is_empty())
+                .and_then(|s| markup::resolve_choice(s, state));
+            Some(translated.unwrap_or(original))
         })
+    }
+
+    /// Headless input and logical selection must not depend on font discovery.
+    pub(crate) fn without_metrics(select:&Select, labels:&str, state:&State) -> Self {
+        let translation:Vec<_>=labels.split("$d").collect();
+        let aligned=translation.len()==select.texts[0].split("$d").count();
+        let items=select.texts[0].split("$d").enumerate().filter_map(|(i,line)| {
+            let original=markup::resolve_choice(line,state)?;
+            let text=translation.get(i)
+                .filter(|t|aligned && !t.trim().is_empty())
+                .and_then(|t|markup::resolve_choice(t,state))
+                .unwrap_or(original);
+            Some(SelectItem{choice:i+usize::from(select.result_base),text,
+                layout:Default::default(),rect:Rect::default()})
+        }).collect();
+        Self{variable:select.variable,items,chosen:None,focus:0}
     }
 
     fn assemble(
@@ -174,11 +209,11 @@ impl SelectMenu {
         metrics: &MetricsTable,
         width: u16,
         ruby_size: Option<u16>,
-        mut resolve: impl FnMut(&str) -> Option<String>,
+        mut resolve: impl FnMut(usize, &str) -> Option<String>,
     ) -> Self {
         let mut items = Vec::new();
         for (choice, segment) in select.texts[0].split("$d").enumerate() {
-            let Some(text) = resolve(segment) else {
+            let Some(text) = resolve(choice, segment) else {
                 continue;
             };
             let document = layout::parse(&text);
@@ -186,7 +221,7 @@ impl SelectMenu {
                 layout::wrap_with_ruby_at(&document, metrics, width, metrics.size(), ruby_size);
             items.push(SelectItem {
                 text,
-                choice,
+                choice: choice + usize::from(select.result_base),
                 layout,
                 rect: Rect::default(),
             });
@@ -249,8 +284,7 @@ impl SelectMenu {
         }
     }
 
-    /// Write the chosen choice's original zero-based index into the destination
-    /// variable.
+    /// Write the original result id, including the dialog's numbering base.
     pub fn commit(&self, state: &mut State) -> Option<usize> {
         let index = self.chosen?;
         let choice = self.items.get(index)?.choice;

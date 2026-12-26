@@ -464,6 +464,12 @@ pub fn decode_bgm_operands(body: &[u8]) -> Result<BgmOperands, &'static str> {
             Some(body[6]),
             Vec::new(),
         ),
+        9 => (
+            word32_le(body, 0) as i32,
+            Some(word16(body, 4)),
+            Some(body[6]),
+            body[7..].to_vec(),
+        ),
         12 => (
             word32_le(body, 0) as i32,
             None,
