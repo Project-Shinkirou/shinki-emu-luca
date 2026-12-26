@@ -28,6 +28,17 @@ The metadata in `.shinki/core.toml` supplies the plugin id and OpenHarmony
 producer/library names; `install-receipt.json` records the package slot and
 binds `core.json` through its manifest SHA-256.
 
+The iOS framework install name is
+`@rpath/shinki.emu.luca.framework/shinki.emu.luca`. The wrapper supplies
+this argument only when linking its iOS cdylib. For a checkout of the
+0.1.1 tag, set the equivalent target-specific flag before running the
+CoreKit signed-input build on a Mac with the iOS SDK.
+
+```sh
+export IPHONEOS_DEPLOYMENT_TARGET=16.0
+export CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-Clink-arg=-Wl,-install_name,@rpath/shinki.emu.luca.framework/shinki.emu.luca"
+```
+
 ## Installing
 
 Manager installs the packaged core ZIP from the core catalog, or through
