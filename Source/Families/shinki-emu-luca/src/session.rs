@@ -563,6 +563,7 @@ struct FrameClock {
 struct FrameClockSource(Arc<FrameClock>);
 
 impl FrameClock {
+    #[cfg(not(target_os = "emscripten"))]
     fn tick(&self) {
         self.now_micros
             .fetch_add(frame_micros(1), Ordering::Relaxed);
@@ -2879,6 +2880,9 @@ struct TitleMoviePlayer {
 
 impl TitleMoviePlayer {
     fn open(bytes: &[u8]) -> Result<Self, LucaError> {
+        if cfg!(target_os="emscripten") {
+            return Err(LucaError::Unsupported("threaded title video".into()));
+        }
         let mut decoder = MvtDecoder::open(bytes, MvtLoop::Forever)?;
         let Some(first) = decoder.next_blocking()? else {
             return Err(LucaError::Invalid(
@@ -8329,7 +8333,7 @@ impl Session {
 
     /// Create a session that uses the requested audio device.
     pub fn with_audio_device(session_epoch: u64, device: AudioDevice) -> Self {
-        if std::env::var_os("SHINKI_LUCA_FRAME_CLOCK").is_some() {
+        if cfg!(target_os="emscripten") || std::env::var_os("SHINKI_LUCA_FRAME_CLOCK").is_some() {
             let clock = Arc::new(FrameClock {
                 now_micros: AtomicU64::new(0),
             });
@@ -9454,12 +9458,18 @@ impl Session {
             return Err(cancelled());
         }
         self.check_identity(previous)?;
+        #[cfg(not(target_os = "emscripten"))]
         if let Some(clock) = self.frame_clock.as_ref() {
             clock.tick();
         }
-        let mut pump = self.lock_pump();
-        let now = pump.clock.now_micros();
-        pump.advance(now)?;
+        let pump = self.lock_pump();
+        #[cfg(not(target_os = "emscripten"))]
+        let mut pump = pump;
+        #[cfg(not(target_os = "emscripten"))]
+        {
+            let now = pump.clock.now_micros();
+            pump.advance(now)?;
+        }
         if previous.generation > pump.generation {
             return Err(stale("frame identity is ahead of the published generation"));
         }
@@ -9931,3 +9941,21 @@ mod tests {
 }
 
 
+
+#[cfg(target_os="emscripten")]
+impl Session {
+    pub(crate) fn web_advance(&self, micros: u64) -> Result<abi::FrameIdentity, NativeFailure> {
+        if self.is_cancelled() { return Err(cancelled()); }
+        if let Some(clock) = &self.frame_clock {
+            clock.now_micros.fetch_max(micros, Ordering::Relaxed);
+        }
+        let mut pump = self.lock_pump();
+        let now = pump.clock.now_micros();
+        pump.advance(now)?;
+        Ok(abi::FrameIdentity {
+            session_epoch: self.session_epoch,
+            output_epoch: self.output_epoch,
+            generation: pump.generation,
+        })
+    }
+}

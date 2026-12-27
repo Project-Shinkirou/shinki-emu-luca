@@ -7,20 +7,24 @@
 //! the real default device or the SDK's paced null endpoint, which consumes
 //! the same PCM timeline without requiring hardware.
 
+#[cfg(not(target_os = "emscripten"))]
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{
-    Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
+    Receiver, SyncSender, TrySendError, sync_channel,
 };
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
+#[cfg(not(target_os = "emscripten"))]
+use std::{thread, sync::mpsc::{RecvTimeoutError, TryRecvError}};
+#[cfg(not(target_os = "emscripten"))]
 use std::time::Duration;
 
 #[cfg(target_env = "ohos")]
 mod ohos;
 #[cfg(target_env = "ohos")]
 use ohos::NativeAudioOutput;
-#[cfg(not(target_env = "ohos"))]
+#[cfg(not(any(target_env = "ohos", target_arch="wasm32")))]
 use shinki_emu_sdk::NativeAudioOutput;
 
 use crate::audio::mixer::{
@@ -400,8 +404,18 @@ impl AudioOutput {
             return Ok(());
         }
         self.closed = true;
+        #[cfg(target_os = "emscripten")]
+        self.stop.store(true, Ordering::Release);
         // Dropping the last sender disconnects the worker, which finishes the
         // current block, flushes accepted frames, and exits.
+        #[cfg(target_os = "emscripten")]
+        if self.sender.is_some() {
+            WEB_AUDIO.with_borrow_mut(|slot| {
+                if slot.as_ref().is_some_and(|a| Arc::ptr_eq(&a.stats, &self.stats)) {
+                    *slot = None;
+                }
+            });
+        }
         self.sender.take();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -417,6 +431,19 @@ impl AudioOutput {
         }
     }
 
+    #[cfg(target_os="emscripten")]
+    fn start(&mut self) -> Result<(), LucaError> {
+        if self.sender.is_none() {
+            let (tx, rx) = sync_channel(COMMAND_CAPACITY);
+            WEB_AUDIO.with(|slot| slot.replace(Some(WebAudio {
+                mixer: Mixer::new(), rx, stats: self.stats.clone(), paused: self.paused.clone(),
+            })));
+            self.sender = Some(tx);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os="emscripten"))]
     fn start(&mut self) -> Result<(), LucaError> {
         if self.sender.is_some() {
             return Ok(());
@@ -496,6 +523,7 @@ fn apply(mixer: &mut Mixer, command: AudioCommand) {
     }
 }
 
+#[cfg(not(target_os="emscripten"))]
 fn worker_main(
     mut output: NativeAudioOutput,
     receiver: Receiver<AudioCommand>,
@@ -579,3 +607,39 @@ fn worker_main(
 
 
 
+
+#[cfg(target_os="emscripten")]
+struct WebAudio {
+    mixer: Mixer,
+    rx: Receiver<AudioCommand>,
+    stats: Arc<Mutex<Stats>>,
+    paused: Arc<AtomicBool>,
+}
+
+#[cfg(target_os="emscripten")]
+thread_local! {
+    static WEB_AUDIO: std::cell::RefCell<Option<WebAudio>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os="emscripten")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn luca_pcm(ptr: *mut f32, frames: usize) {
+    if ptr.is_null() || frames > 8192 { return; }
+    let out = unsafe { std::slice::from_raw_parts_mut(ptr, frames * CHANNELS) };
+    out.fill(0.0);
+    WEB_AUDIO.with_borrow_mut(|slot| {
+        let Some(audio) = slot else { return };
+        if audio.paused.load(Ordering::Acquire) { return; }
+        let mut stats = audio.stats.lock().unwrap_or_else(|p| p.into_inner());
+        while let Ok(cmd) = audio.rx.try_recv() {
+            apply(&mut audio.mixer, cmd);
+            stats.applied = stats.applied.wrapping_add(1);
+        }
+        audio.mixer.pull(out);
+        if let Some(movie) = &mut audio.mixer.movie { movie.commit(); }
+        stats.blocks += 1;
+        stats.non_silent += u64::from(out.iter().any(|x| *x != 0.0));
+        (stats.effects, stats.voices) = audio.mixer.active_channels();
+        stats.snapshot = Some(audio.mixer.audio_snapshot());
+    });
+}

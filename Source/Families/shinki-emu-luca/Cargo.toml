@@ -33,7 +33,7 @@ shinki-emu-sdk = { workspace = true, features = ["video", "runtime"] }
 
 # CPAL treats OpenHarmony as desktop Linux. Use CoreKit's OHAudio sink
 # there and keep the shared paced NullAudioDevice for automation.
-[target.'cfg(not(target_env = "ohos"))'.dependencies]
+[target.'cfg(not(any(target_env = "ohos", target_arch = "wasm32")))'.dependencies]
 shinki-emu-sdk = { workspace = true, features = ["device-audio"] }
 
 [target.'cfg(target_env = "ohos")'.dependencies]

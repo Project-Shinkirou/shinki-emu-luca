@@ -379,7 +379,7 @@ fn host_directories(request: &abi::OpenRequest) -> Result<HostDirectories, Nativ
     let Some(directories) = directories else {
         return Ok(HostDirectories {
             cache: None,
-            data: None,
+            data: cfg!(target_os="emscripten").then(|| PathBuf::from("/user")),
         });
     };
     let directories = unsafe { *directories };
@@ -747,6 +747,14 @@ unsafe extern "C" fn extension(
         Some(frame)
     );
     let selector = unsafe { name.as_slice(128) }.unwrap_or_default();
+    #[cfg(target_os="emscripten")]
+    if selector == b"shinki.emu.cooperative_pump" && version == 1 {
+        static WEB: abi::CooperativePumpV1 = abi::CooperativePumpV1 {
+            header: abi::CooperativePumpV1::HEADER, advance: Some(web_tick),
+        };
+        unsafe { output.write(ptr::from_ref(&WEB).cast()) };
+        return abi::OK;
+    }
     if selector == abi::INPUT_EXTENSION && version == abi::INPUT_VERSION {
         unsafe { output.write(ptr::from_ref(&INPUT_PROFILE).cast()) };
         return abi::OK;
@@ -1504,4 +1512,15 @@ mod tests {
             abi::INVALID_ARGUMENT
         );
     }
+}
+
+#[cfg(target_os="emscripten")]
+unsafe extern "C" fn web_tick(handle: abi::Session, ns: u64, out: *mut abi::FrameIdentity, error: *mut abi::Error) -> abi::Status {
+    boundary(error, || {
+        let session = live_session(handle)?;
+        if out.is_null() { return Err(invalid("LUCA_REQUEST", "frame identity is required")); }
+        let id = session.web_advance(ns / 1000)?;
+        unsafe { out.write(id) };
+        Ok(())
+    })
 }

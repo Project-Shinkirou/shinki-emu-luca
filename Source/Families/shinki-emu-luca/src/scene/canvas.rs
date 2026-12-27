@@ -206,7 +206,7 @@ pub fn scale_canvas(source: &Canvas, width: u32, height: u32) -> Result<Canvas, 
     }
     let width_usize = width as usize;
     let stride = width_usize * 4;
-    let bands = if dst.len() >= 512 * 1024 {
+    let bands = if !cfg!(target_os="emscripten") && dst.len() >= 512 * 1024 {
         std::thread::available_parallelism()
             .map(|count| count.get())
             .unwrap_or(1)
@@ -223,7 +223,7 @@ pub fn scale_canvas(source: &Canvas, width: u32, height: u32) -> Result<Canvas, 
             let x_left = &x_left;
             let x_right = &x_right;
             let x_weight = &x_weight;
-            scope.spawn(move || {
+            let mut draw = move || {
                 for (row_index, out_row) in band.chunks_mut(stride).enumerate() {
                     let y = y_start + row_index;
                     let position = ((y as f64 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f64);
@@ -253,7 +253,8 @@ pub fn scale_canvas(source: &Canvas, width: u32, height: u32) -> Result<Canvas, 
                         }
                     }
                 }
-            });
+            };
+            if bands == 1 { draw(); } else { scope.spawn(draw); }
         }
     });
     Ok(canvas)
