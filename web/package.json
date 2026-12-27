@@ -1,0 +1,8 @@
+{
+  "dependencies": {
+    "esbuild": "0.25.12",
+    "mediabunny": "1.66.8"
+  },
+  "private": true,
+  "type": "module"
+}

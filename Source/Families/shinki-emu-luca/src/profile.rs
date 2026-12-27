@@ -315,6 +315,9 @@ impl ImageCompositionSummary {
 /// A movie inside a package or a loose file on disk.
 #[derive(Debug)]
 pub enum MovieSource {
+    /// Uncompressed movie entry, addressed directly in the granted archive.
+    #[cfg(target_os = "emscripten")]
+    Range { path: PathBuf, offset: u64, length: u32 },
     /// One entry of a package, already read.
     Packed(Vec<u8>),
     /// A loose file; the path is handed out so a decoder can stream it.
@@ -325,6 +328,15 @@ impl MovieSource {
     /// Read the whole movie into memory.
     pub fn read(&self) -> Result<Vec<u8>, LucaError> {
         match self {
+            #[cfg(target_os = "emscripten")]
+            Self::Range { path, offset, length } => {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut file = File::open(path)?;
+                file.seek(SeekFrom::Start(*offset))?;
+                let mut data = vec![0; *length as usize];
+                file.read_exact(&mut data)?;
+                Ok(data)
+            }
             Self::Packed(bytes) => Ok(bytes.clone()),
             Self::Loose(path) => Ok(fs::read(path)?),
         }
@@ -333,6 +345,8 @@ impl MovieSource {
     /// Path of a loose movie, `None` when the bytes came from a package.
     pub fn path(&self) -> Option<&Path> {
         match self {
+            #[cfg(target_os = "emscripten")]
+            Self::Range { .. } => None,
             Self::Packed(_) => None,
             Self::Loose(path) => Some(path.as_path()),
         }
@@ -393,42 +407,42 @@ enum Visual {
 /// owner is the caller's executable image, are retained as bounded byte
 /// buffers so the index does not borrow the `ExeImage`.
 enum Package {
-    Disk(Pak<File>),
+    Disk(Pak<File>, #[cfg(target_os = "emscripten")] PathBuf),
     Embedded(Pak<Cursor<Vec<u8>>>),
 }
 
 impl Package {
     fn header(&self) -> &crate::pak::PakHeader {
         match self {
-            Self::Disk(pak) => pak.header(),
+            Self::Disk(pak, ..) => pak.header(),
             Self::Embedded(pak) => pak.header(),
         }
     }
 
     fn entry_count(&self) -> usize {
         match self {
-            Self::Disk(pak) => pak.entry_count(),
+            Self::Disk(pak, ..) => pak.entry_count(),
             Self::Embedded(pak) => pak.entry_count(),
         }
     }
 
     fn entry_name(&self, index: usize) -> Option<&str> {
         match self {
-            Self::Disk(pak) => pak.entry_name(index),
+            Self::Disk(pak, ..) => pak.entry_name(index),
             Self::Embedded(pak) => pak.entry_name(index),
         }
     }
 
     fn entry_meta(&self, index: usize) -> Option<&crate::pak::PakEntryMeta> {
         match self {
-            Self::Disk(pak) => pak.entry_meta(index),
+            Self::Disk(pak, ..) => pak.entry_meta(index),
             Self::Embedded(pak) => pak.entry_meta(index),
         }
     }
 
     fn entry_bytes(&self, index: usize) -> Result<Vec<u8>, LucaError> {
         match self {
-            Self::Disk(pak) => Ok(pak.entry_bytes(index)?.into_owned()),
+            Self::Disk(pak, ..) => Ok(pak.entry_bytes(index)?.into_owned()),
             Self::Embedded(pak) => Ok(pak.entry_bytes(index)?.into_owned()),
         }
     }
@@ -436,21 +450,21 @@ impl Package {
     /// Fill `buffer` with at most its length bytes from one entry.
     fn read_prefix(&self, index: usize, buffer: &mut [u8]) -> Result<usize, LucaError> {
         match self {
-            Self::Disk(pak) => read_entry_prefix(pak, index, buffer),
+            Self::Disk(pak, ..) => read_entry_prefix(pak, index, buffer),
             Self::Embedded(pak) => read_entry_prefix(pak, index, buffer),
         }
     }
 
     fn metadata_fields(&self) -> &[crate::pak::PakMetaField] {
         match self {
-            Self::Disk(pak) => pak.metadata_fields(),
+            Self::Disk(pak, ..) => pak.metadata_fields(),
             Self::Embedded(pak) => pak.metadata_fields(),
         }
     }
 
     fn read_metadata_bytes(&self, offset: u32, buffer: &mut [u8]) -> Result<(), LucaError> {
         match self {
-            Self::Disk(pak) => pak.read_metadata_bytes(offset, buffer),
+            Self::Disk(pak, ..) => pak.read_metadata_bytes(offset, buffer),
             Self::Embedded(pak) => pak.read_metadata_bytes(offset, buffer),
         }
     }
@@ -1639,9 +1653,16 @@ impl ResourceIndex {
         let location = self.locate(name)?;
         match &self.sources[location.source] {
             Source::Loose { .. } => Ok(MovieSource::Loose(self.loose_path(location.source)?)),
-            Source::Pak { .. } => self.sources[location.source]
-                .entry_bytes(location.entry)
-                .map(MovieSource::Packed),
+            Source::Pak { pak, .. } => {
+                #[cfg(target_os = "emscripten")]
+                if let Package::Disk(file, path) = pak.as_ref() {
+                    let entry = file.entry_meta(location.entry).ok_or(LucaError::NotFound)?;
+                    return Ok(MovieSource::Range {
+                        path: path.clone(), offset: entry.offset, length: entry.length,
+                    });
+                }
+                pak.entry_bytes(location.entry).map(MovieSource::Packed)
+            }
         }
     }
 
@@ -1762,7 +1783,7 @@ impl ResourceIndex {
             origin: ResourceOrigin::DiskPackage,
             traits,
             font_package,
-            pak: Box::new(Package::Disk(pak)),
+            pak: Box::new(Package::Disk(pak, #[cfg(target_os = "emscripten")] path.to_owned())),
         });
         self.packages += 1;
         self.add_names(source, &package_keys, entries, catalog);

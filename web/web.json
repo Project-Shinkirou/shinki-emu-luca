@@ -1,7 +1,7 @@
 {
   "plugin_id": "shinki.emu.luca",
   "family_id": "luca-system",
-  "version": "0.1.1-web.1",
+  "version": "0.1.1-web.2",
   "target": "wasm32-unknown-emscripten",
   "abi_layout": "53484b4900040002",
   "display_name": "LUCA System",
@@ -10,7 +10,9 @@
     "LICENSE-APACHE",
     "LICENSE-MIT",
     "THIRD_PARTY_NOTICES.md",
-    "ORIGINS.md"
+    "ORIGINS.md",
+    "web/MPL-2.0.txt",
+    "web/MOVIE-NOTICE.md"
   ],
   "prebuilt": "../target/luca-web",
   "userFiles": [

@@ -11,6 +11,7 @@ publish = false
 default = []
 dynamic-plugin-export = []
 fixtures = []
+browser-movie-test = []
 
 [dependencies]
 # Ogg Vorbis is the only codec the reference work stores; the rest of the
@@ -51,3 +52,6 @@ path = "src/lib.rs"
 name = "luca_probe"
 path = "src/bin/luca_probe.rs"
 
+
+[target.'cfg(target_os = "emscripten")'.dependencies]
+shinki-emu-sdk = { workspace = true, features = ["browser-movie"] }

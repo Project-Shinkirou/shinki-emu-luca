@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(not(target_os = "emscripten"))]
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -34,6 +35,7 @@ use crate::cz::Image;
 use crate::discovery::{BootFailure, BootScript, discover_boot_script};
 use crate::error::LucaError;
 use crate::exe::EngineProfile;
+#[cfg(not(target_os = "emscripten"))]
 use crate::mvt::{MvtDecoder, MvtFrame, MvtLoop};
 use crate::oracle::behavior_trace::TraceSink;
 use crate::profile::{AudioWordKind, ResourceIndex};
@@ -2855,17 +2857,20 @@ enum Frontend {
 }
 
 /// One decoded frame plus the decoder's completed-loop count at delivery.
+#[cfg(not(target_os = "emscripten"))]
 struct PrefetchedTitleFrame {
     frame: MvtFrame,
     loops_completed: u32,
 }
 
+#[cfg(not(target_os = "emscripten"))]
 type TitleMovieMessage = Result<PrefetchedTitleFrame, String>;
 
 /// Deterministic clock-sampled reader over one looping `MVT` title movie.
 ///
 /// Decoding runs on a small prefetch worker so software video decode overlaps
 /// with title compositing instead of blocking every rendered frame.
+#[cfg(not(target_os = "emscripten"))]
 struct TitleMoviePlayer {
     receiver: Option<Receiver<TitleMovieMessage>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -2878,11 +2883,9 @@ struct TitleMoviePlayer {
     frames_shown: u64,
 }
 
+#[cfg(not(target_os = "emscripten"))]
 impl TitleMoviePlayer {
     fn open(bytes: &[u8]) -> Result<Self, LucaError> {
-        if cfg!(target_os="emscripten") {
-            return Err(LucaError::Unsupported("threaded title video".into()));
-        }
         let mut decoder = MvtDecoder::open(bytes, MvtLoop::Forever)?;
         let Some(first) = decoder.next_blocking()? else {
             return Err(LucaError::Invalid(
@@ -2984,6 +2987,7 @@ impl TitleMoviePlayer {
     }
 }
 
+#[cfg(not(target_os = "emscripten"))]
 impl Drop for TitleMoviePlayer {
     fn drop(&mut self) {
         self.receiver.take();
@@ -5332,6 +5336,9 @@ impl Pump {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             index.movie(&movie.name)
         };
+        #[cfg(target_os = "emscripten")]
+        let opened = source.and_then(|source| TitleMoviePlayer::open(&source));
+        #[cfg(not(target_os = "emscripten"))]
         let opened = source
             .and_then(|source| crate::scene::movie::mvt_bytes(&source))
             .and_then(|bytes| TitleMoviePlayer::open(&bytes));
@@ -8098,8 +8105,11 @@ impl Pump {
                         if let Some(movie) = state.movie.as_mut() {
                             match movie.advance_to(animation_elapsed_us) {
                                 Ok(()) => {
-                                    frame = Some(Arc::clone(movie.current()));
-                                    drawn_movie = true;
+                                    #[cfg(not(target_os = "emscripten"))]
+                                    { frame = Some(Arc::clone(movie.current())); }
+                                    #[cfg(target_os = "emscripten")]
+                                    { frame = movie.current().cloned(); }
+                                    drawn_movie = frame.is_some();
                                 }
                                 Err(_) => {
                                     state.movie = None;
@@ -9959,3 +9969,6 @@ impl Session {
         })
     }
 }
+
+#[cfg(target_os = "emscripten")]
+use crate::scene::movie::browser::TitleMoviePlayer;

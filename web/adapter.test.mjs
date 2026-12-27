@@ -23,6 +23,7 @@ function fixture() {
     readFile(name){return nodes.get(name)},
   }
   const module = {
+    installMovie(){},
     instance:()=>({FS}),
     openSession:(_, {flush})=>({flush,step:now=>calls.push(now),pause(){}}),
     renderAudio:out=>calls.push(out.length),

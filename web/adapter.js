@@ -56,6 +56,11 @@ export function open(module, query, host) {
       saved.delete(key)
     }
   }
+  module.installMovie(module.instance(), host, module.AudioResampler, name => {
+    const range = /^range\/(\d+)\/(\d+)\/(.+)$/u.exec(name)
+    if (!range) throw Error('Invalid LUCA movie reference')
+    return {path:range[3], offset:Number(range[1]), length:Number(range[2])}
+  })
   const session = module.openSession(host, {flush, periodic:true})
   const step = session.step
   const pause = session.pause

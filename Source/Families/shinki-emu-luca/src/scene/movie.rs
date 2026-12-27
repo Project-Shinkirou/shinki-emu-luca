@@ -16,40 +16,50 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(not(target_os = "emscripten"))]
 use std::sync::atomic::Ordering;
 
 use shinki_emu_sdk::CoreError;
 use shinki_emu_sdk::video::{
-    AudioOutputFormat, DecodeCompletion, DecodedMediaPacket, VideoDecoderWorker, VideoLimits,
-    stage_movie_file,
+    DecodeCompletion, DecodedMediaPacket, VideoLimits,
 };
 
 use crate::audio::movie::{MovieAudio, MovieMix, WebmTimeline};
 use crate::cz::Image;
 use crate::error::LucaError;
 use crate::mvt::bgra_to_rgba;
-use crate::mvt::{self, MvtLoop, MvtNext};
+use crate::mvt;
+#[cfg(not(target_os = "emscripten"))]
+use crate::mvt::{MvtLoop,MvtNext};
+#[cfg(not(target_os = "emscripten"))]
+use shinki_emu_sdk::video::{AudioOutputFormat, VideoDecoderWorker, stage_movie_file};
 use crate::profile::MovieSource;
 use crate::scene::canvas::TextureSource;
 
 /// Largest single decoded packet the worker may hand back; matches the SDK
 /// default video frame bound.
+#[cfg(not(target_os = "emscripten"))]
 const FRAME_BUDGET: usize = 64 * 1024 * 1024;
 // A Vorbis block can be as short as 128 samples. A fixed eight-packet
 // batch can empty the audio queue even when VP9 keeps up with the clock.
+#[cfg(not(target_os = "emscripten"))]
 const BATCH_PACKETS: usize = 16;
 // Limit lookahead by bytes as well as picture count. A stalled audio
 // clock cannot accumulate the rest of the film in memory.
+#[cfg(not(target_os = "emscripten"))]
 const COMPACT: bool = cfg!(any(
     target_os = "android",
     target_os = "ios",
     target_env = "ohos",
     target_arch = "wasm32"
 ));
+#[cfg(not(target_os = "emscripten"))]
 const QUEUED_BYTES: usize = if COMPACT { 48 } else { 96 } * 1024 * 1024;
+#[cfg(not(target_os = "emscripten"))]
 const QUEUED_PICTURES: usize = if COMPACT { 6 } else { 12 };
 const MAX_MOVIE_BYTES: usize = 512 * 1024 * 1024;
 /// Copy chunk for staging a loose movie file on the worker thread.
+#[cfg(not(target_os = "emscripten"))]
 const COPY_CHUNK: usize = 64 * 1024;
 /// Largest loose `MVT` file read for decoding.
 const MAX_MVT_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -152,80 +162,91 @@ impl MoviePlayer {
         playback: Option<MovieClock>,
     ) -> Result<Self, LucaError> {
         let sound = playback.as_ref().map(|clock| clock.audio.clone());
-        let format = sound.as_ref().map(|_| AudioOutputFormat {
-            sample_rate: crate::audio::mixer::SAMPLE_RATE,
-            channels: crate::audio::mixer::CHANNELS as u16,
-        });
-        let mut mvt_header = None;
-        let decoder: Box<dyn MovieDecoder> = match source {
-            MovieSource::Packed(bytes) => {
-                if is_mvt(&bytes) {
-                    let decoder = mvt::MvtDecoder::open(&bytes, MvtLoop::Once)?;
-                    mvt_header = Some(decoder.header());
-                    Box::new(MvtMovieDecoder { inner: decoder })
-                } else {
-                    if bytes.is_empty() {
-                        return Err(LucaError::Invalid("movie entry is empty".to_string()));
+        #[cfg(target_os = "emscripten")]
+        {
+            let (decoder, header) = browser::open(&source, sound)?;
+            let mut player = Self::with_decoder(name, target_image, Box::new(decoder));
+            player.mvt_header = header;
+            player.playback = playback;
+            Ok(player)
+        }
+        #[cfg(not(target_os = "emscripten"))]
+        {
+            let format = sound.as_ref().map(|_| AudioOutputFormat {
+                sample_rate: crate::audio::mixer::SAMPLE_RATE,
+                channels: crate::audio::mixer::CHANNELS as u16,
+            });
+            let mut mvt_header = None;
+            let decoder: Box<dyn MovieDecoder> = match source {
+                MovieSource::Packed(bytes) => {
+                    if is_mvt(&bytes) {
+                        let decoder = mvt::MvtDecoder::open(&bytes, MvtLoop::Once)?;
+                        mvt_header = Some(decoder.header());
+                        Box::new(MvtMovieDecoder { inner: decoder })
+                    } else {
+                        if bytes.is_empty() {
+                            return Err(LucaError::Invalid("movie entry is empty".to_string()));
+                        }
+                        let limits = movie_limits(bytes.len() as u64)?;
+                        let worker =
+                            VideoDecoderWorker::open_preferred_bytes(&bytes, None, limits, format)
+                                .map_err(map_core)?;
+                        Box::new(SdkDecoder::new(worker, sound, &bytes))
                     }
-                    let limits = movie_limits(bytes.len() as u64)?;
-                    let worker =
-                        VideoDecoderWorker::open_preferred_bytes(&bytes, None, limits, format)
-                            .map_err(map_core)?;
-                    Box::new(SdkDecoder::new(worker, sound, &bytes))
                 }
-            }
-            MovieSource::Loose(path) => {
-                let header = loose_header(&path)?;
-                if is_mvt(&header) {
-                    let bytes = read_mvt_file(&path)?;
-                    let decoder = mvt::MvtDecoder::open(&bytes, MvtLoop::Once)?;
-                    mvt_header = Some(decoder.header());
-                    Box::new(MvtMovieDecoder { inner: decoder })
-                } else {
-                    let limits = movie_limits(std::fs::metadata(&path)?.len())?;
-                    let worker = VideoDecoderWorker::open_preferred_file(
-                        move |stop| {
-                            use std::io::Write;
+                MovieSource::Loose(path) => {
+                    let header = loose_header(&path)?;
+                    if is_mvt(&header) {
+                        let bytes = read_mvt_file(&path)?;
+                        let decoder = mvt::MvtDecoder::open(&bytes, MvtLoop::Once)?;
+                        mvt_header = Some(decoder.header());
+                        Box::new(MvtMovieDecoder { inner: decoder })
+                    } else {
+                        let limits = movie_limits(std::fs::metadata(&path)?.len())?;
+                        let worker = VideoDecoderWorker::open_preferred_file(
+                            move |stop| {
+                                use std::io::Write;
 
-                            let mut input = File::open(&path).map_err(source_error)?;
-                            let mut staged = stage_movie_file(None, "shinki-luca-movie-")
-                                .map_err(source_error)?;
-                            let mut buffer = vec![0u8; COPY_CHUNK];
-                            let mut remaining = limits.max_encoded_bytes;
-                            loop {
-                                if stop.load(Ordering::Acquire) {
-                                    return Err(CoreError::invalid(
-                                        "SHINKI_LUCA_MOVIE_CANCELLED",
-                                        "movie staging was cancelled",
-                                    ));
+                                let mut input = File::open(&path).map_err(source_error)?;
+                                let mut staged = stage_movie_file(None, "shinki-luca-movie-")
+                                    .map_err(source_error)?;
+                                let mut buffer = vec![0u8; COPY_CHUNK];
+                                let mut remaining = limits.max_encoded_bytes;
+                                loop {
+                                    if stop.load(Ordering::Acquire) {
+                                        return Err(CoreError::invalid(
+                                            "SHINKI_LUCA_MOVIE_CANCELLED",
+                                            "movie staging was cancelled",
+                                        ));
+                                    }
+                                    let read = input.read(&mut buffer).map_err(source_error)?;
+                                    if read == 0 {
+                                        break;
+                                    }
+                                    remaining = remaining.checked_sub(read).ok_or_else(|| {
+                                        CoreError::invalid(
+                                            "SHINKI_LUCA_MOVIE_SIZE",
+                                            "movie changed while staging",
+                                        )
+                                    })?;
+                                    staged.write_all(&buffer[..read]).map_err(source_error)?;
                                 }
-                                let read = input.read(&mut buffer).map_err(source_error)?;
-                                if read == 0 {
-                                    break;
-                                }
-                                remaining = remaining.checked_sub(read).ok_or_else(|| {
-                                    CoreError::invalid(
-                                        "SHINKI_LUCA_MOVIE_SIZE",
-                                        "movie changed while staging",
-                                    )
-                                })?;
-                                staged.write_all(&buffer[..read]).map_err(source_error)?;
-                            }
-                            Ok(staged)
-                        },
-                        None,
-                        limits,
-                        format,
-                    )
-                    .map_err(map_core)?;
-                    Box::new(SdkDecoder::new(worker, sound, &header))
+                                Ok(staged)
+                            },
+                            None,
+                            limits,
+                            format,
+                        )
+                        .map_err(map_core)?;
+                        Box::new(SdkDecoder::new(worker, sound, &header))
+                    }
                 }
-            }
-        };
-        let mut player = Self::with_decoder(name, target_image, decoder);
-        player.mvt_header = mvt_header;
-        player.playback = playback;
-        Ok(player)
+            };
+            let mut player = Self::with_decoder(name, target_image, decoder);
+            player.mvt_header = mvt_header;
+            player.playback = playback;
+            Ok(player)
+        }
     }
 
     /// Build a player around an injected decoder.
@@ -517,6 +538,9 @@ impl MovieStage {
                 return;
             }
         };
+        // Browser decoders own the single Worker movie slot until dropped.
+        #[cfg(target_os = "emscripten")]
+        self.stop();
         match MoviePlayer::open(name, target_image, source) {
             Ok(player) => {
                 if is_mvt {
@@ -609,6 +633,8 @@ pub fn mvt_bytes(source: &MovieSource) -> Result<Vec<u8>, LucaError> {
             }
             Ok(bytes.clone())
         }
+        #[cfg(target_os = "emscripten")]
+        MovieSource::Range { .. } => source.read(),
         MovieSource::Loose(path) => read_mvt_file(path),
     }
 }
@@ -616,6 +642,8 @@ pub fn mvt_bytes(source: &MovieSource) -> Result<Vec<u8>, LucaError> {
 fn source_is_mvt(source: &MovieSource) -> Result<bool, LucaError> {
     match source {
         MovieSource::Packed(bytes) => Ok(is_mvt(bytes)),
+        #[cfg(target_os = "emscripten")]
+        MovieSource::Range { .. } => Ok(browser::describe(source)?.1.is_some()),
         MovieSource::Loose(path) => Ok(is_mvt(&loose_header(path)?)),
     }
 }
@@ -653,10 +681,12 @@ fn read_mvt_file(path: &Path) -> Result<Vec<u8>, LucaError> {
 }
 
 /// Adapter from [`mvt::MvtDecoder`] to the movie worker contract.
+#[cfg(not(target_os = "emscripten"))]
 struct MvtMovieDecoder {
     inner: mvt::MvtDecoder,
 }
 
+#[cfg(not(target_os = "emscripten"))]
 impl MovieDecoder for MvtMovieDecoder {
     fn poll(&mut self) -> Result<Option<MovieFrame>, LucaError> {
         match self.inner.try_next()? {
@@ -674,6 +704,7 @@ impl MovieDecoder for MvtMovieDecoder {
     }
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn source_error(error: std::io::Error) -> CoreError {
     CoreError::invalid("SHINKI_LUCA_MOVIE_SOURCE", error.to_string())
 }
@@ -695,6 +726,7 @@ fn movie_limits(len: u64) -> Result<VideoLimits, LucaError> {
 }
 
 /// Decoder backed by the SDK video worker.
+#[cfg(not(target_os = "emscripten"))]
 struct SdkDecoder {
     worker: VideoDecoderWorker,
     ended: bool,
@@ -706,6 +738,7 @@ struct SdkDecoder {
     queued_bytes: usize,
 }
 
+#[cfg(not(target_os = "emscripten"))]
 impl SdkDecoder {
     fn new(worker: VideoDecoderWorker, sound: Option<MovieAudio>, header: &[u8]) -> Self {
         Self {
@@ -732,6 +765,7 @@ impl SdkDecoder {
     }
 }
 
+#[cfg(not(target_os = "emscripten"))]
 impl SdkDecoder {
     fn room_for_audio(&self) -> bool {
         // Polling transfers ownership of a whole SDK batch. Only the one
@@ -796,6 +830,7 @@ impl SdkDecoder {
     }
 }
 
+#[cfg(not(target_os = "emscripten"))]
 impl MovieDecoder for SdkDecoder {
     fn packets_ended(&self) -> bool {
         self.ended
@@ -980,3 +1015,6 @@ mod clock_tests {
         assert!(movie_limits(MAX_MOVIE_BYTES as u64 + 1).is_err());
     }
 }
+
+#[cfg(target_os = "emscripten")]
+pub(crate) mod browser;

@@ -9,11 +9,11 @@ and files/SCRIPT.PAK and files/PARAM.PAK.
 
 Use sibling ShinkiEMU, CoreKit and shinki-emu-luca checkouts. The Rust SDK
 revision is locked in Cargo.lock. The browser bridge was tested with CoreKit
-f107fa1 and the focused-window change in Source/SDK/shinki-emu-browser/session.cpp.
+f107fa1 with the local WebM/range extension and the focused-window change in Source/SDK/shinki-emu-browser/session.cpp.
 Manager maps input to raster coordinates. The bridge must mark these events
 focused for LUCA to accept pointer clicks. Run the CoreKit session.cpp test too.
 
-Install the Rust target, Emscripten 6.0.6, Node, Python and the Manager Web
+Install the Rust target, Emscripten 6.0.6, Node with npm, Python and the Manager Web
 prerequisites in Platforms/Web/README.md. From the producer root run
 
     python web/build.py
@@ -50,9 +50,15 @@ A normal Manager launch may sync grants under luca/ into the selected folder.
 * The existing mixer supplies 48 kHz stereo PCM. Pausing silences browser
   requests without consuming mixed audio. No system audio endpoint is opened
   by the test.
-* The threaded title movie uses the existing static title fallback. The native
-  SDK video worker has no verified browser path. In-story MVT/WebM playback,
-  subtitles, text replacement, full routes and manual save slots remain unverified.
+* The browser decoder reads loose WebM files and disk PAK entries. LUCA checks
+  the MVT header and selects the embedded WebM payload. CoreKit uses a bounded
+  Worker queue and MediaBunny with WebCodecs. Each instance supports one active
+  movie. Frames use the LUCA compositor. PCM uses the existing movie clock,
+  timeline and mixer. Title animation loops without the native prefetch thread.
+* This path requires browser support for the clip codecs. No added software
+  codec fallback, seeking or executable-embedded movies. The entire OP/ED,
+  scripted transitions, title idle trigger, subtitles, text replacement,
+  manual save slots and full routes remain unverified.
 * This is a local candidate. No release workflow, shared catalog, native target
   matrix or Manager registration was changed.
 
@@ -67,3 +73,25 @@ system.luca and continued in Chinese. The regression exercised pause/resume,
 nonzero null-sink PCM, worker close and a new browser document. A separate
 direct Worker run exercised pointer selection of START. This test uses
 Manager modules directly without automating the complete Slint interface.
+
+
+## WebM verification (0.1.1-web.2)
+
+The producer bundles Mediabunny and its resampler in the generated ES module
+using pinned dependencies in web/package-lock.json. Build with a CoreKit
+checkout containing movie.cpp and the MP4/WebM range resolver in movie.js.
+The game directory and browser profile are never part of the package.
+
+For a focused movie check, install FFmpeg and run from the producer root
+
+    python web/build.py --movie-test
+    python web/movie_check.py GAME_DIRECTORY/files/movie
+
+The test build in target/movie-probe exports a test entry point. The regular
+producer uses target/luca-web and excludes that entry point. The check drives
+MovieStage from an Edge Worker with a clocked null audio sink. It opens and
+cancels a pending decoder, advances OP00.webm with nonzero PCM and the
+video-only RB_ED02_zc.webm, then tests the first indexed MVT inside
+files/image/BGMOVIE.PAK. A generated one-second 24 fps MVT checks full drain
+and reopen. A separate test exercises the title player loop. These checks
+do not rely on reaching a particular scene in a save file.
