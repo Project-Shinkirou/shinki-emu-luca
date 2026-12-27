@@ -11,7 +11,7 @@ own source is licensed under `MIT OR Apache-2.0`; the complete texts are in
 
 The core links crates from
 <https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit> pinned at revision
-`d6606c3ba475ada1dc6947c883eb70a29b8c57e4`:
+`91fd68a72d7d2c2f30826a986572f6d21a23a401`:
 
 - `shinki-emu-abi` — Apache-2.0.
 - `shinki-emu-build` — Apache-2.0 (build-time only).
@@ -27,7 +27,7 @@ The core links crates from
 The OpenHarmony target uses the Roukaku platform queue and clocked null
 device from the same revision as CoreKit. The source for both platform
 crates is available at
-<https://github.com/Project-Shinkirou/RoukakuEngine/tree/ff990a944414a4a518163dea42ac31315f1ade55>.
+<https://github.com/Project-Shinkirou/RoukakuEngine/tree/0ab1e4b5dbee880bc13bc37de6c20844b2688534>.
 Their licenses are recorded in the per-target Rust license report.
 
 ## Noto Sans JP and Noto Sans SC font licenses

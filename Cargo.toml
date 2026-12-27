@@ -13,6 +13,6 @@ version = "0.1.1"
 
 # CoreKit is pinned to the revision ShinkiEMU records in its own lockfile.
 [workspace.dependencies]
-shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4", features = ["diagnostic-bridge"] }
-shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4", default-features = false }
-shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4" }
+shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "91fd68a72d7d2c2f30826a986572f6d21a23a401", features = ["diagnostic-bridge"] }
+shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "91fd68a72d7d2c2f30826a986572f6d21a23a401", default-features = false }
+shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "91fd68a72d7d2c2f30826a986572f6d21a23a401" }

@@ -577,6 +577,22 @@ pub fn draw_boot_logo(
     alpha: f32,
     background: [u8; 4],
 ) {
+    // Native-size logos fade over black. Fuse the clear and blend, keeping
+    // the exact integer rounding of blend_pixel_over and over_opaque.
+    if background == [0, 0, 0, 255]
+        && (image.width, image.height) == (canvas.width, canvas.height)
+        && image.pixels.len() == canvas.pixels.len()
+        && alpha > 0.0 && alpha < 0.999
+    {
+        let weights: [u32; 256] = std::array::from_fn(|a| (a as f32 * alpha).round() as u32);
+        let output = canvas.pixels.as_chunks_mut::<4>().0;
+        for (dst, src) in output.iter_mut().zip(image.pixels.as_chunks::<4>().0) {
+            let weight = weights[src[3] as usize];
+            let fade = |value: u8| ((u32::from(value) * weight + 127) / 255) as u8;
+            *dst = [fade(src[0]), fade(src[1]), fade(src[2]), 255];
+        }
+        return;
+    }
     canvas.fill_rect(0, 0, canvas.width, canvas.height, background);
     if image.width == 0 || image.height == 0 {
         return;
@@ -612,6 +628,27 @@ pub fn draw_boot_logo(
 mod tests {
     use super::*;
     use crate::cz::Image;
+
+    #[test]
+    fn held_picture_logo_fade_matches_reference_for_all_bytes() {
+        let mut image = Image {
+            width: 256, height: 256, pixels: Vec::new(), anchor: [0, 0], canvas: None,
+        };
+        for a in 0..=255u8 {
+            for c in 0..=255u8 {
+                image.pixels.extend_from_slice(&[c, 255 - c, a, a]);
+            }
+        }
+        let mut canvas = Canvas::new(256, 256).unwrap();
+        for alpha in [0.0, 0.001, 0.1, 0.5, 0.9989, 0.999, 1.0] {
+            draw_boot_logo(&mut canvas, &image, alpha, [0, 0, 0, 255]);
+            for (dst, src) in canvas.pixels.chunks_exact(4).zip(image.pixels.chunks_exact(4)) {
+                let mut expected = [0, 0, 0, 255];
+                blend_pixel_over(&mut expected, src, if alpha >= 0.999 { 1.0 } else { alpha });
+                assert_eq!(dst, expected);
+            }
+        }
+    }
 
     #[test]
     fn nonopaque_unscaled_blit_honours_destination_x() {

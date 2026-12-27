@@ -38,8 +38,8 @@ shinki-emu-sdk = { workspace = true, features = ["video", "runtime"] }
 shinki-emu-sdk = { workspace = true, features = ["device-audio"] }
 
 [target.'cfg(target_env = "ohos")'.dependencies]
-roukaku-platform = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "ff990a944414a4a518163dea42ac31315f1ade55" }
-roukaku-platform-common = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "ff990a944414a4a518163dea42ac31315f1ade55" }
+roukaku-platform = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "0ab1e4b5dbee880bc13bc37de6c20844b2688534" }
+roukaku-platform-common = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "0ab1e4b5dbee880bc13bc37de6c20844b2688534" }
 
 [build-dependencies]
 shinki-emu-build.workspace = true

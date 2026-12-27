@@ -675,8 +675,22 @@ pub fn boot_script(root: &Path) -> Option<BootScript> {
     discover_boot_script(root, &profile).script
 }
 
+/// Only full-surface replacements with no extra UI can reuse a published raster.
+#[derive(PartialEq)]
+enum HeldPicture {
+    Boot { background: [u8; 4], alpha: f32 },
+    ScaledMovie,
+}
+
+struct HeldSource {
+    source: std::sync::Weak<Image>,
+    kind: HeldPicture,
+    base: (u32, u32),
+}
+
 /// One immutable raster published to the host.
 struct Published {
+    held: Option<HeldSource>,
     generation: u64,
     timestamp_ns: u64,
     image: Arc<Image>,
@@ -4998,12 +5012,24 @@ impl Pump {
             if self.config.screen.frame_size() == (frame.width, frame.height) {
                 return self.publish_image(Arc::clone(frame), now_micros);
             }
-            let canvas = Canvas {
+            let held = HeldSource {
+                source: Arc::downgrade(frame),
+                kind: HeldPicture::ScaledMovie,
+                base: (base_width, base_height),
+            };
+            let frame = Arc::clone(frame);
+            if self.reuse_picture(&held, now_micros) {
+                return Ok(());
+            }
+            self.publish(Canvas {
                 width: frame.width,
                 height: frame.height,
                 pixels: frame.pixels.clone(),
-            };
-            return self.publish(canvas, now_micros);
+            }, now_micros)?;
+            if let Some(last) = &mut self.published {
+                last.held = Some(held);
+            }
+            return Ok(());
         }
         let rendered = match (self.vm.as_ref(), self.resources.as_deref()) {
             (Some(vm), Some(resources)) => {
@@ -8022,6 +8048,26 @@ impl Pump {
                 self.title_pending_task = Some(event);
             }
         }
+        // Input, scene clocks and boot transitions have already advanced. Only
+        // skip drawing when the logo completely covers the underlying scene.
+        let boot = match (&self.frontend, &self.ui) {
+            (Some(Frontend::Boot { player }), Some(ui))
+                if ui.boot_logo.background[3] == 255 && self.active_overlay().is_none() =>
+            {
+                ui.boot_logo.entries.get(player.index()).map(|entry| HeldSource {
+                    source: Arc::downgrade(&entry.image),
+                    kind: HeldPicture::Boot {
+                        background: ui.boot_logo.background,
+                        alpha: player.alpha(now_micros),
+                    },
+                    base: (self.config.screen.base_width, self.config.screen.base_height),
+                })
+            }
+            _ => None,
+        };
+        if boot.as_ref().is_some_and(|key| self.reuse_picture(key, now_micros)) {
+            return Ok(());
+        }
         let (mut canvas, _) = canvas::render(
             &self.scene,
             self.config.screen.base_width,
@@ -8189,6 +8235,9 @@ impl Pump {
             },self.interface.font.as_ref());
         }
         self.publish(canvas, now_micros)?;
+        if let Some(last) = &mut self.published {
+            last.held = boot;
+        }
         self.title_transition = transition_label;
         if drawn_frame {
             self.title_frames_shown = self.title_frames_shown.saturating_add(1);
@@ -8213,6 +8262,19 @@ impl Pump {
         }
         Ok(())
     }
+    fn reuse_picture(&mut self, source: &HeldSource, now_micros: u64) -> bool {
+        let Some(last) = self.published.as_ref() else { return false };
+        let Some(held) = last.held.as_ref() else { return false };
+        if held.kind != source.kind || held.base != source.base
+            || !held.source.ptr_eq(&source.source)
+            || self.config.screen.frame_size() != (last.image.width, last.image.height)
+        {
+            return false;
+        }
+        self.next_tick = due_tick(now_micros).saturating_add(1);
+        true
+    }
+
     /// Advance the published generation and schedule the next 60 Hz tick.
     ///
     /// The frame is composed at the configured base resolution and mapped to
@@ -8270,6 +8332,7 @@ impl Pump {
             self.story_frame=Some(Arc::clone(&image));
         }
         self.published = Some(Published {
+            held: None,
             generation,
             timestamp_ns: now_micros.saturating_mul(1000),
             image,
@@ -9647,6 +9710,34 @@ mod tests {
         pump.publish(dialog,17_000).unwrap();
         assert_eq!(pump.capture_save_thumbnail(),view);
         assert_eq!(pump.published.as_ref().unwrap().image.pixels[0],71);
+    }
+
+    #[test]
+    fn held_picture_requires_same_source_fade_and_extent() {
+        let session = Session::with_audio_device(1, AudioDevice::Null);
+        let mut pump = session.lock_pump();
+        pump.config = GlobalConfig::with_frame(2, 1);
+        let image = Arc::new(Image {
+            width: 2, height: 1, anchor: [0, 0], canvas: None, pixels: vec![55; 8],
+        });
+        let key = |image, alpha| HeldSource {
+            source: Arc::downgrade(image),
+            kind: HeldPicture::Boot { background: [255; 4], alpha },
+            base: (2, 1),
+        };
+        pump.publish(Canvas::new(2, 1).unwrap(), 0).unwrap();
+        pump.published.as_mut().unwrap().held = Some(key(&image, 1.0));
+        assert!(pump.reuse_picture(&key(&image, 1.0), 17_000));
+        assert_eq!(pump.generation, 1);
+        assert_eq!(pump.next_tick, 2);
+        assert!(!pump.reuse_picture(&key(&image, 0.5), 34_000));
+        let other = Arc::new(image.as_ref().clone());
+        assert!(!pump.reuse_picture(&key(&other, 1.0), 34_000));
+        pump.config = GlobalConfig::with_frame(4, 2);
+        assert!(!pump.reuse_picture(&key(&image, 1.0), 34_000));
+        pump.config = GlobalConfig::with_frame(2, 1);
+        pump.publish(Canvas::new(2, 1).unwrap(), 34_000).unwrap();
+        assert!(!pump.reuse_picture(&key(&image, 1.0), 51_000));
     }
 
     #[test]
