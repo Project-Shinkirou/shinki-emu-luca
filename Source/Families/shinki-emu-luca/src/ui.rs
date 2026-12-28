@@ -579,7 +579,7 @@ pub fn draw_boot_logo(
 ) {
     // Native-size logos fade over black. Fuse the clear and blend, keeping
     // the exact integer rounding of blend_pixel_over and over_opaque.
-    if background == [0, 0, 0, 255]
+    if background == boot_logo::BOOT_BACKGROUND
         && (image.width, image.height) == (canvas.width, canvas.height)
         && image.pixels.len() == canvas.pixels.len()
         && alpha > 0.0 && alpha < 0.999
