@@ -2138,3 +2138,5 @@ fn collect_files(
 
 
 
+
+pub(crate) mod vfs;

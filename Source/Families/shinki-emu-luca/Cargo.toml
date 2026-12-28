@@ -30,7 +30,7 @@ flate2 = { version = "1.1.10", default-features = false, features = ["rust_backe
 shinki-emu-abi.workspace = true
 # Video decode for MOVIE and loose WebM files; runtime provides the shared
 # configuration/descriptor value types used by the family layer.
-shinki-emu-sdk = { workspace = true, features = ["video", "runtime"] }
+shinki-emu-sdk = { workspace = true, features = ["video", "runtime", "vfs"] }
 
 # CPAL treats OpenHarmony as desktop Linux. Use CoreKit's OHAudio sink
 # there and keep the shared paced NullAudioDevice for automation.

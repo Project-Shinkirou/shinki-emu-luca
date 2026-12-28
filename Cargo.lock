@@ -3188,7 +3188,7 @@ dependencies = [
 [[package]]
 name = "shinki-emu-abi"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=91fd68a72d7d2c2f30826a986572f6d21a23a401#91fd68a72d7d2c2f30826a986572f6d21a23a401"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=df6b96652c9a7f23f2545df878a3d6420396ad05#df6b96652c9a7f23f2545df878a3d6420396ad05"
 dependencies = [
  "tracing",
  "tracing-log",
@@ -3198,7 +3198,7 @@ dependencies = [
 [[package]]
 name = "shinki-emu-build"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=91fd68a72d7d2c2f30826a986572f6d21a23a401#91fd68a72d7d2c2f30826a986572f6d21a23a401"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=df6b96652c9a7f23f2545df878a3d6420396ad05#df6b96652c9a7f23f2545df878a3d6420396ad05"
 dependencies = [
  "anyhow",
  "cc",
@@ -3227,7 +3227,7 @@ dependencies = [
 [[package]]
 name = "shinki-emu-input"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=91fd68a72d7d2c2f30826a986572f6d21a23a401#91fd68a72d7d2c2f30826a986572f6d21a23a401"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=df6b96652c9a7f23f2545df878a3d6420396ad05#df6b96652c9a7f23f2545df878a3d6420396ad05"
 dependencies = [
  "shinki-emu-abi",
 ]
@@ -3253,10 +3253,12 @@ dependencies = [
 [[package]]
 name = "shinki-emu-sdk"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=91fd68a72d7d2c2f30826a986572f6d21a23a401#91fd68a72d7d2c2f30826a986572f6d21a23a401"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=df6b96652c9a7f23f2545df878a3d6420396ad05#df6b96652c9a7f23f2545df878a3d6420396ad05"
 dependencies = [
  "cc",
  "cpal",
+ "encoding_rs",
+ "image",
  "ndk-context",
  "ogg",
  "oxideav-theora",

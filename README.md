@@ -7,6 +7,19 @@ is loaded by CoreKit v4 hosts (Manager and the headless runner) through the v4
 `CoreApi` layout, standard extension tables and host directory service. It
 recognises structurally valid `.pak` packages as `luca-system.pak`.
 
+The optional `shinki.emu.vfs` v1 extension opens a read-only browser without
+starting the VM. Native paths use the default resource index, including
+embedded PAKs and loose WebM files. Granted file trees read PAKs directly,
+with locale patches mounted last. Both return the original entry bytes,
+convert CZ images to PNG and Ogg audio to PCM WAV, and expose common text
+formats through CoreKit. Unnamed slots retain their numeric IDs. MVT and
+loose movies are available as raw bytes only.
+
+Run `cargo test --locked -p shinki-emu-luca --lib profile::vfs` for the
+synthetic archive test. To check a local installation, set
+`SHINKI_TEST_LUCA_ROOT` to its game directory and append
+`-- --include-ignored --nocapture`. These tests use a browser session only.
+
 The implementation is split between the engine crate
 `Source/Families/shinki-emu-luca` and the dynamic library wrapper
 `Source/Cores/shinki.emu.luca`. See

@@ -43,7 +43,7 @@ static API: abi::CoreApi = abi::CoreApi {
     state: Some(state),
     cancel: Some(cancel),
     close: Some(close),
-    extension: Some(extension),
+    extension: Some(shinki_emu_sdk::vfs_extension!(crate::profile::vfs::mount, extension, mount_tree)),
 };
 
 static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(1);
@@ -938,6 +938,8 @@ mod tests {
             abi::INVALID_ARGUMENT
         );
 
+        assert!(unsafe { api.table::<abi::VfsV1>(abi::VFS_EXTENSION, abi::VfsV1::HEADER) }
+            .unwrap().unwrap().valid());
         let lookup = api.extension.expect("extension dispatch is exported");
 
         let mut raw: *const c_void = ptr::dangling();
@@ -1523,4 +1525,17 @@ unsafe extern "C" fn web_tick(handle: abi::Session, ns: u64, out: *mut abi::Fram
         unsafe { out.write(id) };
         Ok(())
     })
+}
+
+#[cfg(test)]
+pub(crate) fn test_browser(root: &Path) -> shinki_emu_sdk::vfs::Browser {
+    // SAFETY: these static core callbacks are resident for the full test.
+    let table = unsafe { API.table::<abi::VfsV1>(abi::VFS_EXTENSION, abi::VfsV1::HEADER) }
+        .unwrap().unwrap();
+    unsafe { shinki_emu_sdk::vfs::Browser::open(table, root) }.unwrap()
+}
+
+fn mount_tree(tree: abi::FileTreeV1) -> std::io::Result<Box<dyn shinki_emu_sdk::vfs::ReadOnlyVfs>> {
+    // SAFETY: the VFS host retains the tree until the session closes.
+    crate::profile::vfs::mount_tree(unsafe { shinki_emu_sdk::vfs::FileTreeVfs::new(tree)? })
 }

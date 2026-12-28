@@ -90,9 +90,9 @@ jobs:
       fail-fast: false
       max-parallel: 5
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@91fd68a72d7d2c2f30826a986572f6d21a23a401
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@df6b96652c9a7f23f2545df878a3d6420396ad05
     with:
-      corekit-rev: 91fd68a72d7d2c2f30826a986572f6d21a23a401
+      corekit-rev: df6b96652c9a7f23f2545df878a3d6420396ad05
       platform-setup: true
       verify-product-runtime: true
       runner: ${{ matrix.runner }}
@@ -112,9 +112,9 @@ jobs:
     permissions:
       contents: write
       actions: read
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@91fd68a72d7d2c2f30826a986572f6d21a23a401
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@df6b96652c9a7f23f2545df878a3d6420396ad05
     with:
-      corekit-rev: 91fd68a72d7d2c2f30826a986572f6d21a23a401
+      corekit-rev: df6b96652c9a7f23f2545df878a3d6420396ad05
       plugin-id: shinki.emu.luca
       targets: ${{ needs.plan.outputs.targets }}
       artifact-pattern: '*-shinki.emu.luca-*'
