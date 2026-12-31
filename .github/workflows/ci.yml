@@ -8,6 +8,10 @@ on:
     paths-ignore: ['docs/**', '**/*.md', 'README*']
   workflow_dispatch:
     inputs:
+      target:
+        description: Verify one triple from the tracked target inventory
+        type: string
+        required: false
       all_platforms:
         description: Check all release targets for a platform investigation
         type: boolean
@@ -63,21 +67,21 @@ jobs:
       - name: Select build and publication targets
         id: platforms
         env:
+          REQUESTED: ${{ inputs.target }}
           ALL_PLATFORMS: ${{ inputs.all_platforms }}
         shell: python
         run: |
           import json, os
-          rows = [
-              ("x86_64-pc-windows-msvc", "windows-2025", "standalone"),
-              ("x86_64-unknown-linux-gnu", "ubuntu-24.04", "standalone"),
-              ("aarch64-linux-android", "ubuntu-24.04", "standalone"),
-              ("x86_64-linux-android", "ubuntu-24.04", "standalone"),
-              ("aarch64-unknown-linux-ohos", "windows-2025", "signed-input"),
-              ("aarch64-apple-darwin", "macos-15", "standalone"),
-              ("x86_64-apple-darwin", "macos-15-intel", "standalone"),
-              ("aarch64-apple-ios", "macos-15-intel", "signed-input"),
-          ]
-          if os.environ["GITHUB_EVENT_NAME"] != "push" and os.environ.get("ALL_PLATFORMS") != "true":
+          import subprocess
+          inventory = subprocess.check_output(["git", "show", os.environ["GITHUB_SHA"] + ":.shinki/targets.json"])
+          rows = [(row["target"], row["runner"], row["mode"]) for row in json.loads(inventory)]
+          if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and os.environ.get("REQUESTED"):
+              if os.environ.get("ALL_PLATFORMS") == "true":
+                  raise SystemExit("Choose one target or all platforms")
+              rows = [r for r in rows if r[0] == os.environ["REQUESTED"]]
+              if len(rows) != 1:
+                  raise SystemExit("Expected exactly one reviewed target")
+          elif os.environ["GITHUB_EVENT_NAME"] != "push" and os.environ.get("ALL_PLATFORMS") != "true":
               rows = rows[:1]
           builds = [dict(target=t, runner=r, mode=m) for t, r, m in rows]
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
@@ -90,9 +94,9 @@ jobs:
       fail-fast: false
       max-parallel: 5
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@df6b96652c9a7f23f2545df878a3d6420396ad05
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@0799e98441e2d7ae71405dd9f212df2a72a4225e
     with:
-      corekit-rev: df6b96652c9a7f23f2545df878a3d6420396ad05
+      corekit-rev: 0799e98441e2d7ae71405dd9f212df2a72a4225e
       platform-setup: true
       verify-product-runtime: true
       runner: ${{ matrix.runner }}
@@ -112,9 +116,9 @@ jobs:
     permissions:
       contents: write
       actions: read
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@df6b96652c9a7f23f2545df878a3d6420396ad05
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@0799e98441e2d7ae71405dd9f212df2a72a4225e
     with:
-      corekit-rev: df6b96652c9a7f23f2545df878a3d6420396ad05
+      corekit-rev: 0799e98441e2d7ae71405dd9f212df2a72a4225e
       plugin-id: shinki.emu.luca
       targets: ${{ needs.plan.outputs.targets }}
       artifact-pattern: '*-shinki.emu.luca-*'
